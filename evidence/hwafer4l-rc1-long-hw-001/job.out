@@ -1,0 +1,37 @@
+compile key 834f8f71bb60e6ad861a1b631e7a71f5
+compile reused /projects/AgenticCSL/qwen38-perf/spatial-runs/hwafer4l-rc1-sunny-hw-001/cs_8c5716997fa7ab6dbee7be7d9bf61c1e6121274089a798b8bad49bac5a5c86ef.tar.gz (built by hwafer4l-rc1-sunny-hw-001) 2026-11-30T00:58:11Z
+waiting for a CS-3 slot (priority 0, 4 slots) 2026-11-30T00:58:11Z
+slot 1 taken (priority 0) 2026-11-30T00:58:11Z
+run start 2026-11-30T00:58:11Z
+queued for a system: 15 s
+DONE 2026-11-30T01:14:31Z
+[01:10:23] region 2: 496 uploads done in 32.8 s
+[01:11:24] region 3: 64 cell-load calls, 1.292 GB in 5.8 s
+[01:11:31] region 3: 128 cell-load calls, 2.585 GB in 11.7 s
+[01:11:37] region 3: 192 cell-load calls, 3.877 GB in 17.3 s
+[01:11:44] region 3: 256 cell-load calls, 5.169 GB in 22.8 s
+[01:11:51] region 3: 320 cell-load calls, 6.451 GB in 28.4 s
+[01:11:51] region 3: cells loaded through the heads, 6.451 GB in 28.4 s (227.2 MB/s)
+[01:11:51] region 3: 496 uploads done in 34.3 s
+[01:11:57] head weights: 16 transfers
+[01:12:03] head weights: 32 transfers
+[01:12:08] head weights: 48 transfers
+[01:12:13] head weights: 64 transfers
+[01:12:17] vocabulary head uploaded in 26.0 s
+[01:12:37] embedding table rows 1..10 packed
+[01:12:46] embedding table rows 1..20 packed
+[01:12:55] embedding table rows 1..30 packed
+[01:13:04] embedding table rows 1..40 packed
+[01:13:13] embedding table rows 1..50 packed
+[01:13:22] embedding table rows 1..60 packed
+[01:13:30] embedding table rows 1..70 packed
+[01:13:38] embedding table uploaded in 81.2 s
+[01:13:38] wafer loaded in 926.7 s: {'upload_s': {'0': 33.8, '1': 32.9, '2': 32.8, '3': 34.3, 'head': 26.0, 'embed': 81.2}, 'cell_load': {'0': {'seconds': 27.8, 'GB': 6.451, 'MB_s': 231.9}, '1': {'seconds': 27.0, 'GB': 6.451, 'MB_s': 239.3}, '2': {'seconds': 26.8, 'GB': 6.451, 'MB_s': 240.5}, '3': {'seconds': 28.4, 'GB': 6.451, 'MB_s': 227.2}}, 'total_s': 926.7}
+[01:13:38] turn 1: 15982 prompt ids, up to 18400 passes, rings 2048 / 2048; first f_run
+[01:13:38] turn 1: first f_run returned in 0.001 s
+[01:13:48] turn 1: 4791 / 18400 passes, 2624 reads, 9 refills, budget 6659, prompt written 6659
+[01:13:58] turn 1: 8851 / 18400 passes, 5238 reads, 17 refills, budget 10757, prompt written 10757
+[01:14:08] turn 1: 12435 / 18400 passes, 7823 reads, 24 refills, budget 14343, prompt written 14343
+[01:14:18] turn 1: 15686 / 18400 passes, 10467 reads, 28 refills, budget 18400, prompt written 15982
+[01:14:28] closed loop: 1980 tokens, 18400 passes in 49.048 s (2.67 ms per pass), 2003398 cycles per pass on the wafer
+[01:14:28] last pass cycles: {'region_pass': [1360475776.5, 638752.0, 637967.0, 638334.0], 'handoffs': [{'src': 0, 'dst': 1, 'sync_tail': 45721}, {'src': 1, 'dst': 2, 'sync_tail': 700}, {'src': 2, 'dst': 3, 'sync_tail': -43097}, {'src': 3, 'dst': 'head', 'sync_tail': 2177710}], 'head_entry_stream': [854, 854, 854, 852, 854, 854, 854, 192], 'head_norm_at_heads': 2230.0, 'head_pass': 22026, 'head_argmax_phase2': 2994, 'wafer_pass': 1364593235}

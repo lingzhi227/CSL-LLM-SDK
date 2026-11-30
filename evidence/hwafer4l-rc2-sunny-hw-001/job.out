@@ -1,0 +1,48 @@
+compile key 449cf37f82b5187dc957e102bbd439e2
+compile start 2026-11-30T04:37:14Z (cpu 4000)
+compile done 2026-11-30T06:56:55Z
+waiting for a CS-3 slot (priority 0, 4 slots) 2026-11-30T06:56:55Z
+slot 0 taken (priority 0) 2026-11-30T06:56:55Z
+run start 2026-11-30T06:56:55Z
+queued for a system: 30 s
+FAIL run
+[07:07:31] region 1: 64 cell-load calls, 1.292 GB in 5.3 s
+[07:07:38] region 1: 128 cell-load calls, 2.585 GB in 10.6 s
+[07:07:44] region 1: 192 cell-load calls, 3.877 GB in 16.2 s
+[07:07:51] region 1: 256 cell-load calls, 5.169 GB in 21.8 s
+[07:07:58] region 1: 320 cell-load calls, 6.451 GB in 27.4 s
+[07:07:58] region 1: cells loaded through the heads, 6.451 GB in 27.4 s (235.3 MB/s)
+[07:07:58] region 1: 497 uploads done in 33.6 s
+[07:08:56] region 2: 64 cell-load calls, 1.292 GB in 5.5 s
+[07:09:02] region 2: 128 cell-load calls, 2.585 GB in 11.0 s
+[07:09:09] region 2: 192 cell-load calls, 3.877 GB in 16.8 s
+[07:09:16] region 2: 256 cell-load calls, 5.169 GB in 22.4 s
+[07:09:22] region 2: 320 cell-load calls, 6.451 GB in 27.8 s
+[07:09:23] region 2: cells loaded through the heads, 6.451 GB in 27.8 s (231.8 MB/s)
+[07:09:23] region 2: 497 uploads done in 33.9 s
+[07:10:03] region 3: 64 cell-load calls, 1.292 GB in 5.7 s
+[07:10:10] region 3: 128 cell-load calls, 2.585 GB in 11.2 s
+[07:10:17] region 3: 192 cell-load calls, 3.877 GB in 16.9 s
+[07:10:24] region 3: 256 cell-load calls, 5.169 GB in 22.5 s
+[07:10:30] region 3: 320 cell-load calls, 6.451 GB in 27.9 s
+[07:10:31] region 3: cells loaded through the heads, 6.451 GB in 27.9 s (231.5 MB/s)
+[07:10:31] region 3: 497 uploads done in 34.3 s
+[07:10:36] head weights: 16 transfers
+[07:10:41] head weights: 32 transfers
+[07:10:46] head weights: 48 transfers
+[07:10:52] head weights: 64 transfers
+[07:10:55] vocabulary head uploaded in 24.1 s
+[07:11:11] embedding table rows 1..10 packed
+[07:11:20] embedding table rows 1..20 packed
+[07:11:29] embedding table rows 1..30 packed
+[07:11:38] embedding table rows 1..40 packed
+[07:11:48] embedding table rows 1..50 packed
+[07:11:57] embedding table rows 1..60 packed
+[07:12:06] embedding table rows 1..70 packed
+[07:12:14] embedding table uploaded in 78.7 s
+[07:12:14] wafer loaded in 918.1 s: {'upload_s': {'0': 36.1, '1': 33.6, '2': 33.9, '3': 34.3, 'head': 24.1, 'embed': 78.7}, 'cell_load': {'0': {'seconds': 29.5, 'GB': 6.451, 'MB_s': 219.0}, '1': {'seconds': 27.4, 'GB': 6.451, 'MB_s': 235.3}, '2': {'seconds': 27.8, 'GB': 6.451, 'MB_s': 231.8}, '3': {'seconds': 27.9, 'GB': 6.451, 'MB_s': 231.5}}, 'total_s': 918.1}
+[07:12:14] turn 1: 28 prompt ids, up to 91 passes, rings 2048 / 2048; first f_run
+[07:12:14] turn 1: first f_run returned in 0.001 s
+[07:12:14] closed loop: 37 tokens, 64 passes in 0.125 s (1.95 ms per pass), 1414886 cycles per pass on the wafer
+[07:12:14] last pass cycles: {'region_pass': [89497797.5, 346448.0, 344227.0, 344567.0], 'handoffs': [{'src': 0, 'dst': 1, 'sync_tail': 45743}, {'src': 1, 'dst': 2, 'sync_tail': 700}, {'src': 2, 'dst': 3, 'sync_tail': -43121}, {'src': 3, 'dst': 'head', 'sync_tail': 2072730}], 'head_entry_stream': [798, 854, 854, 851, 852, 854, 854, 192], 'head_norm_at_heads': 2154.0, 'head_pass': 21979, 'head_argmax_phase2': 2994, 'wafer_pass': 92630477}
+[07:12:23] differs from expected at generated index 15

@@ -1,0 +1,94 @@
+// gates.csl — scalar beta / decay of the GDN gates without divisions (WSE-3, SDK 2.10.1).
+// Library module: no fabric, no tasks. Every function is a fixed sequence of f32 / integer ops,
+// reproduced bit for bit by ref/gdn.py (exp_neg, recip12, softplus_f, sigmoid_f).
+//
+//   exp_neg(v)     exp(v) for v <= 0 (v clamped at -86.64, so exp >= ~2^-125): n = RNE(v log2e) by
+//                  the 1.5 * 2^23 magic constant, r = (v - n LN2_HI) - n LN2_LO (Cody-Waite,
+//                  |r| <= ln2 / 2), e^r by a degree-7 Taylor polynomial (Horner), times 2^n built
+//                  in the exponent field
+//   recip12(d)     1/d for d in [1, 2]: linear start 24/17 - 8/17 d, three Newton steps y (2 - d y)
+//   sigmoid_f(b)   1/(1 + e) for b >= 0, e/(1 + e) for b < 0, e = exp(-|b|)
+//   softplus_f(x)  max(x, 0) + log1p(e), e = exp(-|x|), log1p(e) = 2 atanh(s), s = e / (2 + e) <= 1/3,
+//                  series up to s^13 / 13 (as qwen_math.csl, but s from recip12 instead of a division)
+// Cost: ~4 cycles per scalar f32 op (E9), ~90 cycles per exp_neg; beta + decay of 3 heads ~1.3k
+// cycles versus ~4.1k with qwen_math.csl (loop range reduction, seven divisions per softplus).
+
+const LOG2E: f32 = 1.4426950408889634;
+const CLAMP: f32 = -86.64;           // > -125 ln2: 2^n stays a normal number
+const RND: f32 = 12582912.0;         // 1.5 * 2^23: (f + RND) - RND = RNE(f) for |f| < 2^22
+const LN2_HI: f32 = 0.693145751953125;       // ln2 split (Cody-Waite): n LN2_HI exact for |n| < 2^11
+const LN2_LO: f32 = 0.000001428606765330187;
+const EXP_BIAS: i32 = 127;
+const MANT_BITS: u32 = 23;
+// e^r = sum_k r^k / k!, k = 0..7
+const E1: f32 = 1.0;
+const E2: f32 = 0.5;
+const E3: f32 = 0.16666666666666666;
+const E4: f32 = 0.041666666666666664;
+const E5: f32 = 0.008333333333333333;
+const E6: f32 = 0.001388888888888889;
+const E7: f32 = 0.0001984126984126984;
+const R_A: f32 = 1.411764705882353;  // 24/17
+const R_B: f32 = -0.47058823529411764;   // -8/17
+// atanh series 1 + t/3 + t^2/5 + ... + t^6/13 (t = s^2)
+const S3: f32 = 0.3333333333333333;
+const S5: f32 = 0.2;
+const S7: f32 = 0.14285714285714285;
+const S9: f32 = 0.1111111111111111;
+const S11: f32 = 0.09090909090909091;
+const S13: f32 = 0.07692307692307693;
+
+fn exp_neg(v_in: f32) f32 {
+  const v: f32 = if (v_in < CLAMP) CLAMP else v_in;
+  const t = v * LOG2E + RND;
+  const nf = t - RND;
+  const r = (v - nf * LN2_HI) - nf * LN2_LO;
+  var p = E7;
+  p = p * r + E6;
+  p = p * r + E5;
+  p = p * r + E4;
+  p = p * r + E3;
+  p = p * r + E2;
+  p = p * r + E1;
+  p = p * r + 1.0;
+  const n = @bitcast(i32, t) - @bitcast(i32, RND);
+  const scale = @bitcast(f32, @bitcast(u32, n + EXP_BIAS) << MANT_BITS);
+  return p * scale;
+}
+
+fn recip12(d: f32) f32 {
+  var y = R_B * d + R_A;
+  for (@range(u16, 3)) |_| {
+    const dy = d * y;
+    const c = 2.0 - dy;
+    y = y * c;
+  }
+  return y;
+}
+
+fn fabs(x: f32) f32 {
+  return if (x < 0.0) -x else x;
+}
+
+fn sigmoid_f(b: f32) f32 {
+  const e = exp_neg(-fabs(b));
+  const r = recip12(1.0 + e);
+  return if (b < 0.0) e * r else r;
+}
+
+fn softplus_f(x: f32) f32 {
+  const e = exp_neg(-fabs(x));
+  const h = 0.5 * e;
+  const s = h * recip12(1.0 + h);
+  const t = s * s;
+  var p = S13;
+  p = p * t + S11;
+  p = p * t + S9;
+  p = p * t + S7;
+  p = p * t + S5;
+  p = p * t + S3;
+  p = p * t + 1.0;
+  const l = (s * p) * 2.0;
+  const m: f32 = if (x > 0.0) x else 0.0;
+  return m + l;
+}

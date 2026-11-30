@@ -1,0 +1,38 @@
+server starting: pid 1088989, port 29846, log ~/.qwen38/server.log
+  it now waits for a CS-3 in the cluster queue, then loads (10-40 min); the CS-3 is released after 30 min without use (--idle-release) or by 'qwen38 stop'.
+  qwen38 status       progress and state        qwen38 chat     chat here, on this node
+  qwen38 tunnel       chat from your laptop     qwen38 stop     release the CS-3
+[03:30:48] loading the program onto the CS-3, 2 s
+[03:31:04] loading the program onto the CS-3, 18 s
+[03:31:19] loading the program onto the CS-3, 33 s
+[03:31:35] loading the program onto the CS-3, 49 s
+[03:31:51] loading the program onto the CS-3, 65 s
+[03:32:07] loading the program onto the CS-3, 80 s
+[03:32:22] loading the program onto the CS-3, 96 s
+[03:32:38] loading the program onto the CS-3, 111 s
+[03:32:54] loading the program onto the CS-3, 2 min
+[03:33:25] loading the program onto the CS-3, 3 min
+[03:34:27] loading the program onto the CS-3, 4 min
+[03:35:31] loading the program onto the CS-3, 5 min
+[03:36:18] loading the program onto the CS-3, 6 min
+[03:37:20] loading the program onto the CS-3, 7 min
+[03:38:24] loading the program onto the CS-3, 8 min
+[03:39:11] loading, 8 min: region 0: 64 cell-load calls, 1.292 GB in 5.9 s
+[03:39:26] loading, 9 min: region 0: 192 cell-load calls, 3.877 GB in 17.4 s
+[03:39:42] loading, 9 min: region 0: 497 uploads done in 34.5 s
+[03:40:29] loading, 10 min: region 1: 192 cell-load calls, 3.877 GB in 16.7 s
+[03:40:45] loading, 10 min: region 1: 497 uploads done in 34.0 s
+[03:41:32] loading, 11 min: region 2: 128 cell-load calls, 2.585 GB in 11.2 s
+[03:41:48] loading, 11 min: region 2: 320 cell-load calls, 6.451 GB in 27.3 s
+[03:42:04] loading, 11 min: region 2: 497 uploads done in 33.3 s
+[03:42:19] loading, 12 min: region 2: 497 uploads done in 33.3 s
+[03:42:35] loading, 12 min: region 3: 128 cell-load calls, 2.585 GB in 10.6 s
+[03:42:51] loading, 12 min: region 3: 256 cell-load calls, 5.169 GB in 21.7 s
+[03:43:06] loading, 12 min: head weights: 32 transfers
+[03:43:22] loading, 13 min: vocabulary head uploaded in 21.0 s
+[03:43:38] loading, 13 min: embedding table rows 1..10 packed
+[03:43:54] loading, 13 min: embedding table rows 1..30 packed
+[03:44:10] loading, 13 min: embedding table rows 1..50 packed
+[03:44:26] loading, 14 min: embedding table rows 1..70 packed
+[03:44:41] ready: context 18496 positions, new conversation on chip, loaded in 14 min; the CS-3 is released after 30 min without use, or by qwen38-stop
+Chat with qwen38-chat; stop with qwen38-stop.

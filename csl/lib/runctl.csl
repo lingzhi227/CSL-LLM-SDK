@@ -1,0 +1,60 @@
+// Run control of every region PE program: passes, launches and the memcpy command stream.
+//
+// The host runs one pass per f_run launch (a pass = this region's blocks for one position; the
+// PE re-arms itself for the next pass as soon as one ends, keeping its per-layer state). A PE's
+// pass can end before or after its own f_run arrives (the launch reaches PEs one by one and
+// data may overtake it), so whichever comes second unblocks the command stream: exactly one
+// unblock per launch, and every later memcpy command (e.g. the host reading results) runs only
+// after this PE's pass is done.
+//
+// Launch turns (NR, R; the layout sets them, gen/wafer.py):
+//   launch k belongs to the PEs of turn k mod NR; a PE of another turn unblocks at once and
+//   counts nothing. Two modes:
+//     gated (host-mediated hand-off, gen/wafer.py default; docs/host.md test configuration v0):
+//       NR = regions, R = this PE's region: the host launches f_run for regions 0, 1, .., NR-1
+//       in turn and moves h between them.
+//     every launch (on-fabric hand-off, gen/wafer.py --handoff; docs/region-handoff.md): NR = 1,
+//       R = 0 on every PE: one f_run drives a pass through all regions; region 0's heads start
+//       on f_run, the heads of region r > 0 when region r - 1's h arrives (csl/lib/handoff.csl),
+//       and every other PE when its data arrives, as in a single region.
+//   A single region program is NR = 1, R = 0.
+// The pass itself may start anywhere (on f_run, or on arrival of data): this module only
+// counts launches and pass ends.
+//
+// Use (sys_mod = this PE's <memcpy/memcpy> instance):
+//   fn f_run()  { if (!rc.mine()) { unblock; return; }  maybe start work;  if (rc.run()) { unblock; } }
+//   pass end:   re-arm the next pass;  if (rc.pass_done()) { unblock; }
+param NR: u16;     // launch turns (launches cycle through them)
+param R: u16;      // this PE's turn
+param CREDIT0: i32 = 0;   // tests only: the credit's start (e.g. near CREDIT_MIN, to cross the saturation)
+
+comptime { @comptime_assert(R < NR); }
+
+// Launches of this PE's turn seen minus passes finished. No counter grows with the passes (two u16
+// counters compared with >= stopped unblocking at the 65,536th pass): the credit goes down while the
+// passes run ahead of the launches (the closed loop: one launch per turn) and saturates at CREDIT_MIN,
+// so many launches ahead of the passes is the only case left to bound (2^30, never in a program).
+const CREDIT_MIN: i32 = -1073741824;
+var turn: u16 = 0;     // turn of the next launch
+var credit: i32 = CREDIT0;
+
+// Called first in f_run: does this launch belong to this PE's turn?
+fn mine() bool {
+  const r = turn;
+  turn += 1;
+  if (turn == NR) { turn = 0; }
+  return r == R;
+}
+
+// This turn's launch arrived: true if its pass is already done (unblock now).
+fn run() bool {
+  credit += 1;
+  return credit <= 0;
+}
+
+// This PE's pass ended: true if its launch was already seen (unblock now).
+fn pass_done() bool {
+  if (credit > CREDIT_MIN) { credit -= 1; }
+  return credit >= 0;
+}
+

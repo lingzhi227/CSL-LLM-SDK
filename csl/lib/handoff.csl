@@ -1,0 +1,174 @@
+// handoff.csl — head side of the on-fabric hand-off of h between regions (WSE-3, SDK 2.10.1).
+// Plan and routes: gen/handoff.py; design and measurements: docs/region-handoff.md.
+//
+// What the PE does
+//   At the end of its pass, every head of region r sends its final h (16 * P bf16 values, packed
+//   two per word: W8 = 8 * P words) to the head of region r + 1 that owns the same channels; the
+//   receiving head starts its pass when its words are in. Heads are linked into lanes:
+//     merge chain (sources c_0 .. c_{m-1}; c_{m-1} is the lane's exit): c_k sends its own W8
+//       words, then forwards the k * W8 words that arrive from c_{k-1} ("own first"), so the
+//       stream leaving the exit is [c_{m-1}, c_{m-2}, .., c_0];
+//     travel: routers carry the exit's stream to the sink's entry head e_0 (no CE work);
+//     peel chain (sinks e_0 .. e_{m-1}): e_k forwards the first (m-1-k) * W8 words to e_{k+1},
+//       then keeps the last W8 words, which are c_k's.
+//   A vertical hand-off (regions stacked) is one lane per head column (m = 1).
+//
+// Roles, colors and queues (none are hard-coded here)
+//   role (comptime, the layout's ho_role(RG, x) from gen/handoff.py):
+//     .recv / .send: bool; .r_c arrival color, .r_fc peel-forward color (0: this head never
+//     forwards), .s_c send color, .s_fc merge-input color (0: never forwards; gen/handoff.py
+//     never routes on color 0), .probe (the lane's entry head: timestamps the stream's first
+//     word); .start is csl/mlp/head.csl's (the pass starts on arrival; false: ring test sink).
+//     A region program has neither role.
+//   counts (run time; csl/mlp/head.csl symbol "weights", uploaded by host/wafer_device.py): words to
+//     forward on send / on receive, so that heads with the same colors share one program.
+//   res (gen/mlp.py head_params "ho_res"): .oq_s, .oq_r output queues; .iq input queue, which
+//     is the norm factor multicast's when .iq_shared (that collective is idle between this
+//     head's last norm and its next pass start: it is rebound with <tile_config> and restored);
+//     .ut the A multicast's microthread (idle whenever a hand-off runs); local tasks .t_s, .t_r
+//     (bound here), .t_sdone, .t_rdone (the caller's, see below).
+//
+// Dataflow order and completion signal
+//   arm_recv(fwd): bind the input queue to the arrival color and start the receive. Early
+//     words wait in the router, nothing is lost. Activates res.t_rdone when this head's W8
+//     words are in (after all forwarding); received(dst) then unpacks them.
+//   prepare_send(): bind the input queue to the merge-input color; call it once the queue's
+//     owner is done for this pass (gen/handoff.py: upstream data cannot arrive before this
+//     head's last norm factor, so the head calls it at its last norm).
+//   send(src, fwd): pack and send the own words, then forward `fwd` words (async; one
+//     microthread, in order). Activates res.t_sdone when done; src is free on return.
+param role;
+param res;
+param W8: u16;       // packed words per head (8 * P)
+
+const tsc = @import_module("<time>");
+const tile_config = @import_module("<tile_config>");
+
+const RECV: bool = role.recv;
+const SEND: bool = role.send;
+const R_C: u16 = if (RECV) role.r_c else 0;
+const R_FWD: bool = if (RECV) role.r_fc != 0 else false;
+const S_C: u16 = if (SEND) role.s_c else 0;
+const S_FWD: bool = if (SEND) role.s_fc != 0 else false;
+const S_FC: u16 = if (S_FWD) role.s_fc else 0;
+const PROBE: bool = if (RECV) role.probe else false;
+const USES_IQ: bool = RECV or S_FWD;
+const SHARED: bool = res.iq_shared;
+const IQ: u16 = if (USES_IQ) res.iq else 2;
+const UT = @get_ut_id(res.ut);
+const t_rdone: local_task_id = @get_local_task_id(res.t_rdone);
+const t_sdone: local_task_id = @get_local_task_id(res.t_sdone);
+const t_r: local_task_id = @get_local_task_id(res.t_r);
+const t_s: local_task_id = @get_local_task_id(res.t_s);
+comptime { if (USES_IQ) { @comptime_assert(res.iq >= 2); } }   // gen/mlp.py found a queue
+
+var obuf = @zeros([W8]u32);     // own words (packed h)
+var kbuf = @zeros([W8]u32);     // kept words
+var r_left: u16 = 0;            // receive: words still to forward
+var k_got: u16 = 0;             // receive: words kept so far
+var probe_pending: bool = false;
+var t_first: u32 = 0;           // probe: TSC when the stream's first word was here
+var s_left: u16 = 0;            // send: words still to forward
+var t_buf = @zeros([tsc.tsc_size_words]u16);
+
+fn now() u32 {
+  tsc.get_timestamp(&t_buf);
+  return @as(u32, t_buf[0]) | (@as(u32, t_buf[1]) << 16);
+}
+
+fn fin(n: u16) fabin_dsd {
+  return @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(IQ) }), n);
+}
+fn fout(comptime oq: u16, n: u16) fabout_dsd {
+  return @set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(oq) }), n);
+}
+fn mem32(p: [*]u32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+
+fn bind(c: u16) void {
+  tile_config.input_queue_config.encode_input_queue(IQ, @as(i16, c), false);
+}
+
+// ---------------------------------------------------------------- receive (peel chain)
+fn arm_recv(fwd: u16) void {
+  if (RECV) {
+    if (SHARED or S_FWD) { bind(R_C); }
+    r_left = if (R_FWD) fwd else 0;
+    k_got = 0;
+    probe_pending = PROBE;
+    recv_issue();
+  }
+}
+
+fn recv_issue() void {
+  if (R_FWD) {
+    if (r_left > 0) {
+      const n: u16 = if (probe_pending) 1 else r_left;
+      r_left -= n;
+      @mov32(fout(res.oq_r, n), fin(n), .{ .async = true, .ut_id = UT, .activate = t_r });
+      return;
+    }
+  }
+  const n: u16 = if (probe_pending) 1 else W8 - k_got;
+  const dst = @ptrcast([*]u32, &kbuf[k_got]);
+  k_got += n;
+  @mov32(mem32(dst, n), fin(n), .{ .async = true, .ut_id = UT, .activate = t_r });
+}
+
+task r_step() void {
+  if (probe_pending) { probe_pending = false; t_first = now(); }
+  if (r_left > 0 or k_got < W8) { recv_issue(); return; }
+  if (SHARED) { bind(res.c_iq); }
+  @activate(t_rdone);
+}
+
+// The kept words as 16 * P f32 values (bf16 in the high halves) into dst.
+fn received(dst: [*]f32) void {
+  const n = 2 * W8;
+  const d16 = @ptrcast([*]u16, dst);
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = dst, .extent = n }), 0.0);
+  @mov16(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &d16[1]), .extent = n, .stride = 2 }),
+         @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &kbuf), .extent = n }));
+}
+
+fn first_word() u32 { return t_first; }
+
+// ---------------------------------------------------------------- send (merge chain)
+fn prepare_send() void {
+  if (S_FWD) { bind(S_FC); }
+}
+
+fn send(src: [*]f32, fwd: u16) void {
+  if (SEND) {
+    const n = 2 * W8;                        // bf16 = high half of each f32 value
+    const s16 = @ptrcast([*]u16, src);
+    @mov16(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &obuf), .extent = n }),
+           @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &s16[1]), .extent = n, .stride = 2 }));
+    s_left = if (S_FWD) fwd else 0;
+    @mov32(fout(res.oq_s, W8), mem32(&obuf, W8), .{ .async = true, .ut_id = UT, .activate = t_s });
+  }
+}
+
+task s_step() void {
+  if (S_FWD) {
+    if (s_left > 0) {
+      const n = s_left;
+      s_left = 0;
+      @mov32(fout(res.oq_s, n), fin(n), .{ .async = true, .ut_id = UT, .activate = t_s });
+      return;
+    }
+    if (SHARED) { bind(res.c_iq); }
+  }
+  @activate(t_sdone);
+}
+
+comptime {
+  if (RECV) { @bind_local_task(r_step, @get_local_task_id(res.t_r)); }
+  if (SEND) {
+    @bind_local_task(s_step, @get_local_task_id(res.t_s));
+    @initialize_queue(@get_output_queue(res.oq_s), .{ .color = @get_color(S_C) });
+  }
+  if (R_FWD) { @initialize_queue(@get_output_queue(res.oq_r), .{ .color = @get_color(role.r_fc) }); }
+  if (USES_IQ and !SHARED) {
+    @initialize_queue(@get_input_queue(IQ), .{ .color = @get_color(if (RECV) R_C else S_FC) });
+  }
+}

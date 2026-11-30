@@ -1,0 +1,76 @@
+// tag_relay.csl — the position tag's relay where the head row meets the GDN band column, (XB, YH) (gen/ptag.py;
+// docs/mtp.md §7.3; WSE-3, SDK 2.10.1).
+//
+// What the PE does
+//   One word per pass: the pass's tag arrives from the head next to the corner on rx_c (routers only from
+//   there) and leaves on tx_c, which the routers carry north and south along the band column to its v/z and
+//   q/k PEs. A relay because no single color is free on both the head row and the whole band column.
+//   With n_tx = 2 (streamed verify with attention layers) it also leaves on tx2_c, east to the attention band
+//   column and its band tree roots (csl/attn/region_band.csl tg).
+//   Otherwise an idle band-area PE: it exports the band family's host symbols (as csl/gdn/idle.csl), answers
+//   memcpy and unblocks every launch at once.
+//
+// Colors and queues (gen/ptag.py): rx_c / rx_iq, tx_c / tx_oq, microthread ut, local task t.
+// Dataflow: the receive is armed at load (task arm) and again after each relay; nothing else runs.
+param memcpy_params;
+param rx_c: u16;
+param rx_iq: u16;
+param tx_c: u16;
+param tx_oq: u16;
+param ut: u16;
+param t: u16;
+param t_arm: u16;
+param n_tx: u16 = 1;     // 2: also on tx2_c / tx2_oq
+param tx2_c: u16 = 0;
+param tx2_oq: u16 = 3;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+var S = @zeros([1]f32); var wgt = @zeros([1]f32); var o = @zeros([1]f32); var on = @zeros([1]f32);
+var ts = @zeros([1]u32); var pkts = @zeros([1]u32); var fts = @zeros([1]u32); var sums = @zeros([1]f32);
+var cw = @zeros([1]f32); var hist = @zeros([1]f32); var tab = @zeros([1]u16); var gtab = @zeros([1]f32);
+var par = @zeros([1]f32); var q16 = @zeros([1]u16); var scl = @zeros([1]f32); var dbg = @zeros([1]f32);
+var S_ptr: [*]f32 = &S; var wgt_ptr: [*]f32 = &wgt; var o_ptr: [*]f32 = &o; var on_ptr: [*]f32 = &on;
+var ts_ptr: [*]u32 = &ts; var pkts_ptr: [*]u32 = &pkts; var fts_ptr: [*]u32 = &fts;
+var sums_ptr: [*]f32 = &sums; var cw_ptr: [*]f32 = &cw; var hist_ptr: [*]f32 = &hist; var tab_ptr: [*]u16 = &tab;
+var gtab_ptr: [*]f32 = &gtab; var par_ptr: [*]f32 = &par; var q16_ptr: [*]u16 = &q16; var scl_ptr: [*]f32 = &scl;
+var dbg_ptr: [*]f32 = &dbg;
+
+var w = @zeros([1]u32);
+const iq = @get_input_queue(rx_iq);
+const oq = @get_output_queue(tx_oq);
+const oq2 = @get_output_queue(tx2_oq);
+const t_got = @get_local_task_id(t);
+const t_start = @get_local_task_id(t_arm);
+
+fn arm_rx() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = &w, .extent = 1 }),
+         @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = iq }), .{ .async = true, .ut_id = @get_ut_id(ut), .activate = t_got });
+}
+task got() void {
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = oq }), w[0]);
+  if (n_tx == 2) { @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = oq2 }), w[0]); }
+  arm_rx();
+}
+task arm() void {
+  arm_rx();
+}
+
+fn f_init() void { sys_mod.unblock_cmd_stream(); }
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+
+comptime {
+  @initialize_queue(iq, .{ .color = @get_color(rx_c) });
+  @initialize_queue(oq, .{ .color = @get_color(tx_c) });
+  if (n_tx == 2) { @initialize_queue(oq2, .{ .color = @get_color(tx2_c) }); }
+  @bind_local_task(got, t_got);
+  @bind_local_task(arm, t_start);
+  @activate(t_start);
+  @export_symbol(S_ptr, "S"); @export_symbol(wgt_ptr, "wgt"); @export_symbol(o_ptr, "o");
+  @export_symbol(on_ptr, "on"); @export_symbol(ts_ptr, "ts"); @export_symbol(pkts_ptr, "pkts");
+  @export_symbol(fts_ptr, "fts"); @export_symbol(sums_ptr, "sums"); @export_symbol(cw_ptr, "cw");
+  @export_symbol(hist_ptr, "hist"); @export_symbol(tab_ptr, "tab"); @export_symbol(gtab_ptr, "gtab");
+  @export_symbol(par_ptr, "par"); @export_symbol(q16_ptr, "q16"); @export_symbol(scl_ptr, "scl");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

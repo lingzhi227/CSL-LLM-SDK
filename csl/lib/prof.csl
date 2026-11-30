@@ -1,0 +1,41 @@
+// prof.csl — block profile stamps of the region programs (csl/mlp/{head,cell,rowend,normroot}.csl).
+//
+// What the PE does
+//   at(b, k): if block b is profiled (B0 <= b < B0 + NB), stats[AT + K (b - B0) + k] = the low 32
+//   bits of this PE's TSC. A program calls it at its stage boundaries (k = 0 .. K-1, the program's
+//   PROF_* constants); tools/block_profile.py reads the words back and builds the stage table.
+//   NB = 0 (every production build): at() has an empty body and the program compiles to the same
+//   code and data as without the stamps (checked: identical .text / .data sections).
+//
+// Colors, queues, tasks: none. TSCs are per PE (enabled at the PE's f_init), so stamps of
+// different PEs differ by the launch skew; tools/block_profile.py fits and removes it.
+//
+// Use (gen/mlp.py --profile B0:NB passes PROF_B0 / PROF_NB to the region programs):
+//   var stats = @zeros([AT + PROF_NB * K]u32);
+//   const pf = @import_module("../lib/prof.csl", .{ .B0 = PROF_B0, .NB = PROF_NB, .K = K, .AT = AT,
+//                                                   .stats = &stats });
+//   pf.at(block, PROF_GOT_X);
+param B0: u16;          // first profiled block
+param NB: u16;          // profiled blocks (0: off)
+param K: u16;           // stamps per block
+param AT: u16;          // first stats word of the profile
+param stats: [*]u32;    // the program's stats symbol (AT + NB * K words or more)
+
+const tsc = @import_module("<time>");
+const ON: bool = NB > 0;
+
+// The TSC's three u16 words land in a u32 pair, so the low 32 bits read as one word (no 32-bit
+// shift; as csl/mlp/cell.csl now()).
+var t_words = @zeros([2]u32);
+
+fn at(b: u16, comptime k: u16) void {
+  if (ON) { stamp(b, k); }
+}
+
+// one out-of-line copy (a profiled program pays one call per stamp, not the code at every site)
+noinline fn stamp(b: u16, k: u16) void {
+  if (b >= B0 and b < B0 + NB) {
+    tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+    stats[AT + K * (b - B0) + k] = t_words[0];
+  }
+}

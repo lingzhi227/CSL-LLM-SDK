@@ -1,0 +1,146 @@
+{
+ "passed": true,
+ "counts": {
+  "passed": 11,
+  "failed": 0,
+  "skipped": 1
+ },
+ "checks": [
+  {
+   "check": "protocol_round_trip",
+   "status": "passed",
+   "seconds": 0.019,
+   "round_trips": 600,
+   "rejected_malformed": 5
+  },
+  {
+   "check": "sunny_morning_prompt_ids",
+   "status": "passed",
+   "seconds": 0.001,
+   "prompt_tokens": 28,
+   "equal": true
+  },
+  {
+   "check": "multi_turn_template_extends",
+   "status": "passed",
+   "seconds": 0.001,
+   "turn1": 28,
+   "reply": 39,
+   "turn2": 86,
+   "resident": 66,
+   "suffix": 20
+  },
+  {
+   "check": "detokenizer_multibyte",
+   "status": "passed",
+   "seconds": 0.001,
+   "ids": 31,
+   "held_back_pushes": 11,
+   "multibyte_chars": 24
+  },
+  {
+   "check": "stop_matcher",
+   "status": "passed",
+   "seconds": 0.0,
+   "ok": true
+  },
+  {
+   "check": "scheduler_concurrent",
+   "status": "passed",
+   "seconds": 0.205,
+   "requests": 5,
+   "slots": 2,
+   "overlapping_pairs": 3,
+   "evictions": 3,
+   "device_passes": 78,
+   "device_tokens": 93,
+   "deltas": [
+    15,
+    13,
+    20,
+    13,
+    16
+   ],
+   "completion_tokens": [
+    16,
+    14,
+    32,
+    14,
+    17
+   ]
+  },
+  {
+   "check": "scheduler_limits",
+   "status": "passed",
+   "seconds": 0.611,
+   "max_tokens_text": "Alpha beta gamma delta epsilon",
+   "stop_text": "Alpha beta ",
+   "cancelled_after_tokens": 1
+  },
+  {
+   "check": "scheduler_multi_turn",
+   "status": "passed",
+   "seconds": 0.354,
+   "turn1_prompt": 18,
+   "turn1_prefilled": 18,
+   "turn2_prompt": 42,
+   "turn2_cached": 24,
+   "turn2_prefilled": 18,
+   "turn3_after_eviction_prefilled": 62,
+   "evictions": 2
+  },
+  {
+   "check": "device_park_resume",
+   "status": "passed",
+   "seconds": 0.016,
+   "ok": true,
+   "errors": 1,
+   "last_error": "slot 1: PROMPT at position 3, slot is at 14"
+  },
+  {
+   "check": "reference_adapter_stub",
+   "status": "passed",
+   "seconds": 0.124,
+   "turn1_prompt": 28,
+   "turn1_forward_calls": 30,
+   "turn1_text": "Sunlight war",
+   "turn2_prompt": 47,
+   "turn2_cached": 30,
+   "turn2_forward_calls": 18,
+   "resets": 1
+  },
+  {
+   "check": "http_end_to_end",
+   "status": "passed",
+   "seconds": 0.444,
+   "port": 36377,
+   "streams": [
+    {
+     "events": 14,
+     "content_chunks": 10
+    },
+    {
+     "events": 16,
+     "content_chunks": 12
+    },
+    {
+     "events": 16,
+     "content_chunks": 12
+    }
+   ],
+   "finished": 5,
+   "errors_checked": [
+    400,
+    400,
+    400,
+    404
+   ]
+  },
+  {
+   "check": "reference_device",
+   "status": "skipped",
+   "seconds": 0.0,
+   "skipped": "no --reference/--tensors given"
+  }
+ ]
+}

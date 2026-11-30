@@ -1,0 +1,15 @@
+// no_embed.csl: what a memcpy-free cell imports in place of csl/lib/embed_holder.csl when it holds no
+// embedding records (csl/mlp/cell.csl embed.on = false), so that one source serves both builds. Same params.
+param NTAB: u16;
+param tok_c: u16;
+param tok_fwd: bool;
+param tok_out_c: u16;
+param up_c: u16;
+param res;
+param stamp: bool;
+param rt_cfg: bool = false;
+param exports: bool = true;
+param has_pass: bool = true;
+var tab = @zeros([1]u32);
+fn start() void {}
+fn active() bool { return false; }

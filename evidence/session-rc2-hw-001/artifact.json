@@ -1,0 +1,1 @@
+{"artifact": "/projects/AgenticCSL/qwen38-perf/spatial-runs/hwafer4l-rc2-sunny-hw-001/cs_2038d6d7b0daf0f37e0c3e694ea999362f2f7d1efeef6c7eb85f1de02adf5ff4.tar.gz", "flags": "--arch=wse3 --fabric-dims=762,1172 --fabric-offsets=4,1 --memcpy --channels=1 --params=MEMCPYH2D_DATA_1_ID:10", "key": "449cf37f82b5187dc957e102bbd439e2", "reused_from": "hwafer4l-rc2-sunny-hw-001"}

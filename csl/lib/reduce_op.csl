@@ -1,0 +1,91 @@
+// reduce_op.csl — elementwise sum OR max of an f32 vector along a line of PEs, chosen per call (WSE-3).
+//
+// What the PE does
+//   The reduce half of csl/lib/collectives.csl (same cfg/res structs, so gen/collectives.py
+//   column_reduce / row_reduce plans drive it: chain or two-level tree, edge or inside root), with
+//   the op picked at run time by start(y, use_max): @fadds or @fmaxs. One line, one set of colors
+//   and queues, can then carry a sum in one phase and a max in a later phase (the attention band:
+//   q/k norm sums, then the FP8 group maxima). Every PE of the line must call start() once per
+//   phase, in the same order; FIFO order on every link keeps the phases apart.
+//     phase 1 (only if cfg.acc):  y = op(y, in_acc)
+//     phase 2 (always):           out = op(y, in_fwd) | out = y | y = op(y, in_fwd) (root)
+//   No zero-stride destination; max is exact, the sum order is the generated tree's.
+//
+// Colors and queues: cfg (.n, .acc/.c_acc, .fwd/.c_fwd, .out/.c_out) and res (.iq_acc, .iq_fwd,
+//   .oq, .ut, .done, .step) from the generator; every used queue is bound to its color here.
+//
+// Dataflow order and completion signal: start(&y, use_max) begins this PE's part; res.done is
+//   activated when a non-root has forwarded its vector (y reusable) or the root holds the result
+//   in y. The caller binds res.done.
+param cfg;
+param res;
+
+const n: u16 = cfg.n;
+const has_acc: bool = cfg.acc;
+const has_fwd: bool = cfg.fwd;
+const has_out: bool = cfg.out;
+
+const ut = @get_ut_id(res.ut);
+const done_id: local_task_id = @get_local_task_id(res.done);
+
+var anchor_f = @zeros([1]f32);
+const f_base = @get_dsd(mem1d_dsd, .{ .base_address = &anchor_f, .extent = n });
+var y_dsd = f_base;
+var use_max: bool = false;
+
+fn start(y: [*]f32, op_max: bool) void {
+  y_dsd = @set_dsd_base_addr(f_base, y);
+  use_max = op_max;
+  if (has_acc) {
+    const in_acc = @get_dsd(fabin_dsd, .{ .extent = n, .input_queue = @get_input_queue(res.iq_acc) });
+    if (use_max) {
+      @fmaxs(y_dsd, y_dsd, in_acc, .{ .async = true, .ut_id = ut, .activate = @get_local_task_id(res.step) });
+    } else {
+      @fadds(y_dsd, y_dsd, in_acc, .{ .async = true, .ut_id = ut, .activate = @get_local_task_id(res.step) });
+    }
+  } else {
+    emit();
+  }
+}
+
+fn emit() void {
+  if (has_out) {
+    const out = @get_dsd(fabout_dsd, .{ .extent = n, .output_queue = @get_output_queue(res.oq) });
+    if (has_fwd) {
+      const in_fwd = @get_dsd(fabin_dsd, .{ .extent = n, .input_queue = @get_input_queue(res.iq_fwd) });
+      if (use_max) {
+        @fmaxs(out, y_dsd, in_fwd, .{ .async = true, .ut_id = ut, .activate = done_id });
+      } else {
+        @fadds(out, y_dsd, in_fwd, .{ .async = true, .ut_id = ut, .activate = done_id });
+      }
+    } else {
+      @fmovs(out, y_dsd, .{ .async = true, .ut_id = ut, .activate = done_id });
+    }
+  } else if (has_fwd) {
+    const in_fwd = @get_dsd(fabin_dsd, .{ .extent = n, .input_queue = @get_input_queue(res.iq_fwd) });
+    if (use_max) {
+      @fmaxs(y_dsd, y_dsd, in_fwd, .{ .async = true, .ut_id = ut, .activate = done_id });
+    } else {
+      @fadds(y_dsd, y_dsd, in_fwd, .{ .async = true, .ut_id = ut, .activate = done_id });
+    }
+  } else {
+    @activate(done_id);
+  }
+}
+
+task step_task() void {
+  emit();
+}
+
+comptime {
+  if (has_acc) {
+    @initialize_queue(@get_input_queue(res.iq_acc), .{ .color = @get_color(cfg.c_acc) });
+    @bind_local_task(step_task, @get_local_task_id(res.step));
+  }
+  if (has_fwd) {
+    @initialize_queue(@get_input_queue(res.iq_fwd), .{ .color = @get_color(cfg.c_fwd) });
+  }
+  if (has_out) {
+    @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(cfg.c_out) });
+  }
+}

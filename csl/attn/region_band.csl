@@ -1,0 +1,619 @@
+// region_band.csl — region version of csl/attn/band.csl: attention band row role on the band column
+// XB = XR + 1 next to the region row end (gen/region_attn.py). Differences from the band test program:
+//   * the step's 32 A sums arrive from the region row end one hop west (link L.down, a 32-word
+//     receive into this step's slot of `pkts`); that receive starts the step (no go word, no
+//     start equalization, no ticker at the tree root); f_run arms the first step
+//   * q and gate rows return [scale | 16 FP8 operands as 8 words] west on L.up for the row end's
+//     B packet: a gate row its operands 0..15, a q row the operands 16..31 it got from the gate
+//     row below (band.land); k and v rows return nothing (the row end sends zeros, scale 1)
+//   * position and layer at run time: ctl = [t0, l0] (host-written before f_run, default [0, 0]);
+//     step k serves attention layer l at position t, then l += 1 and t += 1 when l wraps at NL
+//     (as csl/attn/cache.csl). w1 = 1 + w of the NL layers (q/k rows) and the 16 inverse
+//     frequencies of the slice (RoPE rows) are model constants, host-loaded once in `pkts`;
+//     cos and [−sin, sin] of the position are computed here (csl/attn/rope_math.csl) at the end
+//     of the previous step (f_run for the first), off the critical path, and recorded in the
+//     step's cos/sin slots of `pkts`
+//   * streamed verify (tg.on, docs/mtp.md §7.4): the pass's position tag reaches the band tree root by
+//     routing (gen/ptag.py, color B), before the root arms its first step; the root puts p into the band
+//     tree's last slot (NV - 1, the others add 0), so every band PE reads p from the totals: a RoPE row
+//     whose cos / sin were prepared for another position (a rollback) recomputes them there, and each v
+//     row ends its packet with p (one word after the forward: [v | k | q5 .. q0 | p], the cache PEs'
+//     position). The counters still advance as before and predict the next pass's position.
+//
+// band.csl — row end of the attention band of one KV group (WSE-3, SDK 2.10.1).
+//
+// What the PE does
+//   One row end of the group's band (gen/attn_band.py: 8 slice groups of 14 rows,
+//   [q0 g0 q1 g1 .. q5 g5 k v], slice group g holds dim slice c = 7 − g of every head). It owns 32
+//   A-phase sums (host-loaded f32 here): q[h][slice] (kind Q), gate[h][slice] (G), k[slice] (K)
+//   or v[slice] (V). Per decode step, started by the A sums from the row end:
+//     Q, K: x = bf16(sums); Σ x² (tree) into slot h (K: 6) of a 12-vector; band tree sum
+//           (attn.band.tree, csl/lib/reduce_op.csl) and broadcast of the totals (band.bc);
+//           xn = bf16((x·rsqrt(total/256 + eps))·(1 + w)); slices 0, 1: RoPE
+//           xn = bf16(bf16(xn·cos) + bf16(rot(xn)·[−sin, sin])); f16.
+//     V:    x = bf16(sums), f16.
+//     K, V with dims.FP8KV: instead of f16, E4M3 codes with one E8M0 scale per 32 values
+//           (ref/kv_pages.kv_encode: E = the smallest exponent in [-15, 7] with absmax <= 448·2^E):
+//           the segment is [8 words of codes, two per word in dim order | E8M0 byte] (9 words).
+//     Q, K, V: gather chain down the slice group (band.gather): send the own segment (ga.own words),
+//           then forward the ga.up words from the north; V is the exit and sends east on kv.qx along
+//           its row, so the KV pool's relays receive [v | k | q5 .. q0] (gen/region_attn.band_packet).
+//     G:    s = bf16(sigmoid(bf16(sums))) after the norm totals (while the core runs); receive ob[0..5][slice] from the
+//           slice's owner (attn.done color, 6·32 words); y = bf16(ob[h]·s); absmax into slot
+//           6·half + h of a 12-vector; band tree max and broadcast; scale = scale_of(max);
+//           FP8 operands (csl/lib/fp8.csl quantize_f16); keep the first 16, send
+//           [scale | operands 16..31] to the q row end above (band.land): the out-projection
+//           B-phase input, 16 operands + 1 scale per row end.
+//     Q:    receive the 9 landing words (B-phase input of this row).
+//   Every PE takes part in both band tree phases (zeros where it has nothing) and receives every
+//   broadcast.
+//
+// Colors and queues (all from gen/attn_band.py; nothing is hard-coded here)
+//   band.tree   tree / tree_res        reduce_op.csl (n = 12), phase 1 sum, phase 2 max
+//   band.bc     bc_c / bc_res          own send (root) / receives: totals, maxima (12)
+//   L.down/L.up lk                     32 A sums in; [scale | 8 words] out (Q, G)
+//   band.gather ga (.c_in .c_out .first .stage) / ga_res (.iq .oq .ut .t_own .t_fwd)
+//   attn.done   o_c / o_res (.iq .ut .t)   G: the slice owner's ob (NH·32 words)
+//   band.land   ld_c / ld_res (.iq/.oq .ut .t)  G sends, Q receives (9 words)
+//   One microthread per async stream: tree, bc, gather, o, land.
+//
+// Dataflow order and completion signal
+//   L.down sums -> step. A step ends when this PE's expected events are in (role-dependent counter);
+//   it then arms the next step's L.down receive. After the last step the PE unblocks the cmd
+//   stream. ts[step][BTS_*]: TSC at the sub-step boundaries; prec[step]: records (gen/attn_band.py).
+// Entry points (passes and launches: csl/lib/runctl.csl): a pass = STEPS steps (in a region: one
+// position, its NL attention layers in order). f_init arms the first pass (region tests: a host
+// barrier follows) and f_run starts it if f_init did not; ctl = [t0, l0] is read once, at that first
+// arm. At the end of a pass the PE re-arms itself for the next one at once: the layer and position
+// counters run on (one f_run per pass), the cache and the other per-layer state stay.
+param memcpy_params;
+param regions: u16;      // regions in the program, region = this PE's (csl/lib/runctl.csl NR, R)
+param region: u16;
+param dims;              // .STEPS .N_BTS .RECW .INW (input words per step) .NV .NL (attention layers) .FP8KV
+param role;              // .kind (0 Q, 1 K, 2 V, 3 G), .head, .slot (12-vector index), .rope, .root,
+param nrm;               // .eps .inv_hd (f32), .magic (u32), .newton
+param ex;                // band_math constants
+param rc;                // rope_math constants
+param tree;
+param tree_res;
+param bc_c: u16;
+param bc_res;            // .iq .oq .ut .t_vec
+param ga;                // .c_in .c_out .first .stage .own (segment words) .up (words forwarded)
+param ga_res;            // .iq .oq .ut .t_own .t_fwd
+param o_c: u16;
+param o_res;             // .iq .ut .t
+param ld_c: u16;
+param ld_res;            // .iq .oq .ut .t
+param lk;                // link to the region row end: .c_down .c_up .iq .oq .ut_dn .ut_up .t_in .t_up
+param tg;                // position tag (streamed verify): .on; the tree root: .c (color B), .iq, .ut, .t
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const bm = @import_module("band_math.csl", .{ .N = 32, .ex = ex });
+const rtree = @import_module("../lib/reduce_op.csl", .{ .cfg = tree, .res = tree_res });
+const fp8 = @import_module("../lib/fp8.csl", .{ .max_n = 32 });
+const rm = @import_module("rope_math.csl", .{ .N = 16, .c = rc });
+
+const STEPS: u16 = dims.STEPS;
+const N_BTS: u16 = dims.N_BTS;
+const RECW: u16 = dims.RECW;
+const INW: u16 = dims.INW;
+const NV: u16 = dims.NV;
+const NL: u16 = dims.NL;
+const N: u16 = 32;
+const SEGW: u16 = N / 2;                 // f16 words of the own packet segment
+const NO: u16 = 6 * N;                   // ob words from the owner (6 heads x 32)
+const LW: u16 = 1 + SEGW / 2;            // landing: scale + 16 f16 operands
+
+const KIND_Q: u16 = 0;
+const KIND_K: u16 = 1;
+const KIND_V: u16 = 2;
+const KIND_G: u16 = 3;
+const IS_Q: bool = role.kind == KIND_Q;
+const IS_K: bool = role.kind == KIND_K;
+const IS_V: bool = role.kind == KIND_V;
+const IS_G: bool = role.kind == KIND_G;
+const NORMED: bool = IS_Q or IS_K;
+const GATHER: bool = IS_Q or IS_K or IS_V;
+const ROOT: bool = role.root;
+const FIRST: bool = ga.first;
+const UP_WORDS: u16 = ga.up;             // words forwarded from the north (stage 0: none)
+const OWNW: u16 = ga.own;                // own segment words (16; FP8 K / V: 9)
+const QUANT: bool = dims.FP8KV and (IS_K or IS_V);
+const TAG: bool = tg.on;                 // the position from the tree's slot NV - 1 (the root receives the tag)
+const TAG_RX: bool = TAG and ROOT;
+const TAG_OUT: bool = TAG and IS_V;      // the packet's last word
+const P_SLOT: u16 = NV - 1;
+
+// events that end a step: tree x2 and the maxima broadcast (all), gather (Q/K/V), landing (Q, G)
+// events that end a step: tree x2 and the maxima (all), gather (Q/K/V), landing and the L.up send (Q, G)
+const N_EVENTS: u16 = 3 + (if (GATHER) 1 else 0) + (if (IS_Q or IS_G) 2 else 0);
+
+// input words: [w1 (32) x NL | inv_freq (16) | per step: sums (32, L.down), cos (32), sin_signed (32)]
+// (cos and sin_signed are written here: the device values of the step, for the host to check)
+const IN_W1: u16 = 0;
+const IN_INV: u16 = NL * N;
+const IN_STEP: u16 = NL * N + 16;
+const IN_SUMS: u16 = 0;
+const IN_COS: u16 = N;
+const IN_SIN: u16 = 2 * N;
+// record words per step
+const R_X: u16 = 0;          // Q/K: xn (after RoPE), V: x, G: sigmoid      (32 f32)
+const R_SEG: u16 = 32;       // Q/K/V: f16 segment, G: FP8 operands (f16)     (16 words)
+const R_Y: u16 = 48;         // G: y = bf16(ob·s); root: totals [48..60), maxima [60..72)
+const R_SCALE: u16 = 80;     // G: own scale
+const R_LAND: u16 = 81;      // Q: landed [scale | 8 operand words]          (9 words)
+
+const BTS_GO: u16 = 0;       // A sums received from the row end (L.down)
+const BTS_START: u16 = 1;    // step start
+const BTS_TREE1: u16 = 2;    // own tree-1 contribution ready, tree started
+const BTS_TOTALS: u16 = 3;   // totals available
+const BTS_READY: u16 = 4;    // Q/K: normalized (+RoPE) f16 segment ready; V: = start
+const BTS_SENT: u16 = 5;     // own segment sent
+const BTS_FWD: u16 = 6;      // forward done (gather part complete)
+const BTS_O: u16 = 7;        // G: ob received
+const BTS_TREE2: u16 = 8;    // G: absmax ready, tree 2 started (others: tree 2 started)
+const BTS_MAXIMA: u16 = 9;   // maxima available
+const BTS_QUANT: u16 = 10;   // G: operands ready, landing sent
+const BTS_LAND: u16 = 11;    // Q: landing received
+
+comptime {
+  @comptime_assert(N_BTS == BTS_LAND + 1 and INW == 3 * N and RECW >= R_LAND + LW);
+  @comptime_assert(tree.n == NV and role.slot < NV and (!TAG or role.slot < P_SLOT));
+}
+
+// ---------------------------------------------------------------- memory
+var pkts = @zeros([IN_STEP + STEPS * INW]u32);     // host input (f32 bits)
+var prec = @zeros([STEPS * RECW]u32);
+var ts = @zeros([STEPS * N_BTS]u32);
+var x = @zeros([N]f32);             // bf16(sums)
+var xn = @zeros([N]f32);            // normalized
+var xr = @zeros([N]f32);            // after RoPE
+var w1 = @zeros([N]f32);            // 1 + w (f32)
+var cs = @zeros([N]f32);
+var sn = @zeros([N]f32);
+var inv = @zeros([16]f32);         // RoPE rows: inverse frequencies of the slice
+var ctl = @zeros([2]u32);           // host: [t0, l0] of the launch
+var seg = @zeros([SEGW]u32);        // f16 packet segment
+var sig = @zeros([N]f32);           // G: sigmoid(gate)
+var obuf = @zeros([NO]f32);         // G: ob of the slice
+var y = @zeros([N]f32);             // G: bf16(ob·s)
+var ops = @zeros([N]u16);           // G: FP8 operands (f16 bits)
+var lpkt = @zeros([LW]u32);         // G: landing packet / Q: landed words
+var v1 = @zeros([NV]f32);           // tree phase 1 vector (root: totals)
+var v2 = @zeros([NV]f32);           // tree phase 2 vector (root: maxima)
+var bv = @zeros([NV]f32);           // received broadcast vector
+var upk = @zeros([LW]u32);          // G: [scale | operands 0..15] for L.up
+// cache/softmax/feeder symbols, exported for a uniform host API
+var kt = @zeros([1]u16); var vv = @zeros([1]u16); var orec = @zeros([1]f32); var obrec = @zeros([1]f32);
+var mrec = @zeros([1]f32); var fts = @zeros([1]u32);
+
+var kt_ptr: [*]u16 = &kt; var vv_ptr: [*]u16 = &vv; var orec_ptr: [*]f32 = &orec;
+var obrec_ptr: [*]f32 = &obrec; var ts_ptr: [*]u32 = &ts; var mrec_ptr: [*]f32 = &mrec;
+var prec_ptr: [*]u32 = &prec; var pkts_ptr: [*]u32 = &pkts; var fts_ptr: [*]u32 = &fts;
+var ctl_ptr: [*]u32 = &ctl;
+var tagw = @zeros([1]u32);          // TAG: the root's received tag; a v row's packet word
+var tag_parts: u16 = 0;             // TAG_OUT: 1 = forward done, 2 = p known; the word leaves at 3
+
+var step: u16 = 0;
+var tpos: u32 = 0;                  // position of this step (u32: contexts beyond 65,535)
+var lay: u16 = 0;                   // attention layer of this step
+var events: u16 = 0;
+var bc_phase: u16 = 0;              // 0: totals next, 1: maxima next
+var tree_phase: u16 = 0;
+var t_buf = @zeros([tsc.tsc_size_words]u16);
+fn now() u32 {
+  tsc.get_timestamp(&t_buf);
+  return @as(u32, t_buf[0]) | (@as(u32, t_buf[1]) << 16);
+}
+fn stamp(comptime slot: u16) void {
+  ts[step * N_BTS + slot] = now();
+}
+fn wait(cycles: u32) void {
+  const t0 = now();
+  while (now() - t0 < cycles) {}
+}
+
+fn v32(comptime a: [*]f32, comptime n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[i] });
+}
+fn u32v(comptime a: [*]u32, comptime n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[i] });
+}
+// f32 view of host input words [off, off + n)
+fn in_f32(off: u16, comptime n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &pkts[off]), .extent = n });
+}
+fn rec(off: u16, comptime n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &prec[step * RECW + off]), .extent = n });
+}
+fn rec_u(off: u16, comptime n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &prec[step * RECW + off]), .extent = n });
+}
+
+// ---------------------------------------------------------------- broadcast (band.bc)
+const bc_ut = @get_ut_id(bc_res.ut);
+fn bc_send(comptime src: [*]f32, comptime n: u16) void {
+  const out = @get_dsd(fabout_dsd, .{ .extent = n, .output_queue = @get_output_queue(bc_res.oq) });
+  @fmovs(out, v32(src, n), .{ .async = true, .ut_id = bc_ut });
+}
+fn bc_arm_vec() void {
+  const in = @get_dsd(fabin_dsd, .{ .extent = NV, .input_queue = @get_input_queue(bc_res.iq) });
+  @fmovs(v32(&bv, NV), in, .{ .async = true, .ut_id = bc_ut, .activate = @get_local_task_id(bc_res.t_vec) });
+}
+
+// ---------------------------------------------------------------- link (L.down / L.up)
+fn arm_in() void {
+  const in = @get_dsd(fabin_dsd, .{ .extent = N, .input_queue = @get_input_queue(lk.iq) });
+  const dst = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &pkts[IN_STEP + step * INW + IN_SUMS]), .extent = N });
+  @mov32(dst, in, .{ .async = true, .ut_id = @get_ut_id(lk.ut_dn), .activate = @get_local_task_id(lk.t_in) });
+}
+
+fn send_up(comptime src: [*]u32) void {
+  const out = @get_dsd(fabout_dsd, .{ .extent = LW, .output_queue = @get_output_queue(lk.oq) });
+  @mov32(out, u32v(src, LW), .{ .async = true, .ut_id = @get_ut_id(lk.ut_up), .activate = @get_local_task_id(lk.t_up) });
+}
+
+task got_in() void {
+  stamp(BTS_GO);
+  start_step();
+}
+
+// TAG_RX: the pass's tag, one word on color B (on the L.down microthread: it is armed only after the tag)
+fn arm_tag() void {
+  const in = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(tg.iq) });
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = &tagw, .extent = 1 }), in,
+         .{ .async = true, .ut_id = @get_ut_id(tg.ut), .activate = @get_local_task_id(tg.t) });
+}
+
+task got_tag() void {
+  arm_in();
+}
+
+// TAG_OUT: the packet's last word, p, once the forward is done and p is known (either order)
+fn tag_part(b: u16) void {
+  tag_parts |= b;
+  if (tag_parts == 3) {
+    tag_parts = 0;
+    tagw[0] = tpos;
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(ga_res.oq) }), tagw[0]);
+    event();
+  }
+}
+
+task up_sent() void {
+  event();
+}
+
+// ---------------------------------------------------------------- FP8 K / V (dims.FP8KV)
+var qh = @zeros([N]u16);            // f16 operands (E4M3 value · 2^-8)
+var qc = @zeros([N]u16);            // one E4M3 code per word
+var qt = @zeros([N / 2]u16);
+// seg = [codes of x, two per u16 in dim order (8 words) | E8M0 byte (word 8)]; bit-exact with
+// ref/kv_pages.kv_encode: E from the f32 bits of absmax (448 = 1.75·2^8), codes = E4M3FN(x / 2^E)
+fn kv_quant(x: [*]f32) void {
+  const bits = @bitcast(u32, fp8.absmax(x, N));
+  var b: i32 = @as(i32, (bits >> 23) & 0xFF) - 8;               // E8M0 byte = E + 127
+  if ((bits & 0x7FFFFF) > 0x600000) { b += 1; }
+  if (b < 112) { b = 112; }                                     // E in [-15, 7]: code·2^E exact in f16
+  if (b > 134) { b = 134; }
+  fp8.quantize_f16(x, N, @bitcast(f32, @as(u32, b) << 23), @ptrcast([*]f16, &qh));
+  fp8.codes_from_f16(@ptrcast([*]f16, &qh), N, &qc);
+  const s16 = @ptrcast([*]u16, &seg);
+  const odd = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &qc[1]), .extent = N / 2, .stride = 2 });
+  const even = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &qc), .extent = N / 2, .stride = 2 });
+  const tv = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &qt), .extent = N / 2 });
+  @sll16(tv, odd, @as(u16, 8));
+  @or16(@get_dsd(mem1d_dsd, .{ .base_address = s16, .extent = N / 2 }), even, tv);
+  s16[N / 2] = @as(u16, b);
+  s16[N / 2 + 1] = 0;
+}
+
+// ---------------------------------------------------------------- gather (band.gather)
+const ga_ut = @get_ut_id(ga_res.ut);
+fn send_own() void {
+  const out = @get_dsd(fabout_dsd, .{ .extent = OWNW, .output_queue = @get_output_queue(ga_res.oq) });
+  @mov32(out, u32v(&seg, OWNW), .{ .async = true, .ut_id = ga_ut, .activate = @get_local_task_id(ga_res.t_own) });
+}
+
+task own_sent() void {
+  stamp(BTS_SENT);
+  if (FIRST) {
+    stamp(BTS_FWD);
+    event();
+  } else {
+    const in = @get_dsd(fabin_dsd, .{ .extent = UP_WORDS, .input_queue = @get_input_queue(ga_res.iq) });
+    const out = @get_dsd(fabout_dsd, .{ .extent = UP_WORDS, .output_queue = @get_output_queue(ga_res.oq) });
+    @mov32(out, in, .{ .async = true, .ut_id = ga_ut, .activate = @get_local_task_id(ga_res.t_fwd) });
+  }
+}
+
+task fwd_done() void {
+  stamp(BTS_FWD);
+  if (TAG_OUT) { tag_part(1); } else { event(); }
+}
+
+// ---------------------------------------------------------------- per-step work
+fn load_step() void {
+  bm.round_bf16_from(in_f32(IN_STEP + step * INW + IN_SUMS, N), &x);
+}
+
+fn rsqrt(v: f32) f32 {
+  var r = @bitcast(f32, nrm.magic - (@bitcast(u32, v) >> 1));
+  const h = v * 0.5;
+  for (@range(u16, nrm.newton)) |_| {
+    const rr = r * r;
+    const hrr = h * rr;
+    const c = 1.5 - hrr;
+    r = r * c;
+  }
+  return r;
+}
+
+fn start_step() void {
+  stamp(BTS_START);
+  events = 0;
+  bc_phase = 0;
+  tree_phase = 0;
+  load_step();
+  if (NORMED) {
+    v1[role.slot] = bm.sumsq(&x);
+  }
+  if (TAG_RX) {
+    v1[P_SLOT] = @as(f32, tagw[0] & 0x1FFFF);
+  }
+  if (IS_Q) {
+    const in = @get_dsd(fabin_dsd, .{ .extent = LW, .input_queue = @get_input_queue(ld_res.iq) });
+    @mov32(u32v(&lpkt, LW), in, .{ .async = true, .ut_id = @get_ut_id(ld_res.ut), .activate = @get_local_task_id(ld_res.t) });
+  }
+  stamp(BTS_TREE1);
+  rtree.start(&v1, false);
+  if (!ROOT) {
+    bc_arm_vec();
+  }
+  if (IS_V) {
+    if (QUANT) { kv_quant(&x); } else { bm.to_f16(&x, @ptrcast([*]f16, &seg)); }
+    stamp(BTS_READY);
+    send_own();
+    @fmovs(rec(R_X, N), v32(&x, N));
+    @mov32(rec_u(R_SEG, SEGW), u32v(&seg, SEGW));
+  }
+  if (IS_G) {
+    const in = @get_dsd(fabin_dsd, .{ .extent = NO, .input_queue = @get_input_queue(o_res.iq) });
+    @fmovs(v32(&obuf, NO), in, .{ .async = true, .ut_id = @get_ut_id(o_res.ut), .activate = @get_local_task_id(o_res.t) });
+  }
+}
+
+// totals of tree 1 are in t (root: v1; others: the broadcast)
+fn on_totals(comptime t: [*]f32) void {
+  stamp(BTS_TOTALS);
+  if (TAG) {                         // the pass's position: a rollback re-prepares cos / sin
+    const p = @as(u32, t[P_SLOT]);
+    if (p != tpos) {
+      tpos = p;
+      if (role.rope) { rm.cos_sin(@as(f32, tpos), &inv, &cs, &sn); }
+    }
+    if (TAG_OUT) { tag_part(2); }
+  }
+  if (NORMED) {
+    const v = t[role.slot] * nrm.inv_hd + nrm.eps;
+    bm.normalize(&x, rsqrt(v), &w1, &xn);
+    if (role.rope) {
+      bm.rope(&xn, &cs, &sn, &xr);
+    } else {
+      @fmovs(v32(&xr, N), v32(&xn, N));
+    }
+    if (QUANT) { kv_quant(&xr); } else { bm.to_f16(&xr, @ptrcast([*]f16, &seg)); }
+    stamp(BTS_READY);
+    send_own();
+    @fmovs(rec(R_X, N), v32(&xr, N));
+    @mov32(rec_u(R_SEG, SEGW), u32v(&seg, SEGW));
+  }
+  if (IS_G) {
+    // sigmoid(gate) here, not at the step start: a leader of the band tree is often a gate row,
+    // and its tree task must not wait behind ~1.4k cycles of vector work
+    bm.sigmoid(&x, &sig);
+    @fmovs(rec(R_X, N), v32(&sig, N));
+  }
+  if (!IS_G) {
+    stamp(BTS_TREE2);
+    rtree.start(&v2, true);
+  }
+  if (ROOT) {
+    @fmovs(rec(R_Y, NV), v32(t, NV));
+  }
+}
+
+// maxima of tree 2 are in t
+fn on_maxima(comptime t: [*]f32) void {
+  stamp(BTS_MAXIMA);
+  if (IS_G) {
+    const s = fp8.scale_of(t[role.slot]);
+    fp8.quantize_f16(&y, N, s, @ptrcast([*]f16, &ops));
+    lpkt[0] = @bitcast(u32, s);
+    const ops32 = @ptrcast([*]u32, &ops);
+    @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &lpkt[1]), .extent = SEGW / 2 }),
+           @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &ops32[SEGW / 2]), .extent = SEGW / 2 }));
+    const out = @get_dsd(fabout_dsd, .{ .extent = LW, .output_queue = @get_output_queue(ld_res.oq) });
+    @mov32(out, u32v(&lpkt, LW), .{ .async = true, .ut_id = @get_ut_id(ld_res.ut), .activate = @get_local_task_id(ld_res.t) });
+    upk[0] = @bitcast(u32, s);
+    @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &upk[1]), .extent = SEGW / 2 }),
+           @get_dsd(mem1d_dsd, .{ .base_address = ops32, .extent = SEGW / 2 }));
+    send_up(&upk);
+    stamp(BTS_QUANT);
+    @mov32(rec_u(R_SEG, SEGW), @get_dsd(mem1d_dsd, .{ .base_address = ops32, .extent = SEGW }));
+    prec[step * RECW + R_SCALE] = @bitcast(u32, s);
+  }
+  if (ROOT) {
+    @fmovs(rec(R_Y + NV, NV), v32(t, NV));
+  }
+  event();
+}
+
+task tree_done() void {
+  if (tree_phase == 0) {
+    tree_phase = 1;
+    if (ROOT) {
+      bc_send(&v1, NV);
+      on_totals(&v1);
+    }
+  } else {
+    if (ROOT) {
+      bc_send(&v2, NV);
+      on_maxima(&v2);
+    }
+  }
+  event();
+}
+
+task got_vec() void {
+  if (bc_phase == 0) {
+    bc_phase = 1;
+    bc_arm_vec();                      // maxima next
+    on_totals(&bv);
+  } else {
+    on_maxima(&bv);
+  }
+}
+
+task got_o() void {
+  stamp(BTS_O);
+  const ob_h = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> obuf[@as(i16, role.head * N) + i] });
+  @fmuls(v32(&y, N), ob_h, v32(&sig, N));
+  bm.round_bf16(&y);
+  v2[role.slot] = fp8.absmax(&y, N);
+  @fmovs(rec(R_Y, N), v32(&y, N));
+  stamp(BTS_TREE2);
+  rtree.start(&v2, true);
+}
+
+task land_done() void {
+  if (IS_Q) {
+    stamp(BTS_LAND);
+    @mov32(rec_u(R_LAND, LW), u32v(&lpkt, LW));
+    send_up(&lpkt);                    // [scale | operands 16..31] of the gate row below -> row end
+  }
+  event();
+}
+
+// inputs of step `step` (layer lay, position tpos): w1 of the layer, cos/sin of the position
+fn prep() void {
+  if (NORMED) {
+    @fmovs(v32(&w1, N), in_f32(IN_W1 + lay * N, N));
+  }
+  if (role.rope) {
+    rm.cos_sin(@as(f32, tpos), &inv, &cs, &sn);
+  }
+}
+
+// the step's cos / sin into its record slots, at the end of the step (prep() of the next step, or of
+// the next pass's first step, overwrites cs, sn)
+fn record_rope() void {
+  if (role.rope) {
+    const base = IN_STEP + step * INW;
+    @fmovs(in_f32(base + IN_COS, N), v32(&cs, N));
+    @fmovs(in_f32(base + IN_SIN, N), v32(&sn, N));
+  }
+}
+
+fn event() void {
+  events += 1;
+  if (events == N_EVENTS) {
+    @fmovs(v32(&v1, NV), 0.0);         // tree vectors for the next step (off the critical path)
+    @fmovs(v32(&v2, NV), 0.0);
+    record_rope();
+    step += 1;
+    lay += 1;
+    if (lay == NL) {
+      lay = 0;
+      tpos += 1;
+    }
+    if (step < STEPS) {
+      prep();
+      arm_in();
+    } else {
+      finish();
+    }
+  }
+}
+
+fn arm_pass() void {
+  step = 0;
+  prep();
+  if (TAG_RX) { arm_tag(); } else { arm_in(); }
+}
+
+fn arm_first() void {
+  tsc.enable_tsc();
+  tpos = ctl[0];
+  lay = @as(u16, ctl[1]);
+  if (role.rope) {
+    @fmovs(v32(&inv, 16), in_f32(IN_INV, 16));
+  }
+  arm_pass();
+}
+
+const rctl = @import_module("../lib/runctl.csl", .{ .NR = regions, .R = region });
+var armed: bool = false;
+fn finish() void {           // end of a pass: re-arm the next one, then join with its launch
+  arm_pass();
+  if (rctl.pass_done()) { sys_mod.unblock_cmd_stream(); }
+}
+
+fn f_init() void {
+  if (!armed) { arm_first(); }
+  armed = true;
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void {
+  if (!rctl.mine()) { sys_mod.unblock_cmd_stream(); return; }
+  if (!armed) { arm_first(); }
+  armed = true;
+  if (rctl.run()) { sys_mod.unblock_cmd_stream(); }
+}
+
+comptime {
+  @initialize_queue(@get_output_queue(bc_res.oq), .{ .color = @get_color(bc_c) });
+  if (!ROOT) {
+    @initialize_queue(@get_input_queue(bc_res.iq), .{ .color = @get_color(bc_c) });
+  }
+  if (GATHER) {
+    @initialize_queue(@get_output_queue(ga_res.oq), .{ .color = @get_color(ga.c_out) });
+    @bind_local_task(own_sent, @get_local_task_id(ga_res.t_own));
+    if (!FIRST) {
+      @initialize_queue(@get_input_queue(ga_res.iq), .{ .color = @get_color(ga.c_in) });
+      @bind_local_task(fwd_done, @get_local_task_id(ga_res.t_fwd));
+    }
+  }
+  if (IS_G) {
+    @initialize_queue(@get_input_queue(o_res.iq), .{ .color = @get_color(o_c) });
+    @bind_local_task(got_o, @get_local_task_id(o_res.t));
+    @initialize_queue(@get_output_queue(ld_res.oq), .{ .color = @get_color(ld_c) });
+  }
+  if (IS_Q) {
+    @initialize_queue(@get_input_queue(ld_res.iq), .{ .color = @get_color(ld_c) });
+  }
+  if (IS_Q or IS_G) {
+    @bind_local_task(land_done, @get_local_task_id(ld_res.t));
+  }
+  @bind_local_task(tree_done, @get_local_task_id(tree_res.done));
+  @bind_local_task(got_vec, @get_local_task_id(bc_res.t_vec));
+  @initialize_queue(@get_input_queue(lk.iq), .{ .color = @get_color(lk.c_down) });
+  @bind_local_task(got_in, @get_local_task_id(lk.t_in));
+  if (TAG_RX) {
+    @comptime_assert(ROOT and tg.ut == lk.ut_dn);
+    @initialize_queue(@get_input_queue(tg.iq), .{ .color = @get_color(tg.c) });
+    @bind_local_task(got_tag, @get_local_task_id(tg.t));
+  }
+  if (IS_Q or IS_G) {
+    @initialize_queue(@get_output_queue(lk.oq), .{ .color = @get_color(lk.c_up) });
+    @bind_local_task(up_sent, @get_local_task_id(lk.t_up));
+  }
+  @export_symbol(kt_ptr, "kt"); @export_symbol(vv_ptr, "vv"); @export_symbol(orec_ptr, "orec");
+  @export_symbol(obrec_ptr, "obrec"); @export_symbol(ts_ptr, "ts"); @export_symbol(mrec_ptr, "mrec");
+  @export_symbol(prec_ptr, "prec"); @export_symbol(pkts_ptr, "pkts"); @export_symbol(fts_ptr, "fts");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

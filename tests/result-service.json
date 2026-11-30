@@ -1,0 +1,112 @@
+{
+ "passed": true,
+ "python": "3.13.11",
+ "checks": [
+  {
+   "check": "resident_turns",
+   "status": "passed",
+   "seconds": 0.03,
+   "turns": [
+    {
+     "prompt": 17,
+     "cached": 0,
+     "fed": 17,
+     "decode_tok_s": 529.3,
+     "context_used": 22
+    },
+    {
+     "prompt": 44,
+     "cached": 22,
+     "fed": 22,
+     "decode_tok_s": 529.3,
+     "context_used": 52
+    },
+    {
+     "prompt": 69,
+     "cached": 52,
+     "fed": 17,
+     "decode_tok_s": 529.3,
+     "context_used": 72
+    }
+   ],
+   "resets": 1,
+   "recorded": [
+    "conversation-0.json",
+    "conversation-1.json"
+   ]
+  },
+  {
+   "check": "context_limit",
+   "status": "passed",
+   "seconds": 0.02,
+   "generated": 145,
+   "context_left": 0,
+   "refused": "the conversation has 177 tokens and the context holds 160: start a new conversation"
+  },
+  {
+   "check": "stop_and_cancel",
+   "status": "passed",
+   "seconds": 0.21,
+   "stop_string_tokens": 11,
+   "cancelled_after": 5
+  },
+  {
+   "check": "reload_policy",
+   "status": "passed",
+   "seconds": 0.23,
+   "without": "the wafer holds another conversation, and this build cannot start a new one without reloading the program: continue that conversation, or restart the server (or run it with --allow-reload)",
+   "with_allow_reload": "starting a new conversation: this build reloads the program for it (a new CS-3 job and 10-40 min of loading)"
+  },
+  {
+   "check": "http_session",
+   "status": "passed",
+   "seconds": 0.14,
+   "stream_chunks": 8,
+   "final_timings": {
+    "ttft_s": 0.001,
+    "queue_s": 0.0,
+    "total_s": 0.001,
+    "host_decode_tok_s": 22342.182,
+    "prompt_cached": 0,
+    "clock": "wafer corner TSC (749 MHz)",
+    "prompt_positions": 17,
+    "prefill_s": 0.032,
+    "prefill_tok_s": 529.327,
+    "generated": 6,
+    "decode_s": 0.009,
+    "decode_tok_s": 529.327,
+    "finish": "eos"
+   },
+   "context": {
+    "used": 22,
+    "max": 18496,
+    "left": 18474
+   },
+   "responses_events": [
+    "response.completed",
+    "response.content_part.added",
+    "response.content_part.done",
+    "response.created",
+    "response.output_item.added",
+    "response.output_item.done",
+    "response.output_text.delta",
+    "response.output_text.done"
+   ],
+   "responses_cached": 32
+  },
+  {
+   "check": "launcher",
+   "status": "passed",
+   "seconds": 21.34,
+   "client_lines": [
+    "[wafer 529.3 tok/s | first token 0.04 s (prefill 18 tok, 0.03 s) | 7 tokens | context 24 / 18,496, 18,472 left | CS-3 hold 10 min left]",
+    "[wafer 529.3 tok/s | first token 0.04 s (prefill 19 tok, 0.04 s, 24 resident) | 6 tokens | context 48 / 18,496, 18,448 left | CS-3 hold 10 min left]",
+    "[wafer 529.3 tok/s | first token 0.03 s (prefill 16 tok, 0.03 s) | 5 tokens | context 20 / 18,496, 18,476 left | CS-3 hold 10 min left]"
+   ],
+   "idle_sigterm": "clean",
+   "sigterm_during_reply": "stopping: signal SIGTERM",
+   "max_hold": "stopping: the maximum hold time (0 min) is over",
+   "idle_release": "stopping: no request for 0 min (--idle-release)"
+  }
+ ]
+}

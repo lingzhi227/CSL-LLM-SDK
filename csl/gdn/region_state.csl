@@ -1,0 +1,438 @@
+// region_state.csl — region version of csl/gdn/state.csl (GDN state PE inside the region,
+// gen/region_band.py): the same program with region run control (f_init + barrier + f_run,
+// either order of finishing and f_run) and per-layer state (see below).
+// Per-layer state: the host symbols S / wgt hold every GDN layer's state and norm weight.
+//
+// state.csl — Gated DeltaNet state PE (WSE-3, SDK 2.10.1).
+//
+// What the PE does
+//   Holds S[0:KD, v] (f32, column-major) for its VB value columns v of one value head;
+//   the head's 128 columns are spread over P = 128 / VB state PEs (gen/gdn.py). The state
+//   persists across the T token steps of a launch. Per step:
+//     1. receive the token packet from the row's feeder (gdn.in) in three async receives:
+//          k (KD)  -> products S_j * k while q streams in
+//          q (KD)  -> products S_j * q, accumulate, combine
+//          tail    =  decay = exp(g), beta, kq, r_k, s_q, the row's v and gate slices
+//        k and q may arrive un-normalized (the band's row ends send silu(conv) values):
+//        r_k and s_q are the L2-norm factors (s_q includes 1/sqrt(KD)), folded into the
+//        scalars below; kq = (r_k k) . (s_q q). A feeder that sends normalized vectors
+//        sends r_k = s_q = 1 (exact: no change).
+//     2. dot products of the OLD state:  Sk_j = r_k (S_j . k),  Sq_j = s_q (S_j . q)
+//          (f32 products, NACC interleaved accumulators, one combine op)
+//        delta_j = (v_j - decay*Sk_j) * beta
+//        o_j     = decay*Sq_j + kq*delta_j      (= ((decay S + k delta^T)^T q)_j)
+//     3. gated RMSNorm, pass 1 (sum): ob = bf16(o); partial = sum_j ob_j^2; reduce2 along
+//        the state row to the root column (norm_row), then along it to the norm root
+//        (norm_col); the root computes r = rsqrt(total/KD + EPS) and broadcasts it.
+//     4. on r: o_n_j = bf16(bf16(w_j * bf16(ob_j * r)) * gate_j)  (Qwen3_5RMSNormGated);
+//        pass 2 (max) of max_j |o_n_j| over the same lines; the root broadcasts the FP8
+//        group scale fp8.scale_of(max). In parallel o_n goes west to the row's feeder in
+//        a one-hot gather (gdn.gather: a sum chain over a GW-vector that is -0.0 except at
+//        this PE's slots; -0.0 is the additive identity, so values and signed zeros arrive
+//        unchanged). The feeder quantizes the row with the scale (exact vLLM semantics).
+//     5. state update after this PE's pass 2 is done (off the critical path):
+//        S = decay*S;  S_j += k * (r_k delta_j); then prepare the next step.
+//   bf16() is scalar.csl round_bf16 (RNE on the bit pattern).
+//
+// Colors and queues (all from gen/gdn.py; queue ids are allocated per PE for the roles
+//   it has, so unused fields of a res struct are never analysed)
+//   gdn.in          in_c / in_res (.iq .ut .t_k .t_q .t_tail): own three-part receive
+//   gdn.norm_row    row / row_res     (csl/gdn/reduce2.csl, n = 1, sum then max pass)
+//   gdn.norm_col    colr / col_res    (root column only; elsewhere a no-op config)
+//   gdn.norm_bcast  bc / bc_res       (collectives multicast, 1 word, twice per step: r, scale)
+//   gdn.gather      gat / gat_res     (collectives reduce, n = GW, root = the feeder)
+//
+// Dataflow order and completion signal
+//   prepare_step (f_init or f_run, and the end of each step) zeroes the sums and arms the k and r
+//   receives; everything else is arrival-driven. A step ends when the update, this PE's
+//   gather stage and (receivers) the scale word are done. After the last step the PE
+//   unblocks the cmd stream. ts[step][TS_*] records this PE's TSC per sub-step.
+param memcpy_params;
+param NR: u16;         // regions in the program; R = this PE's (csl/lib/runctl.csl)
+param R: u16;
+param dims;              // .KD .VB .T .NACC .N_TS .GW
+param EPS: f32;          // RMSNorm variance epsilon
+param RSQRT_MAGIC: u32;  // Newton rsqrt initial-guess constant
+param NEWTON: u16;       // Newton steps of the rsqrt
+param pk;                // packet word offsets: .k .q .decay .beta .kq .rk .sq .v .gate .n
+param role;              // .col (column in the block), .row_root (on the root column), .norm_root
+param in_c: u16;         // gdn.in color
+param in_res;
+param row;
+param row_res;
+param colr;
+param col_res;
+param bc;
+param bc_res;
+param gat;
+param gat_res;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const fp8 = @import_module("../lib/fp8.csl", .{ .max_n = 2 });
+const sc = @import_module("scalar.csl", .{ .RSQRT_MAGIC = RSQRT_MAGIC, .NEWTON = NEWTON });
+const rrow = @import_module("reduce2.csl", .{ .cfg = row, .res = row_res });
+const rcol = @import_module("reduce2.csl", .{ .cfg = colr, .res = col_res });
+const mbc = @import_module("../lib/collectives.csl", .{ .cfg = bc, .res = bc_res });
+const rgat = @import_module("../lib/collectives.csl", .{ .cfg = gat, .res = gat_res });
+
+const KD: u16 = dims.KD;
+const VB: u16 = dims.VB;
+const T: u16 = dims.T;
+const NACC: u16 = dims.NACC;
+const N_TS: u16 = dims.N_TS;
+const GW: u16 = dims.GW;                 // values per state row (gather width)
+const NPK: u16 = pk.n;
+const W2: u16 = 2 * VB;                  // products per key row: (k, q) x VB columns
+const NPROD: u16 = W2 * KD;
+const A: u16 = NACC / W2;                // accumulators per dot product
+const INV_KD: f32 = 1.0 / @as(f32, KD);  // mean over the head (power of two: exact)
+const V_OWN: u16 = pk.v + role.col * VB;       // this PE's v slice in the packet
+const G_OWN: u16 = pk.gate + role.col * VB;    // this PE's gate slice
+const SLOT: u16 = role.col * VB;               // this PE's slots in the gather vector
+const NEG_ZERO: f32 = -0.0;                    // additive identity that keeps signed zeros
+
+
+// timestamps per step
+const TS_K: u16 = 0;          // k arrived
+const TS_MULK: u16 = 1;       // S * k products done
+const TS_Q: u16 = 2;          // q arrived
+const TS_DOTS: u16 = 3;       // Sk, Sq combined
+const TS_TAIL: u16 = 4;       // tail (scalars, v, gate) arrived
+const TS_O: u16 = 5;          // o (and ob, partial) ready
+const TS_RED: u16 = 6;        // pass 1 started
+const TS_TOTAL: u16 = 7;      // this PE's last pass-1 part done (root: total in ysq)
+const TS_FACTOR: u16 = 8;     // r received (root: r computed and sent)
+const TS_ON: u16 = 9;         // o_n done, pass 2 and the gather started
+const TS_P2: u16 = 10;        // this PE's last pass-2 part done (root: scale sent)
+const TS_UPD: u16 = 11;       // state update done
+const TS_END: u16 = 12;       // step finished (update, gather, scale word)
+
+comptime {
+  @comptime_assert(pk.k == 0 and pk.q == KD and pk.decay == 2 * KD);   // receive order k, q, tail
+  @comptime_assert(NACC % W2 == 0 and NPROD % NACC == 0 and N_TS == TS_END + 1 and gat.n == GW);
+}
+
+// ---------------------------------------------------------------- memory
+var S = @zeros([VB * KD]f32);       // S[:, own column j] at S[j*KD ..]
+var pkt = @zeros([NPK]f32);         // token packet
+var prod = @zeros([NPROD]f32);      // prod[i*W2 + m*VB + j] = S_j[i] * (k, q)_m[i]
+var acc = @zeros([NACC]f32);
+var dots = @zeros([W2]f32);         // [S_j.k for j < VB, S_j.q for j < VB]
+var tk = @zeros([KD]f32);           // k * (r_k delta_j) (update scratch)
+var ob = @zeros([VB]f32);           // bf16(o)
+var dk = @zeros([VB]f32);           // r_k * delta_j
+var ysq = @zeros([1]f32);           // pass 1: partial sum of squares -> row sum -> total (root)
+var ymax = @zeros([1]f32);          // pass 2: max |o_n| -> row max -> head max (root)
+var y16 = @zeros([GW]f32);          // gather vector (one-hot over -0.0)
+var rbuf = @zeros([1]u32);          // broadcast word 1: r (f32 bits)
+var sbuf = @zeros([1]u32);          // broadcast word 2: FP8 scale (f32 bits)
+var wgt = @zeros([VB]f32);          // norm weight (bf16 values), working copy
+var Sl = @zeros([T * VB * KD]f32);  // host: S of GDN layer t (step t, P = 1)
+var wl = @zeros([T * VB]f32);       // host: norm weight of GDN layer t
+var o = @zeros([T * VB]f32);        // outputs per step: o (f32), o_n (bf16 values)
+var on = @zeros([T * VB]f32);
+var ts = @zeros([T * N_TS]u32);
+// symbols of the other programs of the GDN layouts (uniform host API)
+var pkts = @zeros([1]u32); var fts = @zeros([1]u32); var sums = @zeros([1]f32); var cw = @zeros([1]f32);
+var hist = @zeros([1]f32); var tab = @zeros([1]u16); var gtab = @zeros([1]f32); var par = @zeros([1]f32);
+var q16 = @zeros([1]u16); var scl = @zeros([1]f32); var dbg = @zeros([1]f32);
+
+var S_ptr: [*]f32 = &Sl; var wgt_ptr: [*]f32 = &wl; var o_ptr: [*]f32 = &o; var on_ptr: [*]f32 = &on;
+var ts_ptr: [*]u32 = &ts; var pkts_ptr: [*]u32 = &pkts; var fts_ptr: [*]u32 = &fts;
+var sums_ptr: [*]f32 = &sums; var cw_ptr: [*]f32 = &cw; var hist_ptr: [*]f32 = &hist; var tab_ptr: [*]u16 = &tab;
+var gtab_ptr: [*]f32 = &gtab; var par_ptr: [*]f32 = &par; var q16_ptr: [*]u16 = &q16; var scl_ptr: [*]f32 = &scl;
+var dbg_ptr: [*]f32 = &dbg;
+
+var step: u16 = 0;
+var left: u16 = 0;                  // parts of the step still running (see finish_part)
+var t_buf = @zeros([tsc.tsc_size_words]u16);
+fn now() u32 {
+  tsc.get_timestamp(&t_buf);
+  return @as(u32, t_buf[0]) | (@as(u32, t_buf[1]) << 16);
+}
+fn stamp(comptime slot: u16) void {
+  ts[step * N_TS + slot] = now();
+}
+
+// ---------------------------------------------------------------- DSDs (compile time)
+const KD_I: i16 = @as(i16, KD);
+const VB_I: i16 = @as(i16, VB);
+const W2_I: i16 = @as(i16, W2);
+const Q_I: i16 = @as(i16, pk.q);
+const TAIL_I: i16 = @as(i16, pk.decay);
+// products: prod[i][0][j] = S_j[i] * k[i],  prod[i][1][j] = S_j[i] * q[i]
+const prod_k = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{KD, VB} -> prod[W2_I * i + j] });
+const prod_q = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{KD, VB} -> prod[W2_I * i + VB_I + j] });
+const s_ij = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{KD, VB} -> S[KD_I * j + i] });
+const k_ij = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{KD, VB} -> pkt[i] });
+const q_ij = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{KD, VB} -> pkt[Q_I + i] });
+// accumulate: acc[a] += prod[NACC*n + a]  (zero stride over n: NACC interleaved chains)
+const acc_into = @get_dsd(mem4d_dsd, .{ .tensor_access = |n, a|{NPROD / NACC, NACC} -> acc[a] });
+const prod_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NPROD} -> prod[i] });
+const acc_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NACC} -> acc[i] });
+// combine: dots[m] = sum_a acc[W2*a + m]  (consecutive writes W2 >= 2 apart)
+const dots_into = @get_dsd(mem4d_dsd, .{ .tensor_access = |a, m|{A, W2} -> dots[m] });
+const dots_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |m|{W2} -> dots[m] });
+// update
+const s_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VB * KD} -> S[i] });
+const s_col0 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KD} -> S[i] });
+const k_vec = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KD} -> pkt[i] });
+const tk_vec = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KD} -> tk[i] });
+const y16_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{GW} -> y16[i] });
+
+// ---------------------------------------------------------------- input (gdn.in)
+const iq_in = @get_input_queue(in_res.iq);
+const ut_in = @get_ut_id(in_res.ut);
+const t_k = @get_local_task_id(in_res.t_k);
+const t_q = @get_local_task_id(in_res.t_q);
+const t_tail = @get_local_task_id(in_res.t_tail);
+const rx_k_mem = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KD} -> pkt[i] });
+const rx_q_mem = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KD} -> pkt[Q_I + i] });
+const rx_tail_mem = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NPK - 2 * KD} -> pkt[TAIL_I + i] });
+const rx_k = @get_dsd(fabin_dsd, .{ .extent = KD, .input_queue = iq_in });
+const rx_q = @get_dsd(fabin_dsd, .{ .extent = KD, .input_queue = iq_in });
+const rx_tail = @get_dsd(fabin_dsd, .{ .extent = NPK - 2 * KD, .input_queue = iq_in });
+
+// ---------------------------------------------------------------- per-step tasks
+// Before a step (off the critical path): zero the sums, arm the r and k receives.
+fn prepare_step() void {
+  @fmovs(acc_all, 0.0);
+  @fmovs(dots_all, 0.0);
+  if (!role.norm_root) {
+    mbc.arm(&rbuf);
+  }
+  @mov32(rx_k_mem, rx_k, .{ .async = true, .ut_id = ut_in, .activate = t_k });
+}
+
+// 1. k arrived: arm q, start the k products.
+task got_k() void {
+  stamp(TS_K);
+  @mov32(rx_q_mem, rx_q, .{ .async = true, .ut_id = ut_in, .activate = t_q });
+  if (step == 0) { load_S(0); }             // layer 0's S (see swap_layer)
+  @fmuls(prod_k, s_ij, k_ij);
+  stamp(TS_MULK);
+}
+
+// 2a. q arrived: arm the tail, q products, accumulate, combine.
+task got_q() void {
+  stamp(TS_Q);
+  @mov32(rx_tail_mem, rx_tail, .{ .async = true, .ut_id = ut_in, .activate = t_tail });
+  @fmuls(prod_q, s_ij, q_ij);
+  @fadds(acc_into, acc_into, prod_all);
+  @fadds(dots_into, dots_into, acc_all);
+  stamp(TS_DOTS);
+}
+
+// 2b + 3. tail arrived (always after got_q: it is armed there): delta, o, pass 1.
+task got_tail() void {
+  stamp(TS_TAIL);
+  const decay = pkt[pk.decay];
+  const beta = pkt[pk.beta];
+  const kq = pkt[pk.kq];
+  const rk = pkt[pk.rk];
+  const sq = pkt[pk.sq];
+  var ss: f32 = 0.0;
+  for (@range(u16, VB)) |j| {
+    const sk_j = rk * dots[j];
+    const sq_j = sq * dots[VB + j];
+    const pred = decay * sk_j;
+    const diff = pkt[V_OWN + j] - pred;
+    const d = diff * beta;
+    const a1 = decay * sq_j;
+    const a2 = kq * d;
+    const oj = a1 + a2;
+    const b = sc.round_bf16(oj);
+    dk[j] = rk * d;
+    o[step * VB + j] = oj;
+    ob[j] = b;
+    ss = ss + b * b;              // b*b is exact (8-bit significands)
+  }
+  ysq[0] = ss;
+  stamp(TS_O);
+  rrow.start(&ysq, false);
+  stamp(TS_RED);
+}
+
+// 3 / 4. reduction stages of both passes. Each instance completes twice per step (sum,
+// then max), so the parity of its completion count names the pass; a global "current
+// pass" could be wrong when a pass-1 done task runs after the r broadcast has started pass 2.
+var row_n: u16 = 0;
+var col_n: u16 = 0;
+task row_done() void {
+  row_n += 1;
+  const second = (row_n & 1) == 0;
+  if (role.row_root) {
+    if (second) {
+      rcol.start(&ymax, true);
+    } else {
+      rcol.start(&ysq, false);
+    }
+  } else if (second) {
+    pass2_done();
+  } else {
+    stamp(TS_TOTAL);
+  }
+}
+
+task col_done() void {
+  col_n += 1;
+  const second = (col_n & 1) == 0;
+  if (!second) {
+    stamp(TS_TOTAL);
+    if (role.norm_root) {
+      const r = sc.rsqrt(ysq[0] * INV_KD + EPS);
+      rbuf[0] = @bitcast(u32, r);
+      mbc.send(&rbuf);
+      factor(r);
+    }
+  } else {
+    if (role.norm_root) {
+      sbuf[0] = @bitcast(u32, fp8.scale_of(ymax[0]));
+      mbc.send(&sbuf);
+    }
+    pass2_done();
+  }
+}
+
+var got_r: bool = false;
+task bc_done() void {
+  if (!role.norm_root) {
+    if (!got_r) {
+      got_r = true;
+      factor(@bitcast(f32, rbuf[0]));
+      mbc.arm(&sbuf);             // the scale word follows on the same color
+    } else {
+      got_r = false;
+      finish_part();
+    }
+  }
+}
+
+task gat_done() void {
+  finish_part();
+}
+
+// 4. gated norm output; pass 2 (max) and the gather start together.
+fn factor(r: f32) void {
+  stamp(TS_FACTOR);
+  left = if (role.norm_root) 2 else 3;      // update, gather (+ scale word)
+  @fmovs(y16_all, NEG_ZERO);
+  var m: f32 = 0.0;
+  for (@range(u16, VB)) |j| {
+    const nj = sc.round_bf16(ob[j] * r);
+    const wj = sc.round_bf16(wgt[j] * nj);
+    const onj = sc.round_bf16(wj * pkt[G_OWN + j]);
+    on[step * VB + j] = onj;
+    y16[SLOT + j] = onj;
+    const a = sc.fabs(onj);
+    if (a > m) { m = a; }
+  }
+  ymax[0] = m;
+  rrow.start(&ymax, true);
+  rgat.start(&y16);
+  stamp(TS_ON);
+}
+
+// 5. state update once this PE's pass-2 stages are forwarded.
+fn pass2_done() void {
+  stamp(TS_P2);
+  const decay = pkt[pk.decay];
+  @fmuls(s_all, s_all, decay);
+  var s_col = s_col0;
+  for (@range(u16, VB)) |j| {
+    @fmuls(tk_vec, k_vec, dk[j]);
+    @fadds(s_col, s_col, tk_vec);
+    s_col = @increment_dsd_offset(s_col, KD_I, f32);
+  }
+  stamp(TS_UPD);
+  finish_part();
+}
+
+fn finish_part() void {
+  left -= 1;
+  if (left == 0) {
+    stamp(TS_END);
+    swap_layer(step, step + 1);
+    step += 1;
+    if (step < T) {
+      prepare_step();
+    } else {
+      finish();
+    }
+  }
+}
+
+var armed: bool = false;
+// per-layer state: step t works on GDN layer t's S and norm weight (P = 1), swapped in and out
+// of the working copies at the step boundary (after the update, before the next k)
+// Layer 0's S comes in at the pass's first k (got_k: load_S), not at the pass end with the rest: between
+// turns the host may rewrite the store (a new conversation: "S" zeroed, host/session.py), and the
+// pass must see that.
+fn load_S(next: u16) void {
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VB * KD} -> S[i] }),
+         @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VB * KD} -> Sl[i] }),
+                               @as(i16, next * VB * KD), f32));
+}
+fn swap_layer(done: u16, next: u16) void {
+  const w = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VB * KD} -> S[i] });
+  const store = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VB * KD} -> Sl[i] });
+  if (done < T) { @fmovs(@increment_dsd_offset(store, @as(i16, done * VB * KD), f32), w); }
+  if (next < T) {
+    if (next > 0) { load_S(next); }          // layer 0: at the pass's first k
+    for (@range(u16, VB)) |j| { wgt[j] = wl[next * VB + j]; }
+  }
+}
+
+fn arm_pass() void {
+  step = 0;
+  swap_layer(T, 0);
+  got_r = false;
+  row_n = 0;
+  col_n = 0;
+  prepare_step();
+}
+fn init_step0() void {
+  tsc.enable_tsc();
+  arm_pass();
+  armed = true;
+}
+
+// Entry points (passes and launches: csl/lib/runctl.csl). f_init arms the first pass (tests: a
+// host barrier follows); each f_run is one pass = one step per GDN layer, for one position. At
+// the end of a pass the PE re-arms itself for the next position; the per-layer state S stays.
+const rc = @import_module("../lib/runctl.csl", .{ .NR = NR, .R = R });
+fn finish() void {
+  arm_pass();
+  if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); }
+}
+
+fn f_init() void {
+  if (!armed) { init_step0(); }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void {
+  if (!rc.mine()) { sys_mod.unblock_cmd_stream(); return; }
+  if (!armed) { init_step0(); }
+  if (rc.run()) { sys_mod.unblock_cmd_stream(); }
+}
+
+comptime {
+  @initialize_queue(iq_in, .{ .color = @get_color(in_c) });
+  @bind_local_task(got_k, t_k);
+  @bind_local_task(got_q, t_q);
+  @bind_local_task(got_tail, t_tail);
+  @bind_local_task(row_done, @get_local_task_id(row_res.done));
+  @bind_local_task(col_done, @get_local_task_id(col_res.done));
+  @bind_local_task(bc_done, @get_local_task_id(bc_res.done));
+  @bind_local_task(gat_done, @get_local_task_id(gat_res.done));
+  @export_symbol(S_ptr, "S"); @export_symbol(wgt_ptr, "wgt"); @export_symbol(o_ptr, "o");
+  @export_symbol(on_ptr, "on"); @export_symbol(ts_ptr, "ts"); @export_symbol(pkts_ptr, "pkts");
+  @export_symbol(fts_ptr, "fts"); @export_symbol(sums_ptr, "sums"); @export_symbol(cw_ptr, "cw");
+  @export_symbol(hist_ptr, "hist"); @export_symbol(tab_ptr, "tab"); @export_symbol(gtab_ptr, "gtab");
+  @export_symbol(par_ptr, "par"); @export_symbol(q16_ptr, "q16"); @export_symbol(scl_ptr, "scl");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

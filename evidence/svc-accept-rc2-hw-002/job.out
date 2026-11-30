@@ -1,0 +1,37 @@
+compile key 449cf37f82b5187dc957e102bbd439e2
+compile reused /projects/AgenticCSL/qwen38-perf/spatial-runs/hwafer4l-rc2-sunny-hw-001/cs_2038d6d7b0daf0f37e0c3e694ea999362f2f7d1efeef6c7eb85f1de02adf5ff4.tar.gz (built by hwafer4l-rc2-sunny-hw-001) 2026-11-30T08:07:10Z
+waiting for a CS-3 slot (priority 1, 4 slots) 2026-11-30T08:07:10Z
+slot 0 taken (priority 1) 2026-11-30T08:07:10Z
+run start 2026-11-30T08:07:10Z
+queued for a system: 0 s
+DONE 2026-11-30T08:21:45Z
+[08:21:31] turn 4: 29 fed, 3346 generated, finish length, position 18496 / 18496
+[08:21:31] request 4: length, prompt 15151 (cached 15122), completion 3346, ttft 0.100 s, wafer 300.7 tok/s decode, prefill 29 in 0.092 s, context 18496/18496
+[08:21:31] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 400 -
+[08:21:31] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 400 -
+[08:21:31] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 200 -
+[08:21:31] slot 0: evicting an idle conversation of 18496 tokens
+[08:21:32] new conversation: 4 regions reset in 1.24 s
+[08:21:32] new conversation in 1.236 s (on chip)
+[08:21:32] turn 5: 53 prompt ids, up to 652 passes, rings 2048 / 2048; first f_run
+[08:21:32] turn 5: first f_run returned in 0.001 s
+[08:21:32] turn 5: 53 fed, 44 generated, finish eos, position 96 / 18496
+[08:21:32] request 5: stop, prompt 53 (cached 0), completion 44, ttft 1.341 s, wafer 528.8 tok/s decode, prefill 53 in 0.100 s, context 96/18496
+[08:21:33] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 200 -
+[08:21:33] turn 6: 25 prompt ids, up to 624 passes, rings 2048 / 2048; first f_run
+[08:21:33] turn 6: first f_run returned in 0.001 s
+[08:21:33] turn 6: 25 fed, 124 generated, finish eos, position 244 / 18496
+[08:21:33] request 6: stop, prompt 121 (cached 96), completion 124, ttft 0.053 s, wafer 525.7 tok/s decode, prefill 25 in 0.047 s, context 244/18496
+[08:21:33] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 200 -
+[08:21:33] turn 7: 35 prompt ids, up to 634 passes, rings 2048 / 2048; first f_run
+[08:21:33] turn 7: first f_run returned in 0.001 s
+[08:21:34] turn 7: 35 fed, 456 generated, finish eos, position 734 / 18496
+[08:21:34] request 7: stop, prompt 279 (cached 244), completion 456, ttft 0.073 s, wafer 517.8 tok/s decode, prefill 35 in 0.067 s, context 734/18496
+[08:21:34] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 200 -
+[08:21:34] turn 8: 28 prompt ids, up to 627 passes, rings 2048 / 2048; first f_run
+[08:21:34] turn 8: first f_run returned in 0.001 s
+[08:21:34] turn 8: 28 fed, 60 generated, finish eos, position 821 / 18496
+[08:21:34] request 8: stop, prompt 762 (cached 734), completion 60, ttft 0.061 s, wafer 512.4 tok/s decode, prefill 28 in 0.055 s, context 821/18496
+[08:21:35] stopping: signal SIGTERM
+[08:21:38] session closed after 67 s, 8 turns
+[08:21:38] CS-3 released

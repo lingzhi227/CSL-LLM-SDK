@@ -1,0 +1,9 @@
+{
+  "name": "sunny_morning",
+  "source": "experiments/E3-mtp/out/sunny_morning.json (CPU reference, chunked prefill); same ids as csl-llm-sdk configs/full-acceptance-v1.json and the physical run resident-generation-hw-002/-004",
+  "rendered_prompt": "<|im_start|>user\nWrite two short sentences about a sunny morning, mentioning warm sunlight and birds singing.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+  "prompt_ids": [248045, 846, 198, 7734, 1330, 2716, 22157, 883, 264, 38383, 6353, 11, 42820, 7948, 37728, 321, 19053, 24288, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271],
+  "max_new_tokens": 64,
+  "expected_ids": [760, 7948, 37728, 8617, 290, 279, 13159, 303, 264, 20117, 34774, 11, 46040, 685, 279, 1814, 28314, 13, 733, 279, 3870, 11, 19053, 27323, 836, 67934, 6353, 11338, 11, 7594, 264, 46569, 59505, 310, 279, 24832, 3594, 13, 248046],
+  "expected_text": "The warm sunlight bathed the garden in a golden glow, waking up the world gently. In the background, birds sang their cheerful morning songs, adding a lively melody to the peaceful air."
+}

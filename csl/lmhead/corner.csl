@@ -1,0 +1,204 @@
+// corner.csl — the corner (XR, YH) of the vocabulary head: norm root, argmax root, the token (WSE-3).
+//
+// What the PE does (per pass = one position, in order)
+//   1. norm root without values (csl/lib/headnorm.csl, K = 0, as csl/mlp/normroot.csl): collects
+//      the head row's sum of squares (norm.reduce), r = rsqrt(Σ/D + eps) (Newton), multicasts r
+//      back along the head row (norm.bcast).
+//   2. argmax root on the row-end column (csl/lib/reduce_op.csl, max, both arms), own value NEG_INF:
+//      phase 1 gives the global max M*, multicast down and up the column (lm.bc); phase 2 gives
+//      max over {best of the row ends whose lmax == M*} = −(first index of M*).
+//   3. the token = that index (u32) in rec[KTS_TOKEN]: the host reads it with a 1-word d2h after the
+//      launch (the read waits for this PE's unblock).
+//   4. LOOP (the closed token loop, gen/wafer.py --embed, docs/lmhead.md §7): the next pass's input token
+//      leaves NORTH on tok_c toward the embedding's entry: the prompt's next id while the prompt lasts,
+//      else this pass's token. The first input (the prompt's first id) leaves at the first f_run. A token
+//      leaves only while the passes started stay below the budget n_pass, and none after a generated
+//      token (a pass >= n_prompt - 1) that is one of the EOS ids: the wafer stops at EOS by itself. A
+//      token held back by the budget leaves at the next f_run after the host raised it (tests: one pass
+//      at a time). Passes need no launch of their own (csl/lib/runctl.csl: they may run ahead of
+//      launches), so one f_run can start a whole turn (host/wafer_device.run_closed).
+//      Turns: an f_run that finds a new turn id in wt starts that turn (made, started and the log from
+//      0, the new prompt's first id out). The host writes the next turn once the last one has stopped;
+//      the regions' state (GDN, KV positions) carries on, so the turn continues the same conversation.
+//      Prompt ids are read when they are sent, from a ring of R ids: a longer prompt is streamed by
+//      the host, which writes ids ahead of the passes and raises the budget n_pass to cover only what it
+//      has written (an f_run then resumes a held send).
+//      Host interface: wt = [n_prompt, n_pass, turn id (from 1), EOS ids (EOS_MAX; unused: 0xFFFFFFFF),
+//      prompt ring (id k at k mod R)] (in; the turn's words before its f_run, the
+//      budget n_pass and ring ids at any time), lrec = [passes of the turn, then [token, TSC] of pass p at
+//      1 + 2 (p mod M)] (out; the host reads it at least every M passes). R and M are run-time words of
+//      the turn (wt [3], [4]; 0 or above the build's PROMPT_MAX / MAXP: the build's), so one build serves
+//      every ring size up to its maxima (tests wrap small rings).
+//
+// Colors and queues (from gen/lmhead.py): norm.reduce n_rd / res.rd (root), norm.bcast n_mc / res.mc
+//   (root), lm.col col / res.col (root), lm.bc bc / res.bc (root), LOOP: the token out on tok_c / res.tok.
+//
+// Dataflow order and completion signal: f_init arms the first pass; the next pass's norm is armed
+//   when this one's factor is sent (an early partial waits in the queue), the next phase 1 when the
+//   token is known; the pass ends with the token and tells csl/lib/runctl.csl, which unblocks the cmd
+//   stream once per launch. Host symbol rec (out) = KTS_* of the last pass; wt, lrec, x are unused here.
+param memcpy_params;
+param NR: u16;           // csl/lib/runctl.csl launch turns
+param R: u16;
+param N_KTS: u16;
+param norm;              // .D .EPS .RSQRT_MAGIC .NEWTON
+param n_rd;
+param n_mc;
+param col;
+param bc;
+param res;               // .rd .mc (norm), .col (reduce), .bc .tok (multicast roots), .ready (.id)
+param LOOP: bool;        // closed token loop
+param tok_c: u16;        // LOOP: the token's color (NORTH out of this PE)
+param EOS_MAX: u16;      // LOOP: EOS ids in wt
+param PROMPT_MAX: u16;   // LOOP: prompt ring words in wt (the largest R)
+param MAXP: u16;         // LOOP: log ring entries in lrec (the largest M)
+param neg_inf: f32;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const rc = @import_module("../lib/runctl.csl", .{ .NR = NR, .R = R });
+const nm = @import_module("../lib/headnorm.csl", .{ .rd = n_rd, .rd_res = res.rd, .mc = n_mc, .mc_res = res.mc,
+  .K = 0, .D = norm.D, .EPS = norm.EPS, .RSQRT_MAGIC = norm.RSQRT_MAGIC, .NEWTON = norm.NEWTON,
+  .is_root = true, .fold = false, .ready_task = res.ready.id });
+const rcol = @import_module("../lib/reduce_op.csl", .{ .cfg = col, .res = res.col });
+const bcm = @import_module("../lib/collectives.csl", .{ .cfg = bc, .res = res.bc });
+const tkm = @import_module("../lib/collectives.csl", .{ .cfg = .{ .is_reduce = false, .n = 1, .send = LOOP,
+  .recv = false, .c = tok_c }, .res = res.tok });
+
+const KTS_TOKEN: u16 = 0;    // the token (u32 vocabulary id): the host's 1-word read
+const KTS_MSTAR: u16 = 1;    // M* (f32 bits)
+const KTS_R: u16 = 2;        // the norm factor r (f32 bits)
+const KTS_NORM: u16 = 3;     // factor computed and its multicast issued
+const KTS_P1: u16 = 4;       // global max known, multicast issued
+const KTS_P2: u16 = 5;       // first index known
+comptime {
+  @comptime_assert(N_KTS == KTS_P2 + 1 and !col.out and bc.send and bc.n == 1);
+}
+
+var v1 = @zeros([1]f32);
+var v2 = @zeros([1]f32);
+var mbuf = @zeros([1]u32);
+var dummy = @zeros([1]f32);
+var rec = @zeros([N_KTS]u32);
+const WT_TURN: u16 = 2;              // LOOP: wt's words: [n_prompt, n_pass, turn, R, M, EOS ids, prompt ring]
+const WT_R: u16 = 3;
+const WT_M: u16 = 4;
+const WT_E: u16 = 5;
+const WT_P: u16 = WT_E + EOS_MAX;
+const WT_N: u16 = if (LOOP) WT_P + PROMPT_MAX else 1;
+const LREC_N: u16 = if (LOOP) 1 + 2 * MAXP else 1;
+var wt = @zeros([WT_N]u32);          // LOOP: [n_prompt, n_pass, turn, EOS ids, prompt ids]
+var lrec = @zeros([LREC_N]u32);      // LOOP: [passes, [token, TSC] per pass (a ring)]
+var x = @zeros([1]f32);
+var tbuf = @zeros([1]u32);           // LOOP: the token on its way out
+var made: u32 = 0;                   // LOOP: passes of this turn whose token is known
+var started: u32 = 0;                // LOOP: passes of this turn whose input token has left
+var last: u32 = 0;                   // LOOP: the last pass's token (the next input after the prompt)
+var turn: u32 = 0;                   // LOOP: the turn being run (0: none yet)
+var ring_r: u32 = 1;                 // LOOP: this turn's prompt ring and log ring sizes
+var ring_m: u32 = 1;
+var stopped: bool = false;           // LOOP: a generated EOS: no further pass
+var wt_ptr: [*]u32 = &wt; var lrec_ptr: [*]u32 = &lrec; var rec_ptr: [*]u32 = &rec; var x_ptr: [*]f32 = &x;
+
+var phase: u16 = 0;
+var t_buf = @zeros([tsc.tsc_size_words]u16);
+fn now() u32 {
+  tsc.get_timestamp(&t_buf);
+  return @as(u32, t_buf[0]) | (@as(u32, t_buf[1]) << 16);
+}
+
+// LOOP: the next pass's input leaves once the last pass's token is known, while the passes started stay
+// below the budget wt[1]: the prompt's next id (read now, from the ring), else the last token
+fn try_send() void {
+  if (LOOP and turn > 0 and !stopped and made == started and started < wt[1] and (started > 0 or wt[0] > 0)) {
+    tbuf[0] = if (started < wt[0]) wt[WT_P + @as(u16, started % ring_r)] else last;
+    tkm.send(&tbuf);
+    started += 1;
+  }
+}
+
+fn arm_phase1() void {
+  phase = 0;
+  v1[0] = neg_inf;
+  rcol.start(&v1, true);
+}
+
+task norm_ready() void {             // r computed and sent: arm the next pass's norm
+  rec[KTS_NORM] = now();
+  rec[KTS_R] = @bitcast(u32, nm.factor());
+  nm.start(&dummy, 0);
+}
+
+task col_done() void {
+  if (phase == 0) {                  // M* known: send it, start phase 2
+    phase = 1;
+    mbuf[0] = @bitcast(u32, v1[0]);
+    bcm.send(&mbuf);
+    rec[KTS_P1] = now();
+    rec[KTS_MSTAR] = mbuf[0];
+    v2[0] = neg_inf;
+    rcol.start(&v2, true);
+  } else {                           // the token: pass end
+    const token = @as(u32, -v2[0]);
+    rec[KTS_TOKEN] = token;
+    rec[KTS_P2] = now();
+    if (LOOP) {
+      const slot = @as(u16, made % ring_m);               // a ring: the host reads it in time
+      lrec[1 + 2 * slot] = token;
+      lrec[2 + 2 * slot] = rec[KTS_P2];
+      made += 1;
+      lrec[0] = made;
+      if (made >= wt[0]) {                                  // a generated token: EOS ends the loop
+        for (@range(u16, EOS_MAX)) |e| { if (wt[WT_E + e] == token) { stopped = true; } }
+      }
+      last = token;
+      try_send();
+    }
+    arm_phase1();
+    if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); }
+  }
+}
+
+task bc_sent() void {
+}
+
+task tok_sent() void {
+}
+
+var armed: bool = false;
+fn arm_first() void {                // the host has written wt
+  tsc.enable_tsc();
+  nm.start(&dummy, 0);
+  arm_phase1();
+  armed = true;
+}
+
+fn f_init() void {
+  if (!armed) { arm_first(); }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void {
+  if (!rc.mine()) { sys_mod.unblock_cmd_stream(); return; }
+  if (!armed) { arm_first(); }
+  if (LOOP and wt[WT_TURN] != turn) {  // a new turn (its prompt written after the last turn stopped)
+    turn = wt[WT_TURN];
+    ring_r = if (wt[WT_R] == 0 or wt[WT_R] > @as(u32, PROMPT_MAX)) @as(u32, PROMPT_MAX) else wt[WT_R];
+    ring_m = if (wt[WT_M] == 0 or wt[WT_M] > @as(u32, MAXP)) @as(u32, MAXP) else wt[WT_M];
+    made = 0;
+    started = 0;
+    stopped = false;
+    lrec[0] = 0;
+  }
+  try_send();
+  if (rc.run()) { sys_mod.unblock_cmd_stream(); }
+}
+
+comptime {
+  @bind_local_task(norm_ready, @get_local_task_id(res.ready.id));
+  @bind_local_task(col_done, @get_local_task_id(res.col.done));
+  @bind_local_task(bc_sent, @get_local_task_id(res.bc.done));
+  if (LOOP) { @bind_local_task(tok_sent, @get_local_task_id(res.tok.done)); }
+  @export_symbol(wt_ptr, "wt"); @export_symbol(lrec_ptr, "lrec"); @export_symbol(rec_ptr, "rec");
+  @export_symbol(x_ptr, "x"); @export_symbol(f_init); @export_symbol(f_run);
+}

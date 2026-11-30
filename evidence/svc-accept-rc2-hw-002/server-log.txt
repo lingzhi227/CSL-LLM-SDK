@@ -1,0 +1,98 @@
+[08:07:11] listening on http://127.0.0.1:29846 (API key required); releases the CS-3 after 10 min without use
+[08:07:11] taking a CS-3 through the cluster queue and loading cs_2038d6d7b0daf0f37e0c3e694ea999362f2f7d1efeef6c7eb85f1de02adf5ff4.tar.gz (the queue wait, then 10-40 min of program and weight load)
+Event 2026-11-30 08:07:23 +0000 UTC reason=InconsistentVersion wsjob=wsjob-pd46bzp7952sfvaaccehns message='Warning: client semantic version 1.14.0 is inconsistent with cluster server semantic version 1.20.2, there's a risk job could fail due to inconsistent setup.'
+[08:15:03] region 0: 64 cell-load calls, 1.292 GB in 6.1 s
+[08:15:10] region 0: 128 cell-load calls, 2.585 GB in 11.8 s
+[08:15:17] region 0: 192 cell-load calls, 3.877 GB in 17.7 s
+[08:15:23] region 0: 256 cell-load calls, 5.169 GB in 23.5 s
+[08:15:30] region 0: 320 cell-load calls, 6.451 GB in 29.2 s
+[08:15:31] region 0: cells loaded through the heads, 6.451 GB in 29.2 s (221.1 MB/s)
+[08:15:31] region 0: 497 uploads done in 35.2 s
+[08:16:11] region 1: 64 cell-load calls, 1.292 GB in 5.6 s
+[08:16:17] region 1: 128 cell-load calls, 2.585 GB in 11.2 s
+[08:16:24] region 1: 192 cell-load calls, 3.877 GB in 16.9 s
+[08:16:31] region 1: 256 cell-load calls, 5.169 GB in 22.3 s
+[08:16:37] region 1: 320 cell-load calls, 6.451 GB in 28.0 s
+[08:16:38] region 1: cells loaded through the heads, 6.451 GB in 28.0 s (230.1 MB/s)
+[08:16:38] region 1: 497 uploads done in 34.1 s
+[08:17:17] region 2: 64 cell-load calls, 1.292 GB in 5.4 s
+[08:17:24] region 2: 128 cell-load calls, 2.585 GB in 11.0 s
+[08:17:31] region 2: 192 cell-load calls, 3.877 GB in 16.8 s
+[08:17:38] region 2: 256 cell-load calls, 5.169 GB in 22.5 s
+[08:17:44] region 2: 320 cell-load calls, 6.451 GB in 27.9 s
+[08:17:45] region 2: cells loaded through the heads, 6.451 GB in 27.9 s (231.0 MB/s)
+[08:17:45] region 2: 497 uploads done in 33.9 s
+[08:18:24] region 3: 64 cell-load calls, 1.292 GB in 5.7 s
+[08:18:31] region 3: 128 cell-load calls, 2.585 GB in 11.3 s
+[08:18:38] region 3: 192 cell-load calls, 3.877 GB in 16.7 s
+[08:18:44] region 3: 256 cell-load calls, 5.169 GB in 22.5 s
+[08:18:51] region 3: 320 cell-load calls, 6.451 GB in 28.1 s
+[08:18:52] region 3: cells loaded through the heads, 6.451 GB in 28.1 s (229.7 MB/s)
+[08:18:52] region 3: 497 uploads done in 34.1 s
+[08:18:56] head weights: 16 transfers
+[08:19:01] head weights: 32 transfers
+[08:19:05] head weights: 48 transfers
+[08:19:10] head weights: 64 transfers
+[08:19:13] vocabulary head uploaded in 21.4 s
+[08:19:29] embedding table rows 1..10 packed
+[08:19:38] embedding table rows 1..20 packed
+[08:19:47] embedding table rows 1..30 packed
+[08:19:56] embedding table rows 1..40 packed
+[08:20:05] embedding table rows 1..50 packed
+[08:20:14] embedding table rows 1..60 packed
+[08:20:23] embedding table rows 1..70 packed
+[08:20:31] embedding table uploaded in 77.9 s
+[08:20:31] session: program loaded in 800 s
+[08:20:31] ready in 800 s: Qwen3.8-27B-FP8 on wafer, context 18496 positions, new conversation on chip
+[08:20:41] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 200 -
+[08:20:41] turn 1: 11925 prompt ids, up to 13972 passes, rings 2048 / 2048; first f_run
+[08:20:41] turn 1: first f_run returned in 0.001 s
+[08:20:51] turn 1: 4781 / 13972 passes, 2575 reads, 9 refills, budget 6660, prompt written 6660
+[08:21:01] turn 1: 8832 / 13972 passes, 5142 reads, 17 refills, budget 10760, prompt written 10760
+[08:21:11] turn 1: 12409 / 13972 passes, 7734 reads, 20 refills, budget 13972, prompt written 11925
+[08:21:11] turn 1: 11925 fed, 592 generated, finish eos, position 12516 / 18496
+[08:21:11] request 1: stop, prompt 11925 (cached 0), completion 592, ttft 28.605 s, wafer 341.1 tok/s decode, prefill 11925 in 28.626 s, context 12516/18496
+[08:21:11] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 200 -
+[08:21:11] turn 2: 38 prompt ids, up to 2085 passes, rings 2048 / 2048; first f_run
+[08:21:11] turn 2: first f_run returned in 0.001 s
+[08:21:12] turn 2: 38 fed, 159 generated, finish eos, position 12712 / 18496
+[08:21:12] request 2: stop, prompt 12554 (cached 12516), completion 159, ttft 0.119 s, wafer 337.6 tok/s decode, prefill 38 in 0.112 s, context 12712/18496
+[08:21:12] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 200 -
+[08:21:12] turn 3: 36 prompt ids, up to 4035 passes, rings 2048 / 2048; first f_run
+[08:21:12] turn 3: first f_run returned in 0.001 s
+[08:21:19] turn 3: 36 fed, 2375 generated, finish eos, position 15122 / 18496
+[08:21:19] request 3: stop, prompt 12748 (cached 12712), completion 2375, ttft 0.112 s, wafer 324.8 tok/s decode, prefill 36 in 0.107 s, context 15122/18496
+[08:21:19] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 200 -
+[08:21:19] turn 4: 29 prompt ids, up to 3374 passes, rings 2048 / 2048; first f_run
+[08:21:19] turn 4: first f_run returned in 0.001 s
+[08:21:29] turn 4: 3025 / 3374 passes, 2536 reads, 0 refills, budget 3374, prompt written 29
+[08:21:31] turn 4: 29 fed, 3346 generated, finish length, position 18496 / 18496
+[08:21:31] request 4: length, prompt 15151 (cached 15122), completion 3346, ttft 0.100 s, wafer 300.7 tok/s decode, prefill 29 in 0.092 s, context 18496/18496
+[08:21:31] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 400 -
+[08:21:31] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 400 -
+[08:21:31] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 200 -
+[08:21:31] slot 0: evicting an idle conversation of 18496 tokens
+[08:21:32] new conversation: 4 regions reset in 1.24 s
+[08:21:32] new conversation in 1.236 s (on chip)
+[08:21:32] turn 5: 53 prompt ids, up to 652 passes, rings 2048 / 2048; first f_run
+[08:21:32] turn 5: first f_run returned in 0.001 s
+[08:21:32] turn 5: 53 fed, 44 generated, finish eos, position 96 / 18496
+[08:21:32] request 5: stop, prompt 53 (cached 0), completion 44, ttft 1.341 s, wafer 528.8 tok/s decode, prefill 53 in 0.100 s, context 96/18496
+[08:21:33] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 200 -
+[08:21:33] turn 6: 25 prompt ids, up to 624 passes, rings 2048 / 2048; first f_run
+[08:21:33] turn 6: first f_run returned in 0.001 s
+[08:21:33] turn 6: 25 fed, 124 generated, finish eos, position 244 / 18496
+[08:21:33] request 6: stop, prompt 121 (cached 96), completion 124, ttft 0.053 s, wafer 525.7 tok/s decode, prefill 25 in 0.047 s, context 244/18496
+[08:21:33] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 200 -
+[08:21:33] turn 7: 35 prompt ids, up to 634 passes, rings 2048 / 2048; first f_run
+[08:21:33] turn 7: first f_run returned in 0.001 s
+[08:21:34] turn 7: 35 fed, 456 generated, finish eos, position 734 / 18496
+[08:21:34] request 7: stop, prompt 279 (cached 244), completion 456, ttft 0.073 s, wafer 517.8 tok/s decode, prefill 35 in 0.067 s, context 734/18496
+[08:21:34] 127.0.0.1 "POST /v1/chat/completions HTTP/1.1" 200 -
+[08:21:34] turn 8: 28 prompt ids, up to 627 passes, rings 2048 / 2048; first f_run
+[08:21:34] turn 8: first f_run returned in 0.001 s
+[08:21:34] turn 8: 28 fed, 60 generated, finish eos, position 821 / 18496
+[08:21:34] request 8: stop, prompt 762 (cached 734), completion 60, ttft 0.061 s, wafer 512.4 tok/s decode, prefill 28 in 0.055 s, context 821/18496
+[08:21:35] stopping: signal SIGTERM
+[08:21:38] session closed after 67 s, 8 turns
+[08:21:38] CS-3 released

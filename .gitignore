@@ -1,0 +1,14 @@
+# generated programs, compile outputs and local run records (tools/alcf_job.py fetch writes runs/)
+debug/
+build/
+out*/
+runs/
+wio_flows_tmpdir*/
+sim_stats.json
+simconfig.json
+*.npz
+*.log
+._*
+.DS_Store
+__pycache__/
+*.pyc

@@ -1,0 +1,34 @@
+// cellload.csl: a column head's part of the memcpy-free cells' weight load (gen/mcfree.py,
+// docs/context-max.md §6.4). Imported by csl/mlp/head.csl; inert unless role.on.
+//
+// The load color is the head's A.mcast color, and also its streaming H2D color (layout param
+// MEMCPYH2D_DATA_1_ID; only the heads' memcpy modules have it). For a streaming H2D, memcpy forwards the
+// words from its H2D data color 23 into an output queue on that color, whose route memcpy sets at comptime
+// to rx RAMP, tx RAMP (to a user input queue), so the layout routes A.mcast at no head. The start task sets
+// the A.mcast root route instead (rx RAMP, tx NORTH and / or SOUTH): the stream, and later every A packet
+// from this head's A.mcast output queue, leaves the head's router into its column, and the head's CE does
+// no work for the load. Each cell's router takes its words (counter filter, see gen/mcfree.py); the host
+// interleaves the column's cells word by word (host/region_uploads.cell_streams).
+//
+// role (gen/mcfree.head_role): .on, .c the load color, .north / .south the column arms, .t a local task
+param role;
+
+const tile_config = @import_module("<tile_config>");
+const LC: color = @get_color(if (role.on) role.c else 0);
+
+task start() void {
+  if (role.north and role.south) {
+    tile_config.color_config.reset_routes(LC, .{ .rx = RAMP, .tx = [2]direction{ NORTH, SOUTH } });
+  } else if (role.north) {
+    tile_config.color_config.reset_routes(LC, .{ .rx = RAMP, .tx = [1]direction{ NORTH } });
+  } else {
+    tile_config.color_config.reset_routes(LC, .{ .rx = RAMP, .tx = [1]direction{ SOUTH } });
+  }
+}
+
+comptime {
+  if (role.on) {
+    @bind_local_task(start, @get_local_task_id(role.t));
+    @activate(@get_local_task_id(role.t));
+  }
+}

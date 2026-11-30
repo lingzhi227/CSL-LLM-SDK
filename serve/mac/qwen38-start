@@ -1,0 +1,66 @@
+#!/bin/sh
+# qwen38-start [--stub] [--wait MIN] [server options]: from your Mac, start the Qwen3.8 service on a CS-3 and wait
+# until it is ready.
+#
+# It runs `qwen38 start` from the release on cer-usn-01 (through the ALCF session you opened with
+# `sh ~/bin/alcf-session.sh start`), then shows the phase every 15 s: queued for a CS-3, loading (10-40 min), ready.
+# If a service is already starting or running, it just shows it.
+#   --stub       the stub session instead of a CS-3 (no hardware; to try the scripts)
+#   --wait MIN   give up waiting after MIN minutes (default 75); the service keeps starting
+#   server options, e.g. --idle-release 1h (default 30m: the CS-3 is released after 30 min without use)
+# Ctrl-C stops waiting, not the service: qwen38-start shows it again, qwen38-stop stops it.
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/qwen38-env.sh"
+kind=start
+wait_min=75
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --stub) kind=stub; shift ;;
+        --wait) wait_min=$2; shift 2 ;;
+        -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
+        *) break ;;
+    esac
+done
+need_session
+
+status() { on_node "$QWEN38_REL/bin/qwen38 status --json" 2>/dev/null || echo '{}'; }
+
+st=$(status)
+if printf '%s' "$st" | $HELPER phase > /dev/null; then
+    echo "The service is already up: $(printf '%s' "$st" | $HELPER phase). Chat with qwen38-chat."
+    exit 0
+fi
+if [ "$(printf '%s' "$st" | $HELPER phase > /dev/null; echo $?)" = 3 ]; then
+    echo "A service is already starting; watching it."
+else
+    args=""
+    for a in "$@"; do args="$args $(quote "$a")"; done
+    on_node "$QWEN38_REL/bin/qwen38 $kind$args" || { echo "qwen38-start: the start failed (see above)." >&2; exit 1; }
+fi
+
+trap 'echo; echo "Stopped waiting. The service keeps starting on cer-usn-01: qwen38-start shows it again, qwen38-stop stops it."; exit 130' INT
+t0=$(date +%s)
+last=""
+while :; do
+    st=$(status)
+    line=$(printf '%s' "$st" | $HELPER phase) && rc=0 || rc=$?
+    if [ "$line" != "$last" ]; then
+        printf '[%s] %s\n' "$(date +%H:%M:%S)" "$line"
+        last=$line
+    fi
+    if [ $rc = 0 ]; then
+        echo "Chat with qwen38-chat; stop with qwen38-stop."
+        exit 0
+    fi
+    if [ $rc = 4 ]; then
+        echo "The service did not come up. Checking that its CS-3 job has ended:"
+        on_node "$QWEN38_REL/bin/qwen38 stop" || true
+        exit 1
+    fi
+    if [ $(( $(date +%s) - t0 )) -gt $((wait_min * 60)) ]; then
+        echo "Still not ready after $wait_min min; it keeps starting. qwen38-start shows it again, qwen38-stop stops it."
+        exit 3
+    fi
+    sleep 15
+done

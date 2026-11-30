@@ -1,0 +1,30 @@
+// idle.csl — PE of the attention test layout with no role (above the softmax column).
+//
+// What the PE does: nothing; f_init and f_run only release the cmd stream. No colors, queues or
+// tasks of its own (in a region the attention area's packet / output paths may pass its router).
+// It exports the layout's symbols (1-element dummies) so that the host API is uniform.
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+var kt = @zeros([1]u16); var vv = @zeros([1]u16); var orec = @zeros([1]f32); var obrec = @zeros([1]f32);
+var ts = @zeros([1]u32); var mrec = @zeros([1]f32); var prec = @zeros([1]u32); var pkts = @zeros([1]u32);
+var fts = @zeros([1]u32);
+var kt_ptr: [*]u16 = &kt; var vv_ptr: [*]u16 = &vv; var orec_ptr: [*]f32 = &orec;
+var obrec_ptr: [*]f32 = &obrec; var ts_ptr: [*]u32 = &ts; var mrec_ptr: [*]f32 = &mrec;
+var prec_ptr: [*]u32 = &prec; var pkts_ptr: [*]u32 = &pkts; var fts_ptr: [*]u32 = &fts;
+
+fn f_init() void {
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void {
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(kt_ptr, "kt"); @export_symbol(vv_ptr, "vv"); @export_symbol(orec_ptr, "orec");
+  @export_symbol(obrec_ptr, "obrec"); @export_symbol(ts_ptr, "ts"); @export_symbol(mrec_ptr, "mrec");
+  @export_symbol(prec_ptr, "prec"); @export_symbol(pkts_ptr, "pkts"); @export_symbol(fts_ptr, "fts");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

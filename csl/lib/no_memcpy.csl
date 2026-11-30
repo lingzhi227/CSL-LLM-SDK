@@ -1,0 +1,4 @@
+// no_memcpy.csl: what a memcpy-free PE program imports in place of <memcpy/memcpy> (csl/mlp/cell.csl
+// MEMCPY = false; docs/context-max.md §6), so that one source serves both builds. The calls it stubs are
+// never reached in a memcpy-free build (they sit behind `if (MEMCPY)`).
+fn unblock_cmd_stream() void {}

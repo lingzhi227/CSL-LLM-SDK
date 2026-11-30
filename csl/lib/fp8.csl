@@ -1,0 +1,256 @@
+// fp8.csl: FP8 E4M3FN activation quantizer and weight-word decoder (library module).
+//
+// What it does (per call, on the calling PE, no fabric I/O):
+//   absmax(x, n)                    max |x[i]| (f32)
+//   scale_of(m)                     the group scale f32(max(m, 1e-10)) * f32(1/448)
+//   quantize_f16(x, n, s, out)      out[i] = kernel f16 operand of E4M3FN(f32(x[i] / s))
+//   quantize_group_f16(x, n, out)   absmax + scale_of + quantize_f16 in one pass; returns s
+//   codes_from_f16(h, n, codes)     u8 E4M3 codes (one per u16 word) from the f16 operands
+//   unpack6(even, odd, words, tmp)  repacked weight words -> two f16 operands per word
+// Every function is synchronous: it returns when its outputs are in memory.
+// Colors, queues, tasks: none. Memory: about 12 * max_n bytes of scratch.
+// n <= max_n for absmax / quantize_* (asserted in simulation); out must not overlap x.
+//
+// Numerics (bit-exact with ref/fp8.py): for a group with absmax m,
+//   s = f32(max(m, 1e-10)) * f32(0.002232142857142857)   (multiply, not / 448)
+//   code = E4M3FN(f32(x / s)): round to nearest, ties to even, subnormals k * 2^-9
+//          below 2^-6, signed zero, |q| >= 448 saturates to code 0x7E / 0xFE.
+// The matrix kernel's f16 operand is (E4M3 value) * 2^-8 = bits
+// ((c & 0x7F) << 7) | ((c & 0x80) << 8). On the f16 bit pattern of q * 2^-8 the
+// E4M3 grid is exactly "multiples of 0x80", normal and subnormal codes alike
+// (f16 bias 15 = E4M3 bias 7 + 8), which is what makes the bit tricks below work.
+//
+// Method of quantize_f16 (no division; about 20 DSD ops; docs/fp8-quantizer.md):
+//   1. q8 ~= -|q| * 2^-8 to ~9 bits with f16 ops. Truncating its pattern to a
+//      multiple of 0x80 gives the E4M3 value T at or below |q|, the midpoint
+//      M = T + 0x40 and the upper neighbour U = T + 0x80. The answer is T or U.
+//   2. Which one is decided by the exact residual  r = M * S - |x| * 2^J
+//      (S = 16 * significand of s, J = 4 - exponent of s, so |x| * 2^J = |q| * S):
+//      M has <= 5 significant bits and S is split into three f16 pieces, so every
+//      @fmachs product is exact, and near M the sums are exact too.
+//      With h = half an f32 ulp of M: fl(|q|) > M iff |q| > M + h, and fl(|q|) == M
+//      (a tie) iff ||q| - M| <= h. Since -r = (|q| - M) * S, round up iff
+//      -r > +h*S (T even: ties go down) or -r > -h*S (T odd: ties go up).
+//      -r is a multiple of g = 2^(e_M - 23) near M, and h*S lies in [K, K+1) * g
+//      (K = floor(8 * significand)), so the threshold can be moved to
+//      (K + 1/2) * g = (2K+1) * 2^(e_M - 24): one more exact product P * thr with
+//      P = +-2^e_M (minus when T is odd) and thr = (2K+1) * 2^-24.
+//   3. up = sign bit of r + P * thr; out = T + 0x80 * up, with the sign of x.
+//
+// Preconditions: scale is a positive normal f32 (true for scale_of); every
+// element has |x / scale| < 2^100 (true when scale comes from the group's absmax,
+// then |x / scale| <= 448); larger values still saturate correctly below that
+// bound. NaN / inf inputs are not supported.
+//
+// Import: const fp8 = @import_module("<path>/fp8.csl", .{ .max_n = 128 });
+// max_n is the largest n passed to absmax / quantize_* (it sizes the scratch).
+param max_n: u16;
+
+// ---------------------------------------------------------------- scratch
+var xs = @zeros([max_n]f32);   // |x| -> scaled -|x| -> residual (f32, in place)
+var ha = @zeros([max_n]u16);   // q8 estimate -> T pattern -> result pattern
+var hb = @zeros([max_n]u16);   // midpoint M (2^-8 domain) -> M (q domain) -> rounding bit
+var hc = @zeros([max_n]u16);   // threshold vector (signed power of two)
+var tmax = @zeros([max_n / 2 + 1]f32);   // absmax reduction tree
+
+const INV448: f32 = 0.002232142857142857;
+const SCALE_FLOOR: f32 = 0.0000000001;
+
+// rq_table[i] = f16 bits of 2^-12 / (1 + (i + 0.5) / 64): reciprocal of the scale's
+// significand from its top 6 fraction bits, to within 2^-7 (ref/fp8.py RQ_TABLE).
+const rq_table = [64]u16 {
+  0x0BF0, 0x0BD1, 0x0BB3, 0x0B96, 0x0B79, 0x0B5E, 0x0B43, 0x0B29, 0x0B10, 0x0AF7, 0x0ADF, 0x0AC8, 0x0AB1, 0x0A9B, 0x0A86, 0x0A71,
+  0x0A5C, 0x0A48, 0x0A35, 0x0A22, 0x0A0F, 0x09FD, 0x09EB, 0x09DA, 0x09C9, 0x09B8, 0x09A8, 0x0998, 0x0989, 0x097A, 0x096B, 0x095C,
+  0x094E, 0x0940, 0x0933, 0x0925, 0x0918, 0x090B, 0x08FF, 0x08F2, 0x08E6, 0x08DA, 0x08CF, 0x08C3, 0x08B8, 0x08AD, 0x08A2, 0x0898,
+  0x088D, 0x0883, 0x0879, 0x086F, 0x0865, 0x085C, 0x0852, 0x0849, 0x0840, 0x0837, 0x082E, 0x0825, 0x081D, 0x0814, 0x080C, 0x0804
+};
+
+// ------------------------------------------------------------- DSD helpers
+// Runtime DSDs (pointer casts are not allowed at comptime on this SDK).
+fn d32(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn d16(p: [*]u16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn dh(p: [*]u16, n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, p), .extent = n });
+}
+// high 16 bits (sign, exponent, top 7 mantissa bits) of each f32 of p
+fn hi16(p: [*]f32, n: u16) mem1d_dsd {
+  const all = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, p), .extent = n, .stride = 2 });
+  return @increment_dsd_offset(all, 1, u16);
+}
+
+// ------------------------------------------------------------------ absmax
+// |x| into the scratch, then one max reduction into a scalar.
+fn abs_to_scratch(x: [*]f32, n: u16) void {
+  @assert(n <= max_n);                       // checked in simulation only
+  @fabss(d32(&xs, n), d32(x, n));
+}
+
+// Pairwise tree: each level maxes the low half with the high half (vector
+// @fmaxs; the scalar-destination form of @fmaxs does not accumulate). The first
+// level reads xs (kept intact for quantize) and writes tmax; an odd middle
+// element is carried over unchanged.
+fn max_of_scratch(n: u16) f32 {
+  if (n == 1) { return xs[0]; }
+  var h: u16 = n >> 1;
+  const lo = d32(&xs, h);
+  @fmaxs(d32(&tmax, h), lo, @increment_dsd_offset(lo, @as(i16, n - h), f32));
+  var left: u16 = n - h;
+  if (left > h) { tmax[h] = xs[h]; }
+  while (left > 1) {
+    h = left >> 1;
+    const d = d32(&tmax, h);
+    @fmaxs(d, d, @increment_dsd_offset(d, @as(i16, left - h), f32));
+    left -= h;
+  }
+  return tmax[0];
+}
+
+fn absmax(x: [*]f32, n: u16) f32 {
+  abs_to_scratch(x, n);
+  return max_of_scratch(n);
+}
+
+fn scale_of(m: f32) f32 {
+  var v = m;
+  if (v < SCALE_FLOOR) { v = SCALE_FLOOR; }
+  return v * INV448;
+}
+
+// ----------------------------------------------------------------- quantize
+fn quantize_f16(x: [*]f32, n: u16, scale: f32, out_f16: [*]f16) void {
+  abs_to_scratch(x, n);
+  quantize_from_abs(true, x, n, scale, out_f16);
+}
+
+fn quantize_group_f16(x: [*]f32, n: u16, out_f16: [*]f16) f32 {
+  abs_to_scratch(x, n);
+  const s = scale_of(max_of_scratch(n));
+  // s comes from this group's absmax, so |q| <= 448 * (1 + 2^-23) and the
+  // saturation clamp of step 1 is not needed
+  quantize_from_abs(false, x, n, s, out_f16);
+  return s;
+}
+
+// xs[0:n] already holds |x[0:n]|. clamp: saturate any |q| (needed only when the
+// scale may be smaller than absmax / 464).
+fn quantize_from_abs(comptime clamp: bool, x: [*]f32, n: u16, scale: f32, out_f16: [*]f16) void {
+  // ---- per-call constants, all from the bits of scale = 2^k * s~, s~ in [1, 2).
+  // Work in the domain S = 16 * s~ (the factor 16 lets the threshold constant
+  // below be an f16), so the residual is taken against xs = |x| * 2^J, J = 4 - k.
+  // (Integer ops and one table load only: no runtime division or int->float.)
+  const sb: u32 = @bitcast(u32, scale);
+  const J: i16 = 131 - @as(i16, (sb >> 23) & 0xFF);  // 4 - k, k = unbiased exponent
+  const f_hi: u16 = @as(u16, (sb >> 13) & 0x3FF);     // fraction bits 22..13
+  const f_lo: u16 = @as(u16, sb & 0x1FFF);           // fraction bits 12..0
+  // S = c1 + c2 + c3 exactly, each an f16: c1 = top 11 bits of S (in [16, 32): f16
+  // exponent field 19), c2 = next 11 bits rounded to nearest, c3 = the remainder,
+  // in {-2, -1, 0, 1} * 2^-19 (a signed power of two or zero).
+  const c1: f16 = @bitcast(f16, 0x4C00 | f_hi);
+  const s2: u16 = (f_lo + 2) >> 2;                  // 0 .. 2048
+  const s3: i16 = @as(i16, f_lo) - 4 * @as(i16, s2);
+  const c2: f16 = @as(f16, s2) * @as(f16, 0.00000762939453125);   // * 2^-17, exact
+  var c3_bits: u16 = 0;
+  if (s3 == 1) { c3_bits = 0x0020; }                 // 2^-19 is the f16 subnormal 32 * 2^-24
+  if (s3 == -1) { c3_bits = 0x8020; }
+  if (s3 == -2) { c3_bits = 0x8040; }
+  const c3: f16 = @bitcast(f16, c3_bits);
+  // Threshold constant (2K+1) * 2^-24, K = floor(8 s~): the f16 subnormal 2K+1.
+  const two_k1: u16 = 17 + 2 * (f_hi >> 7);
+  const thr: f16 = @bitcast(f16, two_k1);
+  // 2^-12 / s~ to 2^-7 relative (plenty, see step 1), from the top 6 fraction bits.
+  const rq: f16 = @bitcast(f16, rq_table[f_hi >> 4]);
+
+  const XHI = hi16(x, n);
+  const XS = d32(&xs, n);
+  const XSHI = hi16(&xs, n);
+  const A = d16(&ha, n);  const AH = dh(&ha, n);
+  const B = d16(&hb, n);  const BH = dh(&hb, n);
+  const C = d16(&hc, n);  const CH = dh(&hc, n);
+  const OUT = d16(@ptrcast([*]u16, out_f16), n);
+
+  // sign mask of x: bit 15 = sign, bits 14..0 = 1 (applied at the very end)
+  @or16(OUT, XHI, @as(u16, 0x7FFF));
+  // xs = -|x| * 2^J. J >= 0: add J to the f32 exponent field and set the sign bit
+  // with one 16-bit add on the high halves (exact; zero and f32 subnormal inputs
+  // become tiny values that still quantize to 0). J < 0 (scale >= 32): multiply.
+  if (J >= 0) {
+    @add16(XSHI, XSHI, @as(u16, J) * 128 + 0x8000);
+  } else {
+    @fmuls(XS, XS, -@bitcast(f32, @as(u32, 127 + J) << 23));
+  }
+  // ---- step 1: q8 = -q * 2^-8 to ~10 bits, clamped to |q8| <= 0x3EFF so that
+  // T <= code 125 (then M <= 432 and the answer is at most 448: saturation).
+  @fs2h(AH, XS);
+  @fmulh(AH, AH, rq);
+  if (clamp) { @fmaxh(AH, AH, @as(f16, -1.7490234375)); }
+  @and16(A, A, @as(u16, 0xFF80));            // A = -T  (pattern, sign bit set)
+  @or16(B, A, @as(u16, 0x40));               // B = -M  (2^-8 domain)
+  @fmulh(BH, BH, @as(f16, -256.0));          // B = +M  (q domain, always a normal f16)
+  // ---- step 2: residual xs = M * S - |x| * 2^J, exact in the decision range
+  @fmachs(XS, XS, BH, c1);
+  @fmachs(XS, XS, BH, c2);
+  // threshold vector P = +-2^e_M: exponent of M, minus sign iff T's code is odd
+  // (T odd <=> pattern bit 7; (A << 8) moves it to bit 15 and clears the rest).
+  @sll16(C, A, @as(u16, 8));
+  @xor16(C, C, B);
+  @and16(C, C, @as(u16, 0xFC00));
+  if (s3 == 0) {
+    @fmachs(XS, XS, CH, thr);                // xs = rem + P * (2K+1) 2^-24
+  } else {
+    // fold the c3 product and the threshold into one: V = M + P * thr / c3 is an
+    // f16 with at most 8 significant bits, so V * c3 = M * c3 + P * thr exactly.
+    // thr / c3 = +-(2K+1) * 2^-5 (s3 = +-1) or -(2K+1) * 2^-6 (s3 = -2): as f16 bits,
+    // exponent field 14 (13) and the 4 fraction bits of 2K+1 in [17, 31].
+    var thr_c3: u16 = 0x3800 | ((two_k1 - 16) << 6);
+    if (s3 == -1) { thr_c3 = thr_c3 | 0x8000; }
+    if (s3 == -2) { thr_c3 = (thr_c3 - 0x0400) | 0x8000; }
+    @fmach(CH, BH, CH, @bitcast(f16, thr_c3));
+    @fmachs(XS, XS, CH, c3);
+  }
+  // ---- step 3: round up iff the residual is negative; result = T + 0x80 * up
+  @slr16(B, XSHI, @as(u16, 8));
+  @and16(B, B, @as(u16, 0x80));
+  @add16(A, A, B);                           // -(T or U), sign bit still set
+  @and16(OUT, OUT, A);                       // apply the sign of x
+}
+
+// ------------------------------------------------------------- u8 codes
+// code = (h >> 7) - ((h >> 8) & 0x80): moves the sign from bit 8 to bit 7.
+// Any n (works in chunks of max_n through the scratch).
+fn codes_from_f16(h: [*]f16, n: u16, codes: [*]u16) void {
+  var H = d16(@ptrcast([*]u16, h), max_n);
+  var K = d16(codes, max_n);
+  const T = d16(&hc, max_n);
+  var left = n;
+  while (left > 0) {
+    var m: u16 = max_n;
+    if (left < max_n) { m = left; }
+    H = @set_dsd_length(H, m); K = @set_dsd_length(K, m);
+    const Tm = @set_dsd_length(T, m);
+    @slr16(K, H, @as(u16, 7));
+    @slr16(Tm, H, @as(u16, 8));
+    @and16(Tm, Tm, @as(u16, 0x80));
+    @sub16(K, K, Tm);
+    H = @increment_dsd_offset(H, @as(i16, m), u16);
+    K = @increment_dsd_offset(K, @as(i16, m), u16);
+    left -= m;
+  }
+}
+
+// --------------------------------------------------------- weight decode
+// Repacked weight word (made on the host at load time, see ref/fp8.py repack):
+//   bit 15 sign of code a | bit 14 sign of code b | bits 13..7 |a| | bits 6..0 |b|
+//   word = ((a & 0x80) << 8) | ((b & 0x80) << 7) | ((a & 0x7F) << 7) | (b & 0x7F)
+// so the two f16 operands (E4M3 value * 2^-8) are
+//   even (a) = w & 0xBF80
+//   odd  (b) = ((w << 7) & 0x3F80) | ((w << 1) & 0x8000)
+// 6 DSD ops for two weights. even / odd / words / tmp are u16 DSDs of equal length
+// (mem1d or mem4d, e.g. strided views into an interleaved column buffer).
+fn unpack6(even: anytype, odd: anytype, words: anytype, tmp: anytype) void {
+  @and16(even, words, @as(u16, 0xBF80));
+  @sll16(odd, words, @as(u16, 7));
+  @and16(odd, odd, @as(u16, 0x3F80));
+  @sll16(tmp, words, @as(u16, 1));
+  @and16(tmp, tmp, @as(u16, 0x8000));
+  @or16(odd, odd, tmp);
+}

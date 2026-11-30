@@ -1,0 +1,9 @@
+#!/bin/sh
+# qwen38-stop: from your Mac, stop the Qwen3.8 service on cer-usn-01 and confirm that its CS-3 job has ended
+# (it checks the account's job list; up to a few minutes).
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/qwen38-env.sh"
+case "${1:-}" in -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;; esac
+need_session
+on_node "$QWEN38_REL/bin/qwen38 stop"

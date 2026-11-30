@@ -1,0 +1,37 @@
+compile key 449cf37f82b5187dc957e102bbd439e2
+compile reused /projects/AgenticCSL/qwen38-perf/spatial-runs/hwafer4l-rc2-sunny-hw-001/cs_2038d6d7b0daf0f37e0c3e694ea999362f2f7d1efeef6c7eb85f1de02adf5ff4.tar.gz (built by hwafer4l-rc2-sunny-hw-001) 2026-11-30T07:44:49Z
+waiting for a CS-3 slot (priority 0, 4 slots) 2026-11-30T07:44:49Z
+slot 0 taken (priority 0) 2026-11-30T07:44:49Z
+run start 2026-11-30T07:44:49Z
+queued for a system: 0 s
+DONE 2026-11-30T07:59:38Z
+[07:58:23] turn 2: 22 fed, 17 generated, finish eos, position 102; decode 529 tok/s, prefill 39.7 ms
+[07:58:23] turn 3: 21 prompt ids, up to 116 passes, rings 2048 / 2048; first f_run
+[07:58:23] turn 3: first f_run returned in 0.001 s
+[07:58:24] turn 3: 21 fed, 25 generated, finish eos, position 147 / 18496
+[07:58:24] turn 3: 21 fed, 25 generated, finish eos, position 147; decode 527 tok/s, prefill 37.8 ms
+[07:58:24] turn 4: 25 prompt ids, up to 536 passes, rings 2048 / 2048; first f_run
+[07:58:24] turn 4: first f_run returned in 0.001 s
+[07:58:25] turn 4: 25 fed, 512 generated, finish length, position 683 / 18496
+[07:58:25] turn 4: 25 fed, 512 generated, finish length, position 683; decode 520 tok/s, prefill 45.7 ms
+[07:58:25] turn 5: 25 prompt ids, up to 120 passes, rings 2048 / 2048; first f_run
+[07:58:25] turn 5: first f_run returned in 0.001 s
+[07:58:25] turn 5: 25 fed, 28 generated, finish eos, position 735 / 18496
+[07:58:25] turn 5: 25 fed, 28 generated, finish eos, position 735; decode 513 tok/s, prefill 46.8 ms
+[07:58:26] new conversation: 4 regions reset in 1.26 s
+[07:58:26] turn 6: 15982 prompt ids, up to 18496 passes, rings 2048 / 2048; first f_run
+[07:58:26] turn 6: first f_run returned in 0.001 s
+[07:58:36] turn 6: 4781 / 18496 passes, 2595 reads, 9 refills, budget 6659, prompt written 6659
+[07:58:46] turn 6: 8834 / 18496 passes, 5184 reads, 17 refills, budget 10760, prompt written 10760
+[07:58:56] turn 6: 12410 / 18496 passes, 7765 reads, 24 refills, budget 14345, prompt written 14345
+[07:59:06] turn 6: 15655 / 18496 passes, 10356 reads, 28 refills, budget 18496, prompt written 15982
+[07:59:15] turn 6: 15982 fed, 2515 generated, finish context, position 18496 / 18496
+[07:59:15] turn long: 15982 fed, 2515 generated, finish context, position 18496; decode 298 tok/s, prefill 41122.1 ms
+[07:59:15] ContextFull as expected: 2 positions > 0 left of 18496
+[07:59:17] new conversation: 4 regions reset in 1.27 s
+[07:59:17] turn 7: 28 prompt ids, up to 91 passes, rings 2048 / 2048; first f_run
+[07:59:17] turn 7: first f_run returned in 0.001 s
+[07:59:17] turn 7: 28 fed, 37 generated, finish eos, position 64 / 18496
+[07:59:17] turn 1: 28 fed, 37 generated, finish eos, position 64; decode 529 tok/s, prefill 51.1 ms
+[07:59:26] session closed after 63 s, 7 turns
+[07:59:26] checks: {'positions': True, 'turn1_equals_fresh_load': True, 'long_to_the_limit': True, 'context_full_raised': True, 'new_conversation_after_full': True} -> PASS

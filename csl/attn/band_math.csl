@@ -1,0 +1,141 @@
+// band_math.csl — elementwise arithmetic of an attention row end (WSE-3, SDK 2.10.1).
+//
+// What it does (synchronous DSD ops on the caller's thread; no fabric, tasks or queues). A row end
+// holds N = 32 values of one head (one dim slice, gen/attn_band.py). Every function follows the
+// Transformers eager op order of Qwen3_5Attention with its bf16 roundings; ref/attn.py band_*
+// reproduces each op bit for bit.
+//   round_bf16(x)               x := RNE to bf16 (Veltkamp split: 3 ops); round_bf16_from(src, x)
+//   sumsq(x) -> f32             Σ x[i]^2 (exact squares of bf16 values, pairwise halving tree)
+//   normalize(x, r, w1, y)      y = bf16((x · r) · w1)     (Qwen3_5RMSNorm: x·rsqrt(var+eps)·(1+w))
+//   rope(y, cs, sn, o)          o = bf16(bf16(y·cs) + bf16(rot(y)·sn)), rot(y) = [y[16:32], y[0:16]]
+//                               and sn = [−sin, sin] (rotate_half folded into the sign of sin)
+//   sigmoid(g, s)               s = bf16(1 / (1 + exp(−g)))  (exp(−|g|), Newton 1/(1+e), select)
+//   to_f16(x, h)                h = f16(x)                   (exact for bf16 values in f16 range)
+// No zero-stride destination: the sum is a halving tree of ordinary elementwise ops.
+//
+// Params: N (32), ex = .{ .log2e, .ymin, .c0 .. .c4 (2^f polynomial, unscaled), .split }.
+param N: u16;
+param ex;
+
+const H: u16 = N / 2;
+const H_I: i16 = @as(i16, H);
+const EXP_SHIFT: u16 = 7;                 // f32 exponent field starts at bit 7 of the high half
+const SIGN_SHIFT: u16 = 15;
+const ONE_HI: u16 = 0x3F80;               // high half of 1.0f
+const R0_A: f32 = -0.47058823529411764;   // 1/(1+e) start on [1, 2]: 24/17 − 8/17·d (error <= 1/17)
+const R0_B: f32 = 1.411764705882353;
+const NEWTON_R: u16 = 3;
+
+comptime {
+  @comptime_assert(N == 32);
+}
+
+var sa = @zeros([2 * N]f32);
+var sb = @zeros([2 * N]f32);
+var srope = @zeros([2 * N]f32);  // RoPE: [x·cos | rot(x)·sin]
+var sc = @zeros([N]f32);
+var n16 = @zeros([N]u16);
+var m16 = @zeros([N]u16);
+
+fn v32(comptime x: [*]f32, comptime off: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, off);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> x[o + i] });
+}
+
+fn half16(x: [*]f32, comptime hi: bool) mem1d_dsd {
+  const lo = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, x), .extent = N, .stride = 2 });
+  return if (hi) @increment_dsd_offset(lo, 1, u16) else lo;
+}
+
+fn rnd(comptime x: [*]f32, comptime n: u16) void {
+  const xv = v32(x, 0, n);
+  const pv = v32(&sa, 0, n);
+  const tv = v32(&sb, 0, n);
+  @fmuls(pv, xv, ex.split);
+  @fsubs(tv, pv, xv);
+  @fsubs(xv, pv, tv);
+}
+
+fn round_bf16(comptime x: [*]f32) void {
+  rnd(x, N);
+}
+
+// x := bf16(src) for an N-element source DSD (the host-input words), without a separate copy
+fn round_bf16_from(src: mem1d_dsd, comptime x: [*]f32) void {
+  const pv = v32(&sa, 0, N);
+  const tv = v32(&sb, 0, N);
+  @fmuls(pv, src, ex.split);
+  @fsubs(tv, pv, src);
+  @fsubs(v32(x, 0, N), pv, tv);
+}
+
+fn sumsq(comptime x: [*]f32) f32 {
+  @fmuls(v32(&sa, 0, N), v32(x, 0, N), v32(x, 0, N));
+  @fadds(v32(&sb, 0, 16), v32(&sa, 0, 16), v32(&sa, 16, 16));
+  @fadds(v32(&sb, 0, 8), v32(&sb, 0, 8), v32(&sb, 8, 8));
+  @fadds(v32(&sb, 0, 4), v32(&sb, 0, 4), v32(&sb, 4, 4));
+  @fadds(v32(&sb, 0, 2), v32(&sb, 0, 2), v32(&sb, 2, 2));
+  @fadds(v32(&sb, 0, 1), v32(&sb, 0, 1), v32(&sb, 1, 1));
+  return sb[0];
+}
+
+fn normalize(comptime x: [*]f32, r: f32, comptime w1: [*]f32, comptime y: [*]f32) void {
+  @fmuls(v32(y, 0, N), v32(x, 0, N), r);
+  @fmuls(v32(y, 0, N), v32(y, 0, N), v32(w1, 0, N));
+  round_bf16(y);
+}
+
+fn rope(comptime y: [*]f32, comptime cs: [*]f32, comptime sn: [*]f32, comptime o: [*]f32) void {
+  const yrot = @get_dsd(mem4d_dsd, .{ .tensor_access = |a, j|{2, H} -> y[H_I - H_I * a + j] });
+  @fmuls(v32(&srope, 0, N), v32(y, 0, N), v32(cs, 0, N));
+  @fmuls(v32(&srope, N, N), yrot, v32(sn, 0, N));
+  rnd(&srope, 2 * N);                          // both products to bf16 in one pass
+  @fadds(v32(o, 0, N), v32(&srope, 0, N), v32(&srope, N, N));
+  round_bf16(o);
+}
+
+// s = bf16(sigmoid(g)): e = exp(−|g|) (exp2 range reduction + polynomial, as softmax_math),
+// r = 1/(1+e) (linear start, Newton), s = r · w with w = e for g < 0 and 1 otherwise (sign select
+// on the high halves), then bf16.
+fn sigmoid(comptime g: [*]f32, comptime s: [*]f32) void {
+  const ev = v32(&sa, 0, N);     // e
+  const yv = v32(&sb, 0, N);     // y, f, then d = 1 + e
+  const rv = v32(&sc, 0, N);     // r
+  const wv = v32(s, 0, N);       // Newton scratch, then w, then the result
+  const nv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> n16[i] });
+  const mv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> m16[i] });
+  @fabss(yv, v32(g, 0, N));
+  @fmuls(yv, yv, ex.neg_log2e);
+  @fmaxs(yv, yv, ex.ymin);
+  @fs2xp16(nv, yv);
+  @xp162fs(ev, nv);
+  @fsubs(yv, yv, ev);
+  @fmuls(ev, yv, ex.c4);
+  @fadds(ev, ev, ex.c3); @fmuls(ev, ev, yv);
+  @fadds(ev, ev, ex.c2); @fmuls(ev, ev, yv);
+  @fadds(ev, ev, ex.c1); @fmuls(ev, ev, yv);
+  @fadds(ev, ev, ex.c0);
+  @sll16(nv, nv, EXP_SHIFT);
+  const e_hi = half16(&sa, true);
+  @add16(e_hi, e_hi, nv);
+  @fadds(yv, ev, 1.0);
+  @fmuls(rv, yv, R0_A);
+  @fadds(rv, rv, R0_B);
+  for (@range(u16, NEWTON_R)) |_| {
+    @fmuls(wv, yv, rv); @fsubs(wv, 2.0, wv); @fmuls(rv, rv, wv);
+  }
+  // w = g < 0 ? e : 1   (m = 0xFFFF for negative g; w_hi = ((e_hi ^ 1.0_hi) & m) ^ 1.0_hi)
+  @sar16(mv, half16(g, true), SIGN_SHIFT);
+  const w_hi = half16(s, true);
+  const w_lo = half16(s, false);
+  @xor16(w_hi, e_hi, ONE_HI);
+  @and16(w_hi, w_hi, mv);
+  @xor16(w_hi, w_hi, ONE_HI);
+  @and16(w_lo, half16(&sa, false), mv);
+  @fmuls(wv, rv, wv);
+  round_bf16(s);
+}
+
+fn to_f16(comptime x: [*]f32, h: [*]f16) void {
+  @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = h, .extent = N }), v32(x, 0, N));
+}

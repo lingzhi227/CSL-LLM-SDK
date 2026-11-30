@@ -1,0 +1,170 @@
+// collectives.csl — PE side of the spatial engine's collectives (WSE-3, SDK 2.10.1).
+//
+// What the PE does
+//   * multicast: the root streams n u32 words out of memory; every receiver
+//     arms one async receive of n words into a buffer. Routers replicate the
+//     stream (tx = {RAMP, onward}), so receivers never forward in software.
+//   * reduce: sum an n-element f32 vector along a line of PEs toward its root,
+//     as a plain chain or a two-level tree (gen/collectives.py decides the
+//     role of every PE). One PE runs at most two async ops:
+//       phase 1 (only if cfg.acc):  y += in_acc        (segment stream; leaders, tree root;
+//                                                      y = in_acc at a root without data)
+//       phase 2 (always):           out = y + in_fwd   (chain / leader stage, receive-add-forward)
+//                                   out = y            (first PE of a segment, no input)
+//                                   y  += in_fwd       (root: last stream)
+//     Non-leaders pass leader traffic through their routers only (no CE work).
+//
+// Colors and queues (none are hard-coded here; all come from gen/collectives.py)
+//   cfg (per PE, `LineCollective.pe(x, y).cfg`):
+//     .is_reduce: bool
+//     multicast: .n words, .send (root), .recv (receiver), .c (color id)
+//     reduce:    .n f32 elements, .acc/.c_acc, .fwd/.c_fwd, .out/.c_out (bool / color id),
+//                optional .own (root only; false = the root holds no partial of its
+//                own, so its first input is moved into y instead of added)
+//     optional .var_n = true: run-time lengths <= n (start_n / arm_n / send_n set the
+//                length of the next operation; start / arm / send keep the last one). Without
+//                it the module is the fixed-length (comptime n) code path.
+//   res (per PE program, `multicast_resources` / `reduce_resources`):
+//     multicast: .iq, .oq, .ut, .done
+//     reduce:    .iq_acc, .iq_fwd, .oq, .ut, .done, .step
+//   Each used queue is bound to its color here (@initialize_queue for input AND
+//   output queues). One microthread (res.ut) serves both phases, which never overlap.
+//
+// Dataflow order and completion signal
+//   The caller binds the local task res.done; this module activates it when
+//     multicast root:     the last word has left the CE,
+//     multicast receiver: all n words are in dst,
+//     reduce non-root:    this PE's contribution is fully forwarded (y reusable),
+//     reduce root:        y holds the sum of the line.
+//   Calling start()/arm() before upstream data arrives matters only for speed:
+//   early wavelets wait in the input queue and back-pressure the line; nothing is lost.
+//   The cmd-stream fence stays with the caller: unblock after res.done.
+//
+// Usage
+//   const rr = @import_module("<collectives>", .{ .cfg = row_cfg, .res = row_res });
+//   rr.start(&partials);          // reduce
+//   cm.arm(&block); cm.send(&block);  // multicast receiver / root
+
+param cfg;
+param res;
+
+const is_reduce: bool = cfg.is_reduce;
+const n: u16 = cfg.n;
+
+// ---- roles (fields of the other kind are never analysed) ----
+const mc_send: bool = if (is_reduce) false else cfg.send;
+const mc_recv: bool = if (is_reduce) false else cfg.recv;
+const has_acc: bool = if (is_reduce) cfg.acc else false;
+const has_fwd: bool = if (is_reduce) cfg.fwd else false;
+const has_out: bool = if (is_reduce) cfg.out else false;
+const own: bool = if (is_reduce and @has_field(cfg, "own")) cfg.own else true;
+const VAR: bool = @has_field(cfg, "var_n") and cfg.var_n;
+var rn: u16 = n;           // var_n: the current operation's length (<= n)
+fn fin(comptime q: u16) fabin_dsd {
+  const d = @get_dsd(fabin_dsd, .{ .extent = n, .input_queue = @get_input_queue(q) });
+  return if (VAR) @set_dsd_length(d, rn) else d;
+}
+fn fout(comptime q: u16) fabout_dsd {
+  const d = @get_dsd(fabout_dsd, .{ .extent = n, .output_queue = @get_output_queue(q) });
+  return if (VAR) @set_dsd_length(d, rn) else d;
+}
+fn mem_w(dst: [*]u32) mem1d_dsd {
+  const d = @set_dsd_base_addr(w_base, dst);
+  return if (VAR) @set_dsd_length(d, rn) else d;
+}
+
+const ut = @get_ut_id(res.ut);
+const done_id: local_task_id = @get_local_task_id(res.done);
+
+// Memory DSD templates; start()/arm()/send() retarget them to the caller's buffer.
+var anchor_f = @zeros([1]f32);
+var anchor_w = @zeros([1]u32);
+const f_base = @get_dsd(mem1d_dsd, .{ .base_address = &anchor_f, .extent = n });
+const w_base = @get_dsd(mem1d_dsd, .{ .base_address = &anchor_w, .extent = n });
+var y_dsd = f_base;
+
+// ---------------------------------------------------------------- multicast
+
+// Root: stream n words from src to the line (async; activates res.done when sent).
+fn send(src: [*]u32) void {
+  if (mc_send) {
+    @mov32(fout(res.oq), mem_w(src), .{ .async = true, .ut_id = ut, .activate = done_id });
+  }
+}
+
+// Receiver: arm one async receive of n words into dst (activates res.done when complete).
+fn arm(dst: [*]u32) void {
+  if (mc_recv) {
+    @mov32(mem_w(dst), fin(res.iq), .{ .async = true, .ut_id = ut, .activate = done_id });
+  }
+}
+
+// var_n: the same with a run-time length (every PE of the line uses the same length)
+fn send_n(src: [*]u32, len: u16) void { rn = len; send(src); }
+fn arm_n(dst: [*]u32, len: u16) void { rn = len; arm(dst); }
+fn start_n(y: [*]f32, len: u16) void { rn = len; start(y); }
+
+// ---------------------------------------------------------------- reduce
+
+// Begin this PE's part of the reduction of y[0..n) (y must stay untouched until res.done).
+fn start(y: [*]f32) void {
+  if (is_reduce) {
+    y_dsd = @set_dsd_base_addr(f_base, y);
+    if (VAR) { y_dsd = @set_dsd_length(y_dsd, rn); }
+    if (has_acc) {
+      const in_acc = fin(res.iq_acc);
+      if (own) {
+        @fadds(y_dsd, y_dsd, in_acc, .{ .async = true, .ut_id = ut, .activate = @get_local_task_id(res.step) });
+      } else {
+        @fmovs(y_dsd, in_acc, .{ .async = true, .ut_id = ut, .activate = @get_local_task_id(res.step) });
+      }
+    } else {
+      emit();
+    }
+  }
+}
+
+// Phase 2: the receive-add-forward stage (or the root's last accumulation).
+fn emit() void {
+  if (has_out) {
+    const out = fout(res.oq);
+    if (has_fwd) {
+      const in_fwd = fin(res.iq_fwd);
+      @fadds(out, y_dsd, in_fwd, .{ .async = true, .ut_id = ut, .activate = done_id });
+    } else {
+      @fmovs(out, y_dsd, .{ .async = true, .ut_id = ut, .activate = done_id });
+    }
+  } else if (has_fwd) {
+    const in_fwd = fin(res.iq_fwd);
+    if (own or has_acc) {
+      @fadds(y_dsd, y_dsd, in_fwd, .{ .async = true, .ut_id = ut, .activate = done_id });
+    } else {
+      @fmovs(y_dsd, in_fwd, .{ .async = true, .ut_id = ut, .activate = done_id });
+    }
+  } else {
+    @activate(done_id);          // a line of one PE
+  }
+}
+
+task step_task() void {
+  emit();
+}
+
+comptime {
+  if (mc_send) {
+    @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(cfg.c) });
+  }
+  if (mc_recv) {
+    @initialize_queue(@get_input_queue(res.iq), .{ .color = @get_color(cfg.c) });
+  }
+  if (has_acc) {
+    @initialize_queue(@get_input_queue(res.iq_acc), .{ .color = @get_color(cfg.c_acc) });
+    @bind_local_task(step_task, @get_local_task_id(res.step));
+  }
+  if (has_fwd) {
+    @initialize_queue(@get_input_queue(res.iq_fwd), .{ .color = @get_color(cfg.c_fwd) });
+  }
+  if (has_out) {
+    @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(cfg.c_out) });
+  }
+}

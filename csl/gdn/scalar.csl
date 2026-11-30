@@ -1,0 +1,36 @@
+// scalar.csl — scalar f32 helpers of the GDN programs (WSE-3, SDK 2.10.1). Library module:
+// no fabric, no tasks. Every function is a fixed sequence of IEEE f32 / integer operations,
+// reproduced bit for bit by ref/gdn.py (round_bf16, rsqrt_newton).
+//   round_bf16(x)  RNE to bf16 precision on the bit pattern (add half an ulp, +1 if the kept
+//                  lsb is odd, clear the low 16 bits); finite x
+//   fabs(x)        clear the sign bit
+//   rsqrt(x)       1/sqrt(x): bit-trick start RSQRT_MAGIC - (bits >> 1), NEWTON steps
+//                  y <- y (3/2 - (x/2) y^2), each product and difference rounded once
+param RSQRT_MAGIC: u32;
+param NEWTON: u16;
+
+const BF16_HALF: u32 = 0x7FFF;
+const BF16_KEEP: u32 = 0xFFFF0000;
+const BF16_SHIFT: u32 = 16;
+const ABS_MASK: u32 = 0x7FFFFFFF;
+
+fn round_bf16(x: f32) f32 {
+  const b = @bitcast(u32, x);
+  return @bitcast(f32, (b + BF16_HALF + ((b >> BF16_SHIFT) & 1)) & BF16_KEEP);
+}
+
+fn fabs(x: f32) f32 {
+  return @bitcast(f32, @bitcast(u32, x) & ABS_MASK);
+}
+
+fn rsqrt(x: f32) f32 {
+  var y = @bitcast(f32, RSQRT_MAGIC - (@bitcast(u32, x) >> 1));
+  const h = x * 0.5;
+  for (@range(u16, NEWTON)) |_| {
+    const yy = y * y;
+    const hyy = h * yy;
+    const c = 1.5 - hyy;
+    y = y * c;
+  }
+  return y;
+}

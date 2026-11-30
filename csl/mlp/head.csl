@@ -1,0 +1,472 @@
+// Column head (head row YH, see gen/mlp.py): owns h_p[16j .. 16j+16) of the residual streams
+// of P positions (bf16 values), and the L norm gains 1 + w_b of its 16 channels.
+//
+// Jobs run in the order j = b * P + p (block b = layer b, position p); every stage takes
+// the jobs in that order, so the FIFO streams need no tags.
+//   N stage (norm, csl/lib/headnorm.csl): sum of squares of h_p allreduced along the head
+//     row to the norm root.
+//       exact path : the root multicasts r back; n = bf16( h_p * r * (1 + w_b) ) feeds Q.
+//       folded path: r goes to the row ends instead (they scale the A sums); N runs in
+//                    parallel with Q and nothing waits for it here.
+//   Q stage: A input a = n (exact) or h_p * (1 + w_b) (folded, f32); absmax; 128-group
+//     max chain east (qk: role and colors from gen/mlp.py; on the CE, csl/lib/reduce_op.csl: no
+//     task per stage); the group's last head turns it into the FP8 scale, sends it to the
+//     others and uses it; quantize a -> 16 f16
+//     (E4M3 * 2^-8, lib/fp8.csl); multicast [scale, 8 f16 pairs] along the column (amc).
+//     GDN layers (bit l of GDN): the packet also carries a's bf16 bits [.., 8 bf16 pairs] for
+//     the cells of the b/a rows (in_proj_b / in_proj_a are BF16; csl/mlp/cell.csl ba_sums).
+//   R stage: the 16 down sums of job j (brd: B.reduce root, no partial of its own);
+//     h_p = bf16( h_p + bf16(sums) ).
+// A job's N/Q stage starts once h_p is ready (job j - P's residual done) and the stage has
+// finished job j-1; a and the packet are double-buffered so Q(j) can run while j-1 is sent.
+// Host interface: x = h_p at the start (P x 16), scales = the L norm gains (16 f32 per
+// layer), y = [final h_p | block 0's f32 column sums_p | block 0's A input a_p] (P x 16
+// each), weights = the hand-off's run-time counts [words forwarded on send, on receive] (heads
+// hold no weights; reusing the symbol costs no new export, which every PE program would pay for).
+// Completion: after all L * P residuals, record TSC, hand h on (if this head sends) and
+// unblock the cmd stream.
+// Position tag (ptag.send, streamed-verify programs: gen/mlp.py --mtp-k > 0; docs/mtp.md §4.2, §7.3): the head
+// next to the corner sends the pass's tag (one word) at the pass start on ptag.c; routers carry it through
+// the corner to the band columns, whose PEs index their versioned state by it. The tag is read from `ctl`
+// and ctl is advanced by one (host-written to start elsewhere: a rollback, a cached prefix; the hand-off and
+// the token loop will bring it with h).
+// Hand-off between regions (gen/wafer.py --handoff, csl/lib/handoff.csl, docs/region-handoff.md): a
+// head with role ho.recv and ho.start starts its pass when region r - 1's h has arrived (not on
+// f_run); a head with ho.send sends its final h to region r + 1 at the end of its pass and ends
+// the pass (re-arm, cmd-stream unblock) once its part of the send is done. Region programs have
+// neither. Ring test (gen/wafer.py --ring): region 0's heads also receive (ho.recv without
+// ho.start) the last region's h, only to time the wafer pass on their own TSC; their next pass
+// waits for that receive (it shares the input queue and microthread with the pass).
+param memcpy_params;
+param L: u16;          // layers = blocks per run
+param P: u16;          // positions per pass (1..4)
+param NR: u16;         // regions in the program; R = this PE's (csl/lib/runctl.csl)
+param R: u16;
+param a_mc;            // A.mcast cfg / res (root)
+param a_mc_res;
+param b_rd;            // B.reduce cfg / res (root)
+param b_rd_res;
+param n_rd;            // norm.reduce cfg / res (this head's role on the head row)
+param n_rd_res;
+param n_mc;            // norm factor multicast cfg / res (inert in the folded path)
+param n_mc_res;
+param norm;            // .D, .EPS, .RSQRT_MAGIC, .NEWTON, .is_root, .fold, .ready (task ID)
+param q;               // 128-group chain + scale queues: .iq_max (not first) .oq_max (not last)
+                       // .iq_scale (not last) .oq_scale (last) .ut_max .ut_scale .t_max .t_scale
+param qk;              // group role: .first .last .c_send .c_recv .c_scale (color IDs)
+param GDN: u32;        // bit l: layer l is a GDN layer (exact norm only: a is bf16)
+param ho;              // hand-off role (layout ho_role(RG, x): csl/lib/handoff.csl)
+param ho_res;          // hand-off queues / microthread / tasks (gen/mlp.py)
+param ptag;            // position tag: .send (this head sends it), .c (its color), .oq (its output queue)
+param load;            // memcpy-free cells' load (csl/lib/cellload.csl role; gen/mcfree.py): this head
+                       // routes its column's load stream into the column (no CE work)
+param PROF_B0: u16 = 0;   // block profile (csl/lib/prof.csl, gen/mlp.py --profile): blocks
+param PROF_NB: u16 = 0;   // PROF_B0 .. + PROF_NB - 1 (0 = off: production)
+// Queue IDs differ between heads: gen/mlp.py assigns them by role so that no head
+// needs more than the six user input queues (2..7).
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const vm = @import_module("../lib/vecmath.csl", .{ .N = 16 });
+const fp8 = @import_module("../lib/fp8.csl", .{ .max_n = 16 });
+
+const amc = @import_module("../lib/collectives.csl", .{ .cfg = a_mc, .res = a_mc_res });
+const brd = @import_module("../lib/collectives.csl", .{ .cfg = b_rd, .res = b_rd_res });
+
+const N: u16 = 16;
+const FOLD: bool = norm.fold;
+const JOBS: u16 = L * P;
+const BA_WORDS: u16 = if (GDN != 0) N / 2 else 0;   // GDN layers: a's bf16 bits after the codes
+const PKT: u16 = 1 + N / 2 + BA_WORDS;              // packet words: [scale bits, 8 f16 pairs, ..]
+comptime { @comptime_assert(!(FOLD and GDN != 0)); } // the b/a input is the exact-path n (bf16)
+const GDN_LO: u16 = @as(u16, GDN & 0xFFFF);
+const GDN_HI: u16 = @as(u16, (GDN >> 16) & 0xFFFF);
+fn gdn(l: u16) bool {
+  return (if (l < 16) (GDN_LO >> l) & 1 else (GDN_HI >> (l - 16)) & 1) == 1;
+}
+fn pkt_len(l: u16) u16 { return if (gdn(l)) PKT else 1 + N / 2; }
+const nm = @import_module("../lib/headnorm.csl", .{ .rd = n_rd, .rd_res = n_rd_res, .mc = n_mc,
+  .mc_res = n_mc_res, .K = N, .D = norm.D, .EPS = norm.EPS, .RSQRT_MAGIC = norm.RSQRT_MAGIC,
+  .NEWTON = norm.NEWTON, .is_root = norm.is_root, .fold = FOLD, .ready_task = norm.ready });
+comptime { @comptime_assert(P >= 1 and P <= 4); }
+
+const first: bool = qk.first;
+const last: bool = qk.last;
+
+// a queue this head does not use is given as 0 by the generator and never touched
+const q_scale_out = @get_output_queue(if (last) q.oq_scale else 0);
+const q_scale_in = @get_input_queue(if (last) 0 else q.iq_scale);
+
+const t_max = @get_local_task_id(q.t_max);
+const t_scale = @get_local_task_id(q.t_scale);
+const t_total = @get_local_task_id(b_rd_res.done);
+const t_x_sent = @get_local_task_id(a_mc_res.done);
+const t_norm = @get_local_task_id(norm.ready);
+
+// stats: 0 start, 1 end of block 0 (residual of job P-1), 2 end of the last job, 3 jobs,
+//        4 quantize start, 5 A send issued, 6 norm start, 7 norm ready (last job),
+//        8 + b end of block b (its residual done and the next norm partial sent), then the hand-off (ST_HO + k, TSC of this PE):
+//        0 f_run arrived, 1 first word of the stream here (lane entry), 2 own h in
+//        (= pass start of a receiving head), 3 send start, 4 send done
+const ST_QUANT: u16 = 4;
+const ST_SENT: u16 = 5;
+const ST_NORM: u16 = 6;
+const ST_NORM_DONE: u16 = 7;
+const ST_HO: u16 = 8 + L;
+const HO_RECV: bool = ho.recv;
+const HO_SEND: bool = ho.send;
+const HO_START: bool = HO_RECV and ho.start;      // the pass starts when the h words are in
+const HO_RING: bool = HO_RECV and !ho.start;      // ring test sink: times the arrival only
+const hof = @import_module("../lib/handoff.csl", .{ .role = ho, .res = ho_res, .W8 = P * N / 2 });
+const cld = @import_module("../lib/cellload.csl", .{ .role = load });
+
+var x = @zeros([P * N]f32);          // h_p, the residual streams (bf16 values)
+var y = @zeros([3 * P * N]f32);      // [final h_p | block-0 f32 column sums_p | block-0 A input_p]
+var weights = @zeros([2]u16);        // hand-off counts (host, 16-bit): words forwarded on send, on receive
+var scales = @zeros([L * N]f32);     // norm gains 1 + w_b, layer by layer
+// profile stamps of block b's job (P = 1) at stats[ST_PROF + PROF_K (b - PROF_B0) + k]: norm start,
+// norm factor in, quantize start (scale known), A send started, A send done, B sums in (residual start)
+const ST_PROF: u16 = ST_HO + 5;
+const PROF_K: u16 = 6;
+const PROF_NS: u16 = 0;
+const PROF_ND: u16 = 1;
+const PROF_Q: u16 = 2;
+const PROF_S: u16 = 3;
+const PROF_XS: u16 = 4;
+const PROF_T: u16 = 5;
+var stats = @zeros([ST_PROF + PROF_K * PROF_NB]u32);   // see ST_* above
+const pf = @import_module("../lib/prof.csl", .{ .B0 = PROF_B0, .NB = PROF_NB, .K = PROF_K, .AT = ST_PROF,
+                                                .stats = &stats });
+var a_in = @zeros([2 * N]f32);       // A input of jobs j (slot j % 2)
+var packet = @zeros([2 * PKT]u32);   // packets of jobs j (slot j % 2)
+var total = @zeros([N]f32);
+// the group max chain (gen/mlp.py HQ.chain: first head out, middle heads in + out, last head in)
+// as a one-element max reduce on the CE; its done task is got_max
+const hq_cfg = .{ .n = 1, .acc = false, .c_acc = 0, .fwd = !first, .c_fwd = qk.c_recv, .out = !last, .c_out = qk.c_send };
+const hq_res = .{ .iq_acc = 0, .iq_fwd = q.iq_max, .oq = q.oq_max, .ut = q.ut_max, .done = q.t_max, .step = 0 };
+const hqm = @import_module("../lib/reduce_op.csl", .{ .cfg = hq_cfg, .res = hq_res });
+var hq_y = @zeros([1]f32);
+var scale_in = @zeros([1]f32);
+var t_buf = @zeros([tsc.tsc_size_words]u16);
+
+// job counters (each stage takes jobs in order)
+var n_next: u16 = 0;     // next job of the N stage, its position / block (no run-time divide)
+var n_p: u16 = 0;
+var n_b: u16 = 0;
+var n_busy: bool = false;
+var n_ready: u16 = 0;    // jobs whose A input is normalized (exact path)
+var q_next: u16 = 0;     // next job of the Q stage, its position / block
+var q_p: u16 = 0;
+var q_b: u16 = 0;
+var q_busy: bool = false;
+var sent: u16 = 0;       // A sends completed
+var s_p: u16 = 0;        // position / block of the next A send
+var s_b: u16 = 0;
+var to_send: u16 = 0;    // A sends issued (packets quantized)
+var send_busy: bool = false;
+var res_done: u16 = 0;   // residuals done, position of the next one
+var r_p: u16 = 0;
+
+var n_end: u16 = 0;        // blocks ended (stats[8 + b])
+var x_ptr: [*]f32 = &x; var y_ptr: [*]f32 = &y; var w_ptr: [*]u16 = &weights;
+var s_ptr: [*]f32 = &scales; var st_ptr: [*]u32 = &stats;
+const TAG: bool = ptag.send;
+var ctl = @zeros([1]u32);            // TAG: the next pass's position tag (host-written, else advanced by one)
+var ctl_ptr: [*]u32 = &ctl;
+const q_tag = @get_output_queue(if (TAG) ptag.oq else 0);
+
+fn now() u32 {
+  tsc.get_timestamp(&t_buf);
+  return @as(u32, t_buf[0]) | (@as(u32, t_buf[1]) << 16);
+}
+
+fn rt(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn h_of(p: u16) [*]f32 { return @ptrcast([*]f32, &x[p * N]); }
+fn a_of(slot: u16) [*]f32 { return @ptrcast([*]f32, &a_in[slot * N]); }
+fn w1_of(b: u16) [*]f32 { return @ptrcast([*]f32, &scales[b * N]); }
+fn pkt_of(slot: u16) [*]u32 { return @ptrcast([*]u32, &packet[slot * PKT]); }
+
+// vecmath and headnorm take compile-time buffers: dispatch the run-time index to a
+// comptime offset (P <= 4; branches beyond P are never analysed)
+fn norm_start(p: u16) void {
+  if (p == 0) { nm.start(&x, 0); }
+  if (P > 1) { if (p == 1) { nm.start(&x, N); } }
+  if (P > 2) { if (p == 2) { nm.start(&x, 2 * N); } }
+  if (P > 3) { if (p == 3) { nm.start(&x, 3 * N); } }
+}
+fn norm_apply(p: u16, b: u16, slot: u16) void {
+  if (slot == 0) {
+    if (p == 0) { nm.apply(&x, 0, w1_of(b), &a_in, 0); }
+    if (P > 1) { if (p == 1) { nm.apply(&x, N, w1_of(b), &a_in, 0); } }
+    if (P > 2) { if (p == 2) { nm.apply(&x, 2 * N, w1_of(b), &a_in, 0); } }
+    if (P > 3) { if (p == 3) { nm.apply(&x, 3 * N, w1_of(b), &a_in, 0); } }
+  } else {
+    if (p == 0) { nm.apply(&x, 0, w1_of(b), &a_in, N); }
+    if (P > 1) { if (p == 1) { nm.apply(&x, N, w1_of(b), &a_in, N); } }
+    if (P > 2) { if (p == 2) { nm.apply(&x, 2 * N, w1_of(b), &a_in, N); } }
+    if (P > 3) { if (p == 3) { nm.apply(&x, 3 * N, w1_of(b), &a_in, N); } }
+  }
+}
+fn a_absmax(slot: u16) f32 {
+  if (slot == 0) { return vm.absmax(&a_in, 0, N); }
+  return vm.absmax(&a_in, N, N);
+}
+fn round_h(p: u16) void {
+  if (p == 0) { vm.round_bf16(&x, 0, N); }
+  if (P > 1) { if (p == 1) { vm.round_bf16(&x, N, N); } }
+  if (P > 2) { if (p == 2) { vm.round_bf16(&x, 2 * N, N); } }
+  if (P > 3) { if (p == 3) { vm.round_bf16(&x, 3 * N, N); } }
+}
+
+fn send_word(comptime oq: output_queue, value: f32) void {
+  const out = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = oq });
+  @mov32(out, @bitcast(u32, value));
+}
+
+// Every async op that can overlap another gets its own microthread (WSE-3 default
+// ut = queue id, so an input and an output queue with the same id would collide).
+// The collectives' microthreads are in their res structs; gen/mlp.py allocates all.
+const UT_SCALE = @get_ut_id(q.ut_scale);
+
+fn arm_word(comptime iq: input_queue, dst: *[1]f32, comptime done: local_task_id, comptime ut: ut_id) void {
+  const mem = @get_dsd(mem1d_dsd, .{ .base_address = dst, .extent = 1 });
+  const in = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = iq });
+  @mov32(mem, in, .{ .async = true, .activate = done, .ut_id = ut });
+}
+
+fn h_ready(j: u16) bool { return j < P or j - P < res_done; }
+
+// ---------------- N stage ----------------
+fn try_norm() void {
+  if (n_busy or n_next >= JOBS or !h_ready(n_next)) { return; }
+  if (!FOLD and n_next >= q_next + 2) { return; }       // a_in slot of job n_next still in Q
+  n_busy = true;
+  pf.at(n_b, PROF_NS);
+  stats[ST_NORM] = now();
+  norm_start(n_p);
+}
+
+task norm_ready() void {
+  pf.at(n_b, PROF_ND);
+  stats[ST_NORM_DONE] = now();
+  const j = n_next;
+  if (!FOLD) {
+    norm_apply(n_p, n_b, j & 1);
+    if (j < P) { @fmovs(rt(@ptrcast([*]f32, &y[(2 * P + j) * N]), N), rt(a_of(j & 1), N)); }
+    n_ready = j + 1;
+  }
+  n_next = j + 1;
+  n_p += 1;
+  if (n_p == P) { n_p = 0; n_b += 1; }
+  n_busy = false;
+  if (HO_SEND and n_next == JOBS) { hof.prepare_send(); }   // its queue's owner is done for this pass
+  try_quant();
+  try_norm();
+}
+
+// ---------------- Q stage ----------------
+fn try_quant() void {
+  if (q_busy or q_next >= JOBS) { return; }
+  const j = q_next;
+  if (FOLD) {
+    if (!h_ready(j)) { return; }
+  } else if (j >= n_ready) { return; }
+  if (to_send >= sent + 2) { return; }                   // both packet slots in flight
+  q_busy = true;
+  const slot = j & 1;
+  if (FOLD) {                                            // a = h_p * (1 + w_b), f32
+    @fmuls(rt(a_of(slot), N), rt(h_of(q_p), N), rt(w1_of(q_b), N));
+    if (j < P) { @fmovs(rt(@ptrcast([*]f32, &y[(2 * P + j) * N]), N), rt(a_of(slot), N)); }
+  }
+  const own_max = a_absmax(slot);
+  if (!last) { arm_word(q_scale_in, &scale_in, t_scale, UT_SCALE); }
+  if (first and last) { finish_max(own_max); } else { hq_y[0] = own_max; hqm.start(&hq_y, true); }
+}
+
+// group's last head: the FP8 scale, sent to the other heads of the group and used here
+fn finish_max(m: f32) void {
+  var maximum: f32 = 0.0000000001;                   // original lower clamp
+  if (m > maximum) { maximum = m; }
+  scale_in[0] = maximum * 0.002232142857142857;
+  if (!first) { send_word(q_scale_out, scale_in[0]); }
+  quantize_and_send();
+}
+
+task got_max() void {                     // this head's part of the max chain is done
+  if (last) { finish_max(hq_y[0]); }      // the group's last head: hq_y = the group max
+}
+
+task got_scale() void {
+  quantize_and_send();
+}
+
+fn quantize_and_send() void {
+  pf.at(q_b, PROF_Q);
+  stats[ST_QUANT] = now();
+  const slot = q_next & 1;
+  const s = scale_in[0];
+  const pk = pkt_of(slot);
+  pk[0] = @bitcast(u32, s);
+  fp8.quantize_f16(a_of(slot), N, s, @ptrcast([*]f16, &packet[slot * PKT + 1]));   // exact E4M3 -> f16
+  if (BA_WORDS > 0) { if (gdn(q_b)) { ba_input(slot); } }
+  to_send += 1;
+  issue_send();
+  stats[ST_SENT] = now();
+  q_next += 1;
+  q_p += 1;
+  if (q_p == P) { q_p = 0; q_b += 1; }
+  q_busy = false;
+  try_norm();                                            // exact path: frees an a_in slot
+  try_quant();
+}
+
+// a's bf16 bits (the high halves of the f32 values) after the codes: [.., 8 bf16 pairs]
+fn ba_input(slot: u16) void {
+  const a16 = @ptrcast([*]u16, &a_in);
+  const p16 = @ptrcast([*]u16, &packet);
+  @mov16(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &p16[2 * (slot * PKT + 1 + N / 2)]), .extent = N }),
+         @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &a16[2 * slot * N + 1]), .extent = N, .stride = 2 }));
+}
+
+// A sends go out in job order, one at a time (one microthread)
+fn issue_send() void {
+  if (send_busy or sent >= to_send) { return; }
+  send_busy = true;
+  pf.at(s_b, PROF_S);
+  if (BA_WORDS > 0) { amc.send_n(pkt_of(sent & 1), pkt_len(s_b)); } else { amc.send(pkt_of(sent & 1)); }
+}
+
+task x_sent() void {
+  pf.at(s_b, PROF_XS);
+  send_busy = false;
+  sent += 1;
+  s_p += 1;
+  if (s_p == P) { s_p = 0; s_b += 1; }
+  if (sent < to_send) { issue_send(); }
+  try_quant();
+}
+
+// ---------------- R stage: down sums of job res_done (B.reduce root), residual ----------------
+task got_total() void {
+  pf.at(n_end, PROF_T);
+  const j = res_done;
+  const p = r_p;
+  if (j < P) { @fmovs(rt(@ptrcast([*]f32, &y[(P + p) * N]), N), rt(&total, N)); }   // raw f32 sums
+  vm.round_bf16(&total, 0, N);
+  @fadds(rt(h_of(p), N), rt(h_of(p), N), rt(&total, N));
+  round_h(p);
+  res_done = j + 1;
+  r_p += 1;
+  if (r_p == P) { r_p = 0; }
+  if (res_done < JOBS) { try_norm(); }   // the next norm partial leaves first (it is on the critical path)
+  if (res_done == P) { stats[1] = now(); }
+  if (r_p == 0) { stats[8 + n_end] = now(); n_end += 1; }
+  if (res_done < JOBS) {
+    brd.start(&total);
+    try_quant();
+  } else {
+    @fmovs(rt(&y, P * N), rt(&x, P * N));
+    stats[2] = now();
+    stats[3] = @as(u32, res_done);
+    finish();
+  }
+}
+
+
+// Entry points (passes and launches: csl/lib/runctl.csl). f_init arms the first pass (tests:
+// a host barrier follows); each f_run is one pass. At the end of a pass the PE re-arms
+// itself for the next one (job counters reset, B.reduce root re-armed; the host writes the next
+// pass's h_p into x, or the hand-off brings it), hands h on (ho.send), arms the hand-off receive
+// (ho.recv), then ends the pass.
+const rc = @import_module("../lib/runctl.csl", .{ .NR = NR, .R = R });
+var armed: bool = false;
+fn finish() void {
+  arm_all();
+  if (HO_SEND) {
+    stats[ST_HO + 3] = now();
+    hof.send(&x, weights[0]);
+  } else {
+    pass_end();
+  }
+}
+task ho_sent() void {
+  stats[ST_HO + 4] = now();
+  pass_end();
+}
+var ring_pending: bool = false;    // ring sink: this pass's ring receive not in yet
+var ring_wait: bool = false;       // ring sink: f_run arrived before it
+fn pass_end() void {
+  if (HO_RECV) { hof.arm_recv(weights[1]); }
+  if (HO_RING) { ring_pending = true; }
+  if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); }
+}
+fn start_pass() void {
+  stats[0] = now();
+  if (TAG) {                                // the pass's tag to the band columns (routed: no CE beyond here)
+    const tag = ctl[0];
+    ctl[0] = tag + 1;
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = q_tag }), tag);
+  }
+  try_norm();
+  try_quant();
+}
+task ho_received() void {
+  stats[ST_HO + 2] = now();
+  stats[ST_HO + 1] = hof.first_word();
+  if (HO_START) {
+    hof.received(&x);
+    start_pass();
+  } else {                                  // ring sink: x / y stay the host's
+    ring_pending = false;
+    if (ring_wait) { ring_wait = false; start_pass(); }
+  }
+}
+fn arm_first() void {
+  tsc.enable_tsc();
+  arm_all();
+  if (HO_START) { hof.arm_recv(weights[1]); }  // counts are uploaded before f_init
+}
+fn arm_all() void {
+  n_next = 0; n_p = 0; n_b = 0; n_busy = false; n_ready = 0;
+  q_next = 0; q_p = 0; q_b = 0; q_busy = false;
+  sent = 0; s_p = 0; s_b = 0; to_send = 0; send_busy = false; res_done = 0; r_p = 0; n_end = 0;
+  brd.start(&total);
+}
+
+fn f_init() void {
+  if (!armed) { arm_first(); }
+  armed = true;
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void {
+  if (!rc.mine()) { sys_mod.unblock_cmd_stream(); return; }
+  if (!armed) { arm_first(); }
+  armed = true;
+  stats[ST_HO] = now();
+  if (HO_RING and ring_pending) {           // ring sink: the last pass's ring receive first
+    ring_wait = true;
+  } else if (!HO_START) {                   // a receiving head starts when its h arrives
+    start_pass();
+  }
+  if (rc.run()) { sys_mod.unblock_cmd_stream(); }
+}
+
+comptime {
+  @bind_local_task(norm_ready, t_norm);
+  @bind_local_task(got_max, t_max);
+  @bind_local_task(got_scale, t_scale);
+  @bind_local_task(got_total, t_total);
+  @bind_local_task(x_sent, t_x_sent);
+  if (HO_SEND) { @bind_local_task(ho_sent, @get_local_task_id(ho_res.t_sdone)); }
+  if (HO_RECV) { @bind_local_task(ho_received, @get_local_task_id(ho_res.t_rdone)); }
+  if (last and !first) { @initialize_queue(q_scale_out, .{ .color = @get_color(qk.c_scale) }); }
+  if (TAG) {
+    @initialize_queue(q_tag, .{ .color = @get_color(ptag.c) });
+    @export_symbol(ctl_ptr, "ctl");
+  }
+  if (!last) { @initialize_queue(q_scale_in, .{ .color = @get_color(qk.c_scale) }); }
+  @export_symbol(x_ptr, "x"); @export_symbol(y_ptr, "y"); @export_symbol(w_ptr, "weights");
+  @export_symbol(s_ptr, "scales"); @export_symbol(st_ptr, "stats");
+  @export_symbol(f_init); @export_symbol(f_run);
+}

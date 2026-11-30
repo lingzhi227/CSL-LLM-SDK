@@ -1,0 +1,183 @@
+// embed_holder.csl — the embedding lookup as a module for any PE with spare words (WSE-3, SDK 2.10.1).
+// Plan and routes: gen/embed_holders.py; records: host/embed_pack12.py; design: docs/embedding.md §9.
+//
+// What the PE does
+//   It holds fixed 12-bit records of one 16-channel slice for a range of token ids [lo, lo + n), and it
+//   is one node of that slice's delivery tree (as csl/embed/table.csl, without a decoder). Per token t:
+//     owner      lo <= t < lo + n: send record t - lo as 8 words on up_c: the 6 code words, the base
+//                exponent and the marker 0xFFFFFFFF; a raw row (some exponent outside the base's 16)
+//                is sent as its 8 words of bf16 pairs instead. Region 0's head decodes
+//                (csl/lib/embed_decode.csl).
+//     forwarder  t in a child's range: bind the input queue to the child's color and move its 8 words
+//                to up_c (one async fabin -> fabout), then bind it back to the token color.
+//     otherwise  nothing.
+//   tok_fwd: the PE first re-sends the token on tok_out_c (a PE whose children take the token on
+//   another color than the one it arrives on, e.g. the strip PE a region column hangs off).
+//   One input queue (token, then a child's words), one microthread, one task: the steps of a token run
+//   one after the other (token in -> re-send -> send or forward -> done), each started by the last.
+//
+// tab (u32 words; host/embed_pack12.py)
+//   [0] lo, [1] n | children << 16, [2] RB | WB << 16 (word offsets), [3] base exponent,
+//   then 3 words per child: lo, hi (exclusive), color; records at RB + 6 r; raw rows at WB + 8 k.
+//   A record whose first word is 0xFFFFFFFF is a raw row: its second word is k.
+//   Record: u16 words 0..7 the low bytes of the 16 codes (value 2k in the low byte of u16 word k,
+//   2k + 1 in its high byte), u16 words 8..11 the high nibbles (value 4k + j in bits 4j .. 4j + 3 of
+//   word 8 + k); code = sign << 11 | (exponent - base) << 7 | mantissa.
+//
+// Host program contract (docs/embedding.md §9.5)
+//   params below; resources: res.iq (one input queue), res.oq (one output queue) and, with tok_fwd,
+//   res.oq_tok; res.ut (one microthread); res.t_step (a local task of the module) and res.t_pass (the
+//   host's local task, activated when this PE's part of a token is done: the host may count it, e.g.
+//   for its cmd-stream fence). Call start() once (e.g. at the first f_run, or in a start task), after the
+//   tab is in. With rt_cfg an empty tab (cfg 0) leaves the PE inert: no queue is bound and t_pass never
+//   runs, so a host that fences on t_pass checks active() and treats an inert PE as idle. An active
+//   holder sees every token of its slice's tree: exactly one t_pass per token.
+//   The module exports its table as "etab" and its timing record as "erec": the layout declares both.
+param NTAB: u16;          // u32 words of tab
+param tok_c: u16;         // token color (in)
+param tok_fwd: bool;      // re-send the token on tok_out_c
+param tok_out_c: u16;
+param up_c: u16;          // parent link color
+param res;                // .iq .oq .oq_tok .ut .t_step .t_pass
+param stamp: bool;        // record the timing of the last owned lookup (test builds)
+param rt_cfg: bool = false;  // colors from the tab at start(): tab[3] bits 16..20 the token's, 21..25 the
+                          // link's, 26..30 the re-send's, bit 31 re-send (memcpy-free cells: one program for
+                          // every holder; tok_c / up_c / tok_out_c are then only the comptime placeholders)
+param exports: bool = true;  // export "etab" / "erec" (memcpy-free hosts have no symbols)
+param has_pass: bool = true; // activate res.t_pass at the end of each token (the host's task)
+
+const tile_config = @import_module("<tile_config>");
+const tsc = @import_module("<time>");
+
+const IQ = @get_input_queue(res.iq);
+const OQ = @get_output_queue(res.oq);
+const OQ_TOK = @get_output_queue(if (tok_fwd or rt_cfg) res.oq_tok else res.oq);
+const UT = @get_ut_id(res.ut);
+const T_STEP: local_task_id = @get_local_task_id(res.t_step);
+const T_PASS: local_task_id = @get_local_task_id(res.t_pass);
+
+var tab = @zeros([NTAB]u32);
+var tbuf = @zeros([1]u32);
+var obuf = @zeros([8]u32);
+var rec = @zeros([if (stamp) 5 else 1]u32);   // pass + 1, token task, record found, send issued, sent (stamp)
+var pass: u16 = 0;
+var stage: u16 = 0;           // 0: token awaited, 1: token re-sent, 2: send / forward running
+var bound_child: bool = false;
+var tok_color: u16 = tok_c;   // the token's color (rt_cfg: from the tab)
+var fwd: bool = tok_fwd;
+var on: bool = false;         // start() ran and this PE holds records (rt_cfg: its tab has a configuration)
+var t_tok: u32 = 0;
+var t_words = @zeros([2]u32);
+fn now() u32 {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+  return t_words[0];
+}
+
+var etab_ptr: [*]u32 = &tab;
+var erec_ptr: [*]u32 = &rec;
+
+fn arm_tok() void {
+  stage = 0;
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = &tbuf, .extent = 1 }),
+         @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = IQ }),
+         .{ .async = true, .ut_id = UT, .activate = T_STEP });
+}
+
+fn start() void {
+  if (stamp) { tsc.enable_tsc(); }
+  if (rt_cfg) {
+    const t16 = @ptrcast([*]u16, &tab);
+    const cfg = t16[7];
+    if (cfg == 0) { return; }               // no configuration: this PE holds nothing (its queues stay idle)
+    tok_color = cfg & 0x1F;
+    fwd = (cfg & 0x8000) != 0;
+    tile_config.input_queue_config.encode_input_queue(res.iq, @as(i16, tok_color), false);
+    tile_config.output_queue_config.encode_output_queue(res.oq, @as(i16, (cfg >> 5) & 0x1F));
+    if (fwd) { tile_config.output_queue_config.encode_output_queue(res.oq_tok, @as(i16, (cfg >> 10) & 0x1F)); }
+  }
+  on = true;
+  arm_tok();
+}
+
+// After start(): false if this PE holds nothing (rt_cfg, cfg 0); its t_pass never runs.
+fn active() bool { return on; }
+
+const fout8 = @get_dsd(fabout_dsd, .{ .extent = 8, .output_queue = OQ });
+
+// Owner: send the record (or raw row); forwarder: move a child's 8 words. True if an op was started.
+fn send() bool {
+  const t = tbuf[0];
+  const lo = tab[0];
+  const t16 = @ptrcast([*]u16, &tab);
+  const n = @as(u32, t16[2]);
+  if (t >= lo and t - lo < n) {
+    var p = t16[4] + 6 * @as(u16, t - lo);
+    var src: [*]u32 = &obuf;
+    if (tab[p] == 0xFFFFFFFF) {
+      src = @ptrcast([*]u32, &tab[t16[5] + 8 * @as(u16, tab[p + 1])]);
+    } else {
+      var i: u16 = 0;
+      while (i < 6) {
+        obuf[i] = tab[p + i];
+        i += 1;
+      }
+      obuf[6] = @as(u32, t16[6]);      // the base exponent (low half of tab[3])
+      obuf[7] = 0xFFFFFFFF;
+    }
+    if (stamp) { rec[0] = @as(u32, pass) + 1; rec[1] = t_tok; rec[2] = now(); }
+    @mov32(fout8, @get_dsd(mem1d_dsd, .{ .base_address = src, .extent = 8 }),
+           .{ .async = true, .ut_id = UT, .activate = T_STEP });
+    if (stamp) { rec[3] = now(); }
+    return true;
+  }
+  var h: u16 = 4;
+  const hend = 4 + 3 * t16[3];
+  while (h < hend) {
+    if (t >= tab[h] and t < tab[h + 1]) {
+      tile_config.input_queue_config.encode_input_queue(res.iq, @as(i16, tab[h + 2]), false);
+      bound_child = true;
+      @mov32(fout8, @get_dsd(fabin_dsd, .{ .extent = 8, .input_queue = IQ }),
+             .{ .async = true, .ut_id = UT, .activate = T_STEP });
+      return true;
+    }
+    h += 3;
+  }
+  return false;
+}
+
+task step() void {
+  if (stage == 0) {                                 // the token is in
+    if (stamp) { t_tok = now(); }
+    stage = 1;
+    if (fwd) {
+      @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = OQ_TOK }),
+             @get_dsd(mem1d_dsd, .{ .base_address = &tbuf, .extent = 1 }),
+             .{ .async = true, .ut_id = UT, .activate = T_STEP });
+      return;
+    }
+  }
+  if (stage == 1) {                                 // re-sent (or nothing to re-send)
+    stage = 2;
+    if (send()) { return; }
+  } else if (stamp and rec[0] == @as(u32, pass) + 1) {
+    rec[4] = now();                                 // the owner's 8 words are out
+  }
+  if (bound_child) {
+    tile_config.input_queue_config.encode_input_queue(res.iq, @as(i16, tok_color), false);
+    bound_child = false;
+  }
+  pass += 1;
+  arm_tok();
+  if (has_pass) { @activate(T_PASS); }
+}
+
+comptime {
+  @bind_local_task(step, T_STEP);
+  @initialize_queue(IQ, .{ .color = @get_color(tok_c) });       // rebound to a child's color per token
+  @initialize_queue(OQ, .{ .color = @get_color(up_c) });
+  if (tok_fwd or rt_cfg) { @initialize_queue(OQ_TOK, .{ .color = @get_color(tok_out_c) }); }
+  if (exports) {
+    @export_symbol(etab_ptr, "etab");
+    @export_symbol(erec_ptr, "erec");
+  }
+}

@@ -1,0 +1,115 @@
+// rope_math.csl — cos/sin of the partial rotary embedding from the position (WSE-3, SDK 2.10.1).
+//
+// What it does (synchronous f32 DSD ops on the caller's thread; no fabric, tasks or queues). A RoPE
+// row end of the attention band (dim slices 0 and 1, gen/attn_band.py) needs, per position t, the
+// bf16 cos and sin of theta_i = f32(inv_freq_i · t) for the N = 16 frequencies of its slice, as
+// the band's 32-vectors cs = [cos, cos] and sn = [−sin, sin] (rotate_half folded into the sign).
+// Same op order as ref/rope.py device_cos_sin (bit for bit, f32 with flush-to-zero):
+//   theta = inv · t;  k = rne(theta · 2/pi) (magic add/sub);  r = theta − k·P1 − k·P2 − k·P3 − k·P4
+//   (Cody–Waite, P1..P3 7 significant bits each, exact for k < 2^17, i.e. every t < 131,072);
+//   s = r + r·z·(S1 + z·(S2 + z·S3)), c = (1 − z/2) + z·z·(C1 + z·(C2 + z·C3)), z = r²;
+//   quadrant q = k mod 4 by two exact floor steps (floor(h) = rne(h − 1/4) for h in ½Z);
+//   A = (1 − q0)(1 − 2q1), B = q0(2q1 − 1); cos = c·A + s·B, sin = s·A − c·B; bf16 (Veltkamp).
+// No zero-stride destination.
+//
+// Params: N (16), c = .{ .p1 .p2 .p3 .p4 .two_over_pi .magic .s1 .s2 .s3 .c1 .c2 .c3 .split } (f32).
+param N: u16;
+param c;
+
+var th = @zeros([N]f32);
+var kf = @zeros([N]f32);
+var r = @zeros([N]f32);
+var z = @zeros([N]f32);
+var ps = @zeros([N]f32);
+var pc = @zeros([N]f32);
+var w = @zeros([N]f32);
+var u = @zeros([N]f32);
+var fl = @zeros([N]f32);
+var q0 = @zeros([N]f32);
+var q1 = @zeros([N]f32);
+var qa = @zeros([N]f32);
+var qb = @zeros([N]f32);
+
+fn v(comptime a: [*]f32) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> a[i] });
+}
+
+fn vo(comptime a: [*]f32, comptime off: u16) mem1d_dsd {
+  const o = @as(i16, off);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> a[o + i] });
+}
+
+// x := rne(x) (|x| < 2^22)
+fn rne(comptime x: [*]f32) void {
+  @fadds(v(x), v(x), c.magic);
+  @fsubs(v(x), v(x), c.magic);
+}
+
+// x := bf16(x) (Veltkamp split, as band_math.round_bf16)
+fn round_bf16(dst: mem1d_dsd) void {
+  @fmuls(v(&w), dst, c.split);
+  @fsubs(v(&u), v(&w), dst);
+  @fsubs(dst, v(&w), v(&u));
+}
+
+// cs (2N) = [cos, cos], sn (2N) = [−sin, sin] of theta = inv · t, bf16 values
+fn cos_sin(t: f32, comptime inv: [*]f32, comptime cs: [*]f32, comptime sn: [*]f32) void {
+  @fmuls(v(&th), v(inv), t);
+  @fmuls(v(&kf), v(&th), c.two_over_pi);
+  rne(&kf);
+  @fmuls(v(&w), v(&kf), c.p1);
+  @fsubs(v(&r), v(&th), v(&w));
+  @fmuls(v(&w), v(&kf), c.p2);
+  @fsubs(v(&r), v(&r), v(&w));
+  @fmuls(v(&w), v(&kf), c.p3);
+  @fsubs(v(&r), v(&r), v(&w));
+  @fmuls(v(&w), v(&kf), c.p4);
+  @fsubs(v(&r), v(&r), v(&w));
+  @fmuls(v(&z), v(&r), v(&r));
+  // s
+  @fmuls(v(&ps), v(&z), c.s3);
+  @fadds(v(&ps), v(&ps), c.s2);
+  @fmuls(v(&ps), v(&ps), v(&z));
+  @fadds(v(&ps), v(&ps), c.s1);
+  @fmuls(v(&ps), v(&ps), v(&z));
+  @fmuls(v(&ps), v(&ps), v(&r));
+  @fadds(v(&ps), v(&ps), v(&r));
+  // c
+  @fmuls(v(&pc), v(&z), c.c3);
+  @fadds(v(&pc), v(&pc), c.c2);
+  @fmuls(v(&pc), v(&pc), v(&z));
+  @fadds(v(&pc), v(&pc), c.c1);
+  @fmuls(v(&pc), v(&pc), v(&z));
+  @fmuls(v(&pc), v(&pc), v(&z));
+  @fmuls(v(&w), v(&z), 0.5);
+  @fsubs(v(&w), 1.0, v(&w));
+  @fadds(v(&pc), v(&w), v(&pc));
+  // quadrant: q0 = k mod 2, q1 = floor(k/2) mod 2
+  @fmuls(v(&fl), v(&kf), 0.5);
+  @fsubs(v(&fl), v(&fl), 0.25);
+  rne(&fl);
+  @fadds(v(&w), v(&fl), v(&fl));
+  @fsubs(v(&q0), v(&kf), v(&w));
+  @fmuls(v(&u), v(&fl), 0.5);
+  @fsubs(v(&u), v(&u), 0.25);
+  rne(&u);
+  @fadds(v(&u), v(&u), v(&u));
+  @fsubs(v(&q1), v(&fl), v(&u));
+  @fadds(v(&q1), v(&q1), v(&q1));                // 2·q1
+  @fsubs(v(&w), 1.0, v(&q0));
+  @fsubs(v(&qa), 1.0, v(&q1));
+  @fmuls(v(&qa), v(&w), v(&qa));                 // A
+  @fsubs(v(&qb), v(&q1), 1.0);
+  @fmuls(v(&qb), v(&q0), v(&qb));                // B
+  // cos = c·A + s·B -> cs[0..N); sin = s·A − c·B -> sn[N..2N)
+  @fmuls(v(&w), v(&pc), v(&qa));
+  @fmuls(v(&u), v(&ps), v(&qb));
+  @fadds(vo(cs, 0), v(&w), v(&u));
+  @fmuls(v(&w), v(&ps), v(&qa));
+  @fmuls(v(&u), v(&pc), v(&qb));
+  @fsubs(vo(sn, N), v(&w), v(&u));
+  round_bf16(vo(cs, 0));
+  round_bf16(vo(sn, N));
+  @fmovs(vo(cs, N), vo(cs, 0));
+  @fmuls(vo(sn, 0), vo(sn, N), -1.0);
+}

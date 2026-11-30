@@ -1,0 +1,45 @@
+#!/bin/sh
+# qwen38-chat [client options]: chat from your Mac with the Qwen3.8 service on the CS-3.
+#
+# It opens a tunnel to the service over the ALCF session (`sh ~/bin/alcf-session.sh start`), fetches the API key and
+# the release's client, and starts the chat: type right away. /quit or Ctrl-D ends the chat and closes the tunnel;
+# nothing is left behind. The service itself stays up until qwen38-stop or 30 min without use.
+# Client options, e.g. --max-tokens 4000, --think, --system "...", --transcript chat.md (all: --help of client.py).
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/qwen38-env.sh"
+case "${1:-}" in -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;; esac
+need_session
+[ -n "$QWEN38_SSH_SOCKET" ] && [ -n "$GATEWAY_LOGIN" ] || { echo "qwen38-chat: no ControlMaster socket (QWEN38_SSH_SOCKET)" >&2; exit 2; }
+
+st=$(on_node "$QWEN38_REL/bin/qwen38 status --json" 2>/dev/null || echo '{}')
+if ! line=$(printf '%s' "$st" | $HELPER phase); then
+    echo "The service is not ready ($line). Start it with qwen38-start." >&2
+    exit 1
+fi
+port=$(printf '%s' "$st" | $HELPER port)
+
+W=$(mktemp -d "${TMPDIR:-/tmp}/qwen38-chat.XXXXXX")
+chmod 700 "$W"
+T=""
+cleanup() {
+    [ -n "$T" ] && { kill "$T" 2>/dev/null || true; wait "$T" 2>/dev/null || true; }
+    rm -rf "$W"
+    echo "Tunnel closed. The service stays up until qwen38-stop or 30 min without use."
+}
+trap cleanup EXIT
+trap 'exit 143' TERM HUP
+trap ':' INT                    # Ctrl-C belongs to the chat (it hides a reply); the shell just carries on
+
+(umask 077; on_node "cat ~/.qwen38/api_key" > "$W/key")
+on_node "cat $QWEN38_REL/client.py" > "$W/client.py"
+# the tunnel ignores Ctrl-C (it would close it in the middle of the chat); the cleanup stops it with TERM
+(trap '' INT; exec env QWEN38_SSH_SOCKET="$QWEN38_SSH_SOCKET" QWEN38_GATEWAY="${GATEWAY_LOGIN#*@}" \
+    sh "$HERE/cs3-tunnel" "$port" "${GATEWAY_LOGIN%%@*}") > "$W/tunnel.log" 2>&1 < /dev/null &
+T=$!
+if ! $HELPER wait-local "$port" "$W/key" 30; then
+    echo "qwen38-chat: the tunnel to port $port did not come up:" >&2
+    sed 's/^/  /' "$W/tunnel.log" >&2
+    exit 1
+fi
+python3 "$W/client.py" --url "http://127.0.0.1:$port" --api-key-file "$W/key" "$@"

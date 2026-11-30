@@ -1,0 +1,123 @@
+// smx_var.csl — softmax arithmetic of one page over a run-time number of slots (WSE-3).
+//
+// What it does (synchronous DSD ops on the caller's thread; no fabric, tasks or queues)
+//   The page's scores are an f32 array x[j][h] (position-major, 6 heads inner) of s <= NR filled slots;
+//   every length below is run time (6s values), every op is an ordinary elementwise op on 1-D DSDs.
+//     round_bf16(x, s)        x := bf16(x) (Veltkamp split, 3 ops)
+//     fold(x, s, dst, max)    dst[h] = op over j of x[j][h] by the pairwise fold of ref/kv_pages.fold:
+//                             while n > 1: h = n/2, r = n - h, a[0:h] = op(a[0:h], a[r:n]) (the middle
+//                             slot of an odd n stays), n = r. First level reads x (kept), the others work
+//                             on the scratch w. For n a power of two this is the halving tree of
+//                             csl/attn/softmax_math.csl.
+//     exp_shift(x, m, s)      e[j][h] = 2^PSHIFT · exp2((x[j][h] − m[h])·CEXP), op for op as
+//                             softmax_math.exp_shift (ref/attn.exp_shift), m replicated over j first
+//     normalized_f16(r, s, p) p[j][h] = f16(2^PSHIFT · bf16(e[j][h]·r[h]))  (ref/attn.softmax_p16)
+//   replicate(v, s) fills rep[j][h] = v[h] (j < s) by doubling copies (log2 s ops).
+//
+// Params: NH heads, NR slots (capacity), ex = .{ .cexp .ymin .split .pscale .c0 .. .c4 } (gen/attn.py).
+// Buffers: y, e, rep (NR·NH f32), n16 (NR·NH u16), w ((NR+1)/2·NH f32): this module's scratch; e is
+//   read by the caller only through fold / normalized_f16.
+param NH: u16;
+param NR: u16;
+param ex;
+
+const N: u16 = NH * NR;
+const EXP_SHIFT: u16 = 7;            // f32 exponent field starts at bit 7 of the high half
+
+var y = @zeros([N]f32);
+var e = @zeros([N]f32);
+var rep = @zeros([N]f32);
+var n16 = @zeros([N]u16);
+var w = @zeros([(NR + 1) / 2 * NH]f32);
+
+fn v32(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn at32(p: [*]f32, i: u16) [*]f32 { return @ptrcast([*]f32, &p[i]); }
+fn hi16(p: [*]f32, n: u16) mem1d_dsd {
+  const lo = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, p), .extent = n, .stride = 2 });
+  return @increment_dsd_offset(lo, 1, u16);
+}
+
+fn replicate(v: [*]f32, s: u16) void {
+  @fmovs(v32(&rep, NH), v32(v, NH));
+  var len: u16 = NH;
+  const n = NH * s;
+  while (len < n) {
+    var m = len;
+    if (n - len < m) { m = n - len; }
+    @fmovs(v32(at32(&rep, len), m), v32(&rep, m));
+    len += m;
+  }
+}
+
+fn round_bf16(x: [*]f32, s: u16) void {
+  const n = NH * s;
+  const xv = v32(x, n);
+  const yv = v32(&y, n);
+  @fmuls(yv, xv, ex.split);
+  @fsubs(xv, yv, xv);
+  @fsubs(xv, yv, xv);
+}
+
+fn op(d: mem1d_dsd, a: mem1d_dsd, b: mem1d_dsd, is_max: bool) void {
+  if (is_max) { @fmaxs(d, a, b); } else { @fadds(d, a, b); }
+}
+
+fn fold(x: [*]f32, s: u16, dst: [*]f32, is_max: bool) void {
+  if (s == 1) {
+    @fmovs(v32(dst, NH), v32(x, NH));
+    return;
+  }
+  const wp: [*]f32 = &w;
+  var n: u16 = s;
+  var src: [*]f32 = x;
+  var first: bool = true;
+  while (n > 1) {
+    const h = n / 2;
+    const r = n - h;
+    var out: [*]f32 = wp;
+    if (r == 1) { out = dst; }
+    op(v32(out, NH * h), v32(src, NH * h), v32(at32(src, NH * r), NH * h), is_max);
+    if (first and r > h) {                     // odd n, first level: carry the middle slot into w
+      @fmovs(v32(at32(wp, NH * h), NH), v32(at32(x, NH * h), NH));
+    }
+    first = false;
+    src = wp;
+    n = r;
+  }
+}
+
+fn exp_shift(x: [*]f32, m: [*]f32, s: u16) void {
+  const n = NH * s;
+  replicate(m, s);
+  const yv = v32(&y, n);
+  const ev = v32(&e, n);
+  const nv = @get_dsd(mem1d_dsd, .{ .base_address = &n16, .extent = n });
+  @fsubs(yv, v32(x, n), v32(&rep, n));
+  @fmuls(yv, yv, ex.cexp);
+  @fmaxs(yv, yv, ex.ymin);
+  @fs2xp16(nv, yv);
+  @xp162fs(ev, nv);
+  @fsubs(yv, yv, ev);                        // f = y − n
+  @fmuls(ev, yv, ex.c4);
+  @fadds(ev, ev, ex.c3); @fmuls(ev, ev, yv);
+  @fadds(ev, ev, ex.c2); @fmuls(ev, ev, yv);
+  @fadds(ev, ev, ex.c1); @fmuls(ev, ev, yv);
+  @fadds(ev, ev, ex.c0);                     // e = 2^PSHIFT · 2^f
+  @sll16(nv, nv, EXP_SHIFT);
+  const e_hi = hi16(&e, n);
+  @add16(e_hi, e_hi, nv);                    // e *= 2^n
+}
+
+fn sum_e(s: u16, dst: [*]f32) void {
+  fold(&e, s, dst, false);
+}
+
+fn normalized_f16(r: [*]f32, s: u16, p: [*]f16) void {
+  const n = NH * s;
+  replicate(r, s);
+  const ev = v32(&e, n);
+  @fmuls(ev, ev, v32(&rep, n));
+  round_bf16(&e, s);
+  @fmuls(ev, ev, ex.pscale);
+  @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }), ev);
+}
