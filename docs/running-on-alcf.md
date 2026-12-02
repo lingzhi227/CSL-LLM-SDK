@@ -8,24 +8,25 @@ without use.
 ## 1. Set up once
 
 You build your own copy of the release in a directory of yours on ALCF; nothing here depends on another project's
-files. The tools run on your own machine (a laptop or a workstation) and reach the ALCF user node `cer-usn-01`
-through an SSH connection that you open and authenticate yourself; they never log in. The host names
-`cerebras.alcf.anl.gov` and `cer-usn-01` are ALCF's.
+files. Steps a-c run on the ALCF user node `cer-usn-01`; step d runs on your own machine (a laptop or a workstation)
+and reaches the user node through an SSH connection that you open and authenticate yourself (the tools never log
+in). The host names `cerebras.alcf.anl.gov` and `cer-usn-01` are ALCF's. Below, `Q` stands for a directory of yours
+on ALCF, for example `/projects/<your-project>/qwen38`.
 
-**Settings.** On your machine (`/projects/<your-project>/qwen38` stands for a directory of yours on ALCF):
+**a. The code and the weights.** On `cer-usn-01`:
 
 ```sh
-export QWEN38_ALCF_SESSION=~/bin/alcf-session.sh                  # your session helper (section 5): status, host CMD
-export QWEN38_ALCF="sh $QWEN38_ALCF_SESSION host"                  # how the release tool runs commands on cer-usn-01
-export QWEN38_ALCF_PROJECT=/projects/<your-project>/qwen38        # runs and the artifact cache go here
-export QWEN38_ALCF_PYTHON=$QWEN38_ALCF_PROJECT/venv-sdk/bin/python # step b
-export QWEN38_MODEL=$QWEN38_ALCF_PROJECT/model                     # step a
-export QWEN38_RELEASE_BASE=$QWEN38_ALCF_PROJECT/release            # step d puts the release here
+Q=/projects/<your-project>/qwen38
+mkdir -p $Q && cd $Q && git clone https://github.com/lingzhi227/qwen38-csl && cd qwen38-csl
 ```
 
-**a. The code and the weights.** Clone this repository on your machine. The weights are Hugging Face
-`Qwen/Qwen3.8-27B-FP8` at revision `017b9c7af6b5689d5dd426a76e0bc077eb5ca20a`, about 29 GB. If the user node has no
-internet access, download them on any machine that has, and copy the directory to `$QWEN38_MODEL` on ALCF:
+Keep `Q`, and with it the clone and its build, under your project directory, not in your home directory: the
+release must be readable by your project's group, and `tools/make_release.py check` rejects any path into a home
+directory (the release's `MANIFEST.json` records where the artifact, the plan and the host inputs came from).
+
+The weights are Hugging Face `Qwen/Qwen3.8-27B-FP8` at revision `017b9c7af6b5689d5dd426a76e0bc077eb5ca20a`, about
+29 GB, with the MTP layer (`mtp.safetensors`). The user node has no internet access: download them on any machine
+that has, and copy the directory to `$Q/model`:
 
 ```sh
 huggingface-cli download Qwen/Qwen3.8-27B-FP8 --revision 017b9c7af6b5689d5dd426a76e0bc077eb5ca20a \
@@ -34,50 +35,68 @@ huggingface-cli download Qwen/Qwen3.8-27B-FP8 --revision 017b9c7af6b5689d5dd426a
 
 The server reads the safetensors as they are; there is no conversion step.
 
-**b. The SDK client environment.** On the user node, create a Python environment with the Cerebras SDK 2.10
-client (`cerebras_sdk` and `cerebras_appliance` 2.10.0) and numpy, at `$QWEN38_ALCF_PROJECT/venv-sdk`, as
-[ALCF's Cerebras documentation](https://docs.alcf.anl.gov/ai-testbed/cerebras/) describes for the CSL SDK. Besides
-the SDK the server needs only numpy and jinja2 (it also takes jinja2 from the node's system Python); the tokenizer
-is pure Python.
-
-**c. Compile the program**, once: about 2.5 hours on the cluster, no CS-3 needed. From your clone:
+**b. The SDK client environment**, at `$Q/venv-sdk`, as
+[ALCF's Cerebras documentation](https://docs.alcf.anl.gov/ai-testbed/cerebras/csl/) describes for the CSL SDK
+(through ALCF's proxy, a minute):
 
 ```sh
-sh tools/build_rc2.sh               # generates the layout and checks it against the release's hashes (a minute)
-python3 tools/alcf_job.py submit rc2-build --layout debug/real/hwafer4l-rc2/layout.csl \
-    --flags=--params=MEMCPYH2D_DATA_1_ID:10 --compile-mem 48 --compile-only
-python3 tools/alcf_job.py status rc2-build      # "DONE compile only" when the artifact is built
+export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.anl.gov:3128
+/usr/bin/python3.11 -m venv $Q/venv-sdk
+$Q/venv-sdk/bin/pip install --upgrade pip
+$Q/venv-sdk/bin/pip install cerebras_appliance==2.10.0
+$Q/venv-sdk/bin/pip install cerebras_sdk==2.10.0
 ```
 
-The run directory is `$QWEN38_ALCF_PROJECT/qwen38-perf/spatial-runs/rc2-build`; its `artifact.json` names the
-compiled program (`cs_*.tar.gz`). The artifact is also entered in the artifact cache under its compile key, so a
-later submit of the same `.csl` sources reuses it instead of compiling ([developer guide, section
-5](developer-guide.md#5-compiling-on-the-cluster)).
+The SDK brings numpy. Besides it the server needs only jinja2, which it takes from the node's system Python when
+the environment lacks it; the tokenizer is pure Python.
 
-**d. Assemble the release** in `$QWEN38_RELEASE_BASE/rc2`:
+**c. Generate and compile the program**, once, in the clone on `cer-usn-01`:
 
 ```sh
-RUN=$QWEN38_ALCF_PROJECT/qwen38-perf/spatial-runs/rc2-build
-sh $QWEN38_ALCF_SESSION host "cat $RUN/artifact.json"         # the "artifact" path, used below
-python3 tools/make_release.py build rc2 --commit HEAD --plan $RUN/debug/real/hwafer4l-rc2/plan.json \
-    --artifact $RUN/cs_XXXX.tar.gz --venv-from $QWEN38_ALCF_PROJECT/venv-sdk
-python3 tools/make_release.py check rc2   # permissions, no reads outside the release, a dry load, a stub server
+sh tools/build_rc3.sh                    # about 25 minutes, the node's python3; ends with "rc3 program: ... identical"
+nohup $Q/venv-sdk/bin/python tools/compile.py > compile.log 2>&1 &     # about 1.5 hours on the cluster, no CS-3
+tail -1 compile.log                      # "ARTIFACT <path>/cs_<hash>.tar.gz" when it is done
 ```
+
+`tools/build_rc3.sh` generates the program (the four regions, the vocabulary head, the MTP region and the whole
+wafer) and checks it against the release: the layout byte for byte, its plan, its compile key
+(`3e9bf3e12a6464cc3d63a6d087d84ed1`), and the two files the host reads at load (the embedding plan's `spec.json` and
+the MTP region's `plan.json`). `tools/compile.py` compiles it with the SDK's `SdkCompiler` (a cluster job; the
+checkout is its source directory) and writes `artifact.json` with the artifact's path, the flags and the key.
+
+**d. Assemble the release** in `$Q/release/rc3`. On your machine, in a clone of the same commit:
+
+```sh
+export QWEN38_ALCF_SESSION=~/bin/alcf-session.sh                  # your session helper (section 5): status, host CMD
+export QWEN38_ALCF="sh $QWEN38_ALCF_SESSION host"                  # how the release tool runs commands on cer-usn-01
+export QWEN38_MODEL=/projects/<your-project>/qwen38/model          # step a
+export QWEN38_RELEASE_BASE=/projects/<your-project>/qwen38/release
+C=/projects/<your-project>/qwen38/qwen38-csl                       # the clone of step c, on ALCF
+python3 tools/make_release.py build rc3 --commit HEAD --plan $C/debug/ib/wafer/plan.json \
+    --artifact $C/cs_XXXX.tar.gz --venv-from /projects/<your-project>/qwen38/venv-sdk \
+    --prepare "sh tools/build_rc3.sh"
+python3 tools/make_release.py check rc3   # permissions, no reads outside the release, the host inputs, a dry load, a stub server
+```
+
+`--prepare` runs `tools/build_rc3.sh` in the release's `code/` after every code install (about 25 minutes, in an
+empty environment): it writes the two files the host reads at load there, and the release tool checks them against
+your clone's (the artifact's directory).
 
 `--group GROUP` (or `QWEN38_GROUP`) also gives the release to a Unix group, for example your project's, so that its
-members can run it. The release (called `$QWEN38` below, `$QWEN38_RELEASE_BASE/rc2`) holds:
+members can run it. The release (called `$QWEN38` below, `$QWEN38_RELEASE_BASE/rc3`) holds:
 
 | Path | What |
 |---|---|
 | `bin/qwen38` | the launcher (`serve/bin/qwen38`): `start`, `status`, `chat`, `stop`, `serve`, `stub`, `logs`, `tunnel`, `key` |
 | `client.py`, `cs3-tunnel`, `mac/` | for your laptop: the chat client (Python 3.8+, standard library only), the SSH tunnel, the Mac scripts |
 | `build/` | the compiled program, its `plan.json`, and `MANIFEST.json` (the source commit, both sha256, the compile key and flags) |
-| `code/`, `venv`, `model` | the source tree of the commit, your SDK environment, your checkpoint |
+| `code/`, `venv`, `model` | the source tree of the commit with the two load inputs of step c, your SDK environment, your checkpoint |
 
 ## 2. Requirements
 
 * **An ALCF account with CS-3 access.** The launcher submits jobs from `cer-usn-01`.
-* **About 30 GB in your ALCF directory** for the checkpoint, plus about 0.5 GB for the release and the environment.
+* **About 31 GB in your project directory** for the checkpoint (with its MTP layer), about 0.5 GB for the clone's
+  build and the compiled program, and about 0.5 GB for the release and the environment.
 * **Disk in your home directory:** `~/.qwen38/` holds the API key, the PID, the server's working directory and its
   log (a few MB).
 * **One CS-3 system** while you use it. The cluster has four, shared by all users.
@@ -88,7 +107,7 @@ members can run it. The release (called `$QWEN38` below, `$QWEN38_RELEASE_BASE/r
 On `cer-usn-01`:
 
 ```sh
-QWEN38=/projects/<your-project>/qwen38/release/rc2
+QWEN38=/projects/<your-project>/qwen38/release/rc3
 $QWEN38/bin/qwen38 start      # submits the job and returns; the log is ~/.qwen38/server.log
 $QWEN38/bin/qwen38 status     # queued / loading (with the step) / ready, and the idle countdown
 $QWEN38/bin/qwen38 chat       # chat here, once it is ready
@@ -99,10 +118,11 @@ After `start`:
 
 1. **The cluster queue.** The job waits for a free system, from seconds to an hour depending on other users.
    `status` shows `loading` meanwhile.
-2. **The load, 13-16 minutes.** First the program (a few minutes, varying between systems), then the weights:
-   4 x 6.45 GB of layer weights at about 230 MB/s, the vocabulary head and the embedding table, about 7 minutes in
-   all. Two rc2 runs measured 800 s and 918 s from submit to ready, with queue waits under a minute.
-3. **Ready.** `status` says `ok`, and the log says `ready in N s: ... context 18496 positions`.
+2. **The load, about 34 minutes.** First the program: 16,057 PE programs, 1,115 s in the run `int-run-001`. Then
+   32 GB of weights: the four regions' layers with the embedding table packed into their cells (6.87 GB each,
+   about 55 s each at about 140 MB/s through their heads), the vocabulary head (39.5 s), the embedding's 18,051
+   holder tables (36.8 s) and the MTP layer (11.5 s). `int-run-001` was ready 2,045 s after it started.
+3. **Ready.** `status` says `ok`, and the log says `ready in N s: ... context 44352 positions`.
 
 **Holding the system.** The server keeps the CS-3 while it is in use, with no fixed time limit; a request that is
 queued or running counts as use, so a long reply is never cut off. After **30 minutes without use** it releases
@@ -137,23 +157,39 @@ export QWEN38_API_KEY=...                                                       
 python3 client.py --url http://127.0.0.1:PORT
 ```
 
-The tokens stream as the wafer makes them. After every reply one line sums it up:
+The tokens stream as the wafer makes them. After every reply a table sums it up:
 
 ```
-[wafer 519.3 tok/s | first token 0.31 s (prefill 31 tok, 0.08 s, 1,203 resident) | 120 tokens | context 1,354 / 18,496, 17,142 left]
+                     INPUT                  OUTPUT   TOTAL
+Tokens               1,234 (1,203 cached)      120   1,354
+Inference time (s)    0.08                    0.09    0.17
+Speed (t/s)         15,425                   1,389   8,171
+Round trip time: 0.41 s
+MTP: E 2.67 tokens per verify pass
+Context: 1,354 of 44,352 positions used, 42,998 left
 ```
 
-* **wafer tok/s:** the decode speed by the wafer's own clock (the cycle counter of the PE that makes the tokens,
-  749 MHz), over tokens 2 to n;
-* **first token:** how long this client waited from sending the message to the first token; in brackets, the
-  wafer's prefill of this turn's new tokens and how many positions of the conversation were already on the chip;
-* **tokens:** the tokens generated in this reply;
-* **context:** the positions the conversation uses on the chip, of the build's maximum.
+* **Tokens:** input is the whole conversation the request sent; "cached" of them were already on the chip (resident)
+  and so not prefilled again. Output is the reply; total is their sum.
+* **Inference time** is by the wafer's own clock, the cycle counter of the corner PE that makes the tokens, at
+  749 MHz: input is this turn's prefill of its new tokens, output the decode of tokens 2 to n, total their sum.
+* **Speed:** input is input tokens (cached ones included) over the prefill time; output is the wafer's decode
+  speed; total is total tokens over total time.
+* **Round trip time** is this client's wall clock, from sending the message to the reply's last chunk.
+* **MTP: E** is the mean number of tokens each verify pass emitted (speculative decoding).
+* **Context** shows the positions the conversation now uses on the chip, of the build's maximum.
+
+Against a server without the wafer's numbers, times and speeds come from the server host's clock and say
+"host clock". `--compact` prints one line instead (wafer decode tok/s, the first token as this client saw it with
+the wafer's prefill in brackets, tokens generated, context).
 
 Client commands: `/new` (a new conversation), `/system TEXT`, `/max N`, `/think on|off`, `/history`, `/save FILE`,
-`/health` and `/quit`. Ctrl-C during a reply hides the rest of it; the wafer finishes the reply anyway and the
-conversation stays resident (a second Ctrl-C drops the reply). `--script FILE` runs one user turn per line, and
-`--transcript FILE` writes the session as Markdown.
+`/health` and `/quit`. Every chat starts a fresh conversation on the chip. Ctrl-C (during a reply or at the prompt),
+`/quit` and Ctrl-D end the chat the same way: the reply finishes (in MTP mode to its token limit), then the
+conversation is cleared on the chip, and the service keeps running with the weights loaded (`qwen38 stop` or
+`qwen38-stop` releases the CS-3). A second Ctrl-C while that waits exits at once; the next chat clears the
+conversation when it starts. `--script FILE` runs one user turn per line, and `--transcript FILE` writes the session
+as Markdown.
 
 ## 5. From a Mac: three commands
 
@@ -202,6 +238,7 @@ curl -s http://127.0.0.1:PORT/v1/chat/completions -H "Authorization: Bearer $QWE
 | `POST /v1/chat/completions` | `messages` (text), `max_tokens` / `max_completion_tokens`, `stream`, `stream_options.include_usage`, `stop`, `chat_template_kwargs` (`enable_thinking`, ...) |
 | `POST /v1/responses` | `input` (a string or messages), `instructions`, `previous_response_id` (the server keeps the last 256 responses), `max_output_tokens`, `stream` (the Responses event stream) |
 | `GET /v1/models`, `GET /health` | the model and its context length; the server's state, idle time, release countdown and counters |
+| `POST /v1/conversation/reset` | an extension (no body): clears the conversation on the chip after the replies queued or running before it, and answers with the empty context; the service keeps the CS-3. The client calls it when a chat starts and when it ends |
 
 * **Greedy decoding only.** `temperature`, `top_p`, `seed` and the other sampling fields are accepted, so that
   stock clients work, and ignored. Every response says `"sampling": "greedy"`, lists the ignored fields in
@@ -211,7 +248,8 @@ curl -s http://127.0.0.1:PORT/v1/chat/completions -H "Authorization: Bearer $QWE
   Thinking is off by default, as in the template with `enable_thinking: false`.
 * **Extensions** (OpenAI clients ignore them) on the last chunk of a stream, on the usage chunk and on non-streamed
   responses: `"timings"` (`ttft_s`, `queue_s`, `total_s` by the host; `prompt_positions`, `prefill_s`,
-  `prefill_tok_s`, `generated`, `decode_s`, `decode_tok_s`, `prompt_cached` by the wafer's clock), `"context"`
+  `prefill_tok_s`, `generated`, `decode_s`, `decode_tok_s`, `prompt_cached` by the wafer's clock, and
+  `mtp_tokens_per_pass`, the tokens per verify pass of the turn), `"context"`
   (`used`, `max`, `left`) and `"server"` (`idle_release_s`, and `hold_left_s` if `--max-hold` is set).
 * **Status lines** in a stream are SSE comments, which OpenAI clients skip: `: status ...` for server notes,
   `: prefill 4096/16000` during a long prompt.
@@ -221,18 +259,25 @@ curl -s http://127.0.0.1:PORT/v1/chat/completions -H "Authorization: Bearer $QWE
 **The resident conversation.** Each request carries the whole conversation, as OpenAI's API requires. When the
 rendered prompt extends what is on the chip token for token, only the new tokens are prefilled, and
 `prompt_tokens_details.cached_tokens` says how many were reused. Anything else (another conversation, an edited
-history, a reply that was cut short) starts a new conversation on the chip, which takes about 1.3 s.
+history, a reply that was cut short) starts a new conversation on the chip, which takes about 1.2-1.3 s.
 
 ## 7. The context limit
 
-The release holds **18,496 positions per conversation**: every turn's prompt and reply together. A reply is clipped
+The release holds **44,352 positions per conversation**: every turn's prompt and reply together. A reply is clipped
 when the cache is full; it then ends with `finish_reason: "length"` and `context.left` 0, and the client says so.
 The next request is refused with `context_length_exceeded` until a new conversation starts (`/new` in the client,
-or a request with a fresh message list). The acceptance run checked this on the CS-3: a reply was clipped at
-exactly 18,496 positions and the two turns after it were refused.
+or a request with a fresh message list). On the CS-3 (`int-run-002`), a conversation ran to exactly 44,352
+positions on one load, the turn after it was refused, and a new conversation started without a reload.
 
 ## 8. Known limits
 
+* **FP8 KV cache** (E4M3 codes with a power-of-two scale per 32 values), as in the CPU reference the wafer is checked
+  against ([numerics](numerics-and-quality.md#2-the-fp8-kv-cache)).
+* **The MTP layer sees the last 1,664 positions** (its own KV window, 8 pages of 208 positions). On long
+  conversations its drafts are right less often: the output does not change, only the tokens per verify pass.
+* **A reply cannot be stopped mid-way.** With speculative decoding the wafer runs each reply to its end (an EOS or
+  the token limit). A stop string or a cancelled request ends what the client receives, not the wafer's turn; the
+  chat's Ctrl-C ends the chat after the reply.
 * **Greedy only**, and **one conversation at a time**: requests queue (FIFO), and a request from another
   conversation replaces the one on the chip, so the replaced conversation's next turn starts over from its full
   history.
@@ -241,8 +286,8 @@ exactly 18,496 positions and the two turns after it were refused.
 * **Reuse misses:** a stop string or a cancelled request leaves tokens on the chip that the client does not have, so
   the next message starts the conversation over; a reply that ends in white space misses as well, because the
   template trims replies. The client's Ctrl-C avoids this by letting the reply finish.
-* **Long prompts** prefill one position per pass: 41 s for 16K tokens, with a `: prefill` progress line every 1,024
-  positions.
+* **Long prompts** prefill several positions per pass (the regions work on different positions at once):
+  1,559 positions/s (40,417 positions in 25.9 s), with a `: prefill` progress line every 1,024 positions.
 * **`max_tokens`** defaults to 2,048 per reply.
 * **Cluster-side failures.** The cluster's appliance service sometimes answers with gRPC `UNAVAILABLE` (HTTP 503),
   most often during the program load. The server then stops with "the CS-3 service returned UNAVAILABLE (503); this

@@ -163,6 +163,41 @@ def test_timing():
     print(f"timing: ok ({tok_s:.0f} tok/s by the TSC, {wall:.3f} s wall for {lt['passes']} passes)")
 
 
+def test_pipelined():
+    """Region pipelining (gen/wafer.py --pipeline, docs/pipeline.md): the prompt's passes run up to the window at a
+    time; the conversation, the progress events, the streamed ring and the reset are as without it."""
+    reply = lambda ids: [ids[-1] + 1, ids[-1] + 2]       # noqa: E731
+    s = StubSession.open(speed=0, load_s=0, rings=(64, 64), window=6, reply=reply)
+    assert s.info["window"] == 6
+    prompt = [1000 + i for i in range(2 * PROGRESS_EVERY + 7)]
+    gen, toks = run(s, prompt, 8)
+    assert gen == [prompt[-1] + 1, prompt[-1] + 2, EOS], gen
+    assert [t.position for t in toks if t.id is None] == [PROGRESS_EVERY - 1, 2 * PROGRESS_EVERY - 1]
+    assert s.last_turn["refills"] > 0 and s.last_turn["window"] == 6, s.last_turn
+    expect_inputs(prompt + gen[:-1], s)
+    gen2, _ = run(s, [5, 6, 7], 8)                       # the next turn: EOS, 5, 6, 7 pipelined
+    assert gen2 == [8, 9, EOS], gen2
+    expect_inputs(prompt + gen[:-1] + [EOS, 5, 6, 7] + gen2[:-1], s)
+    s.new_conversation()
+    gen3, _ = run(s, prompt[:10], 8, record=True)
+    assert gen3 == [prompt[9] + 1, prompt[9] + 2, EOS] and len(s.last_turn["tokens_all"]) == 12, s.last_turn
+    print("pipelined: ok")
+
+
+def test_pipelined_timing():
+    """The model's speeds: the prompt ~4x the unpipelined rate (one region pass per position), decode unchanged;
+    window 1 (window_override) is the unpipelined protocol on the same program."""
+    rates = {}
+    for w in (6, 1):
+        s = StubSession.open(speed=0, load_s=0, window=6, reply=list(range(100, 140)))
+        s.dev.window_override = w
+        run(s, list(range(400)), 16)
+        lt = s.last_turn
+        rates[w] = (lt["n_prompt"] - 1) / (lt["prefill_cycles"] / 749e6), (lt["n_generated"] - 1) / (lt["decode_cycles"] / 749e6)
+    assert 3.9 < rates[6][0] / rates[1][0] < 4.1 and abs(rates[6][1] - rates[1][1]) < 1, rates
+    print(f"pipelined timing: ok (prompt {rates[6][0]:.0f} vs {rates[1][0]:.0f} positions/s, decode {rates[6][1]:.0f} tok/s)")
+
+
 if __name__ == "__main__":
     test_turns()
     test_context()
@@ -171,4 +206,6 @@ if __name__ == "__main__":
     test_stop_from_thread_and_early_close()
     test_hold_and_reset()
     test_timing()
+    test_pipelined()
+    test_pipelined_timing()
     print("all session tests pass")

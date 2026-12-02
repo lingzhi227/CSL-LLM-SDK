@@ -4,6 +4,42 @@ Everything on this page was measured on an ALCF CS-3. Speeds are the wafer's own
 stamps every token with its cycle counter (749 MHz), so tok/s = 749 MHz / (cycles between consecutive tokens). The
 records are in [`evidence/`](../evidence); the [evidence index](../evidence/README.md) says what each file is.
 
+**Release rc3** (44,352 positions, speculative decoding with 3 drafts per pass), measured in the runs `int-run-001`
+(the session test: a 5-turn chat and its replay, four single prompts, and a long conversation from a 40,417-token
+prompt) and `int-run-002` (the long conversation run to the KV limit), on the development tree's build of this
+program (`int-build-002`, the same compile key, `3e9bf3e12a6464cc3d63a6d087d84ed1`):
+
+| | rc3 | rc2 |
+|---|---|---|
+| Context | 44,352 positions | 18,496 |
+| Decode, short context | 810-1,227 tok/s; 1,052 tok/s on average below position 1K | 530 tok/s (519 at 1K) |
+| Decode, long context | 565-575 tok/s at 40K-42K; 568 tok/s from position 40,417 to the limit (3,936 tokens) | 293 tok/s at 18K |
+| Tokens per verify pass | 2.67 over 1,152 passes (0 / 1 / 2 / 3 drafts accepted: 263 / 252 / 230 / 407 passes); 2.59-2.66 on the long conversation | 1 (no drafts) |
+| Prefill | 1,559 positions/s (40,417 positions in 25.9 s); short prompts in 9-40 ms | 390 positions/s |
+| Start-up | the program (16,057 PE programs) in 1,115 s; ready 2,045 s (34 min) after the start | 800 s and 918 s |
+| Weights | 32 GB: 4 regions x 6.87 GB at about 140 MB/s through their heads (about 55 s each), the vocabulary head 39.5 s, the embedding's 18,051 holder tables 36.8 s, the MTP region 11.5 s | |
+| The limit | the long conversation reaches 44,352 positions, the next turn is refused (context full), and a new conversation starts without a reload (`int-run-002`) | the same at 18,496 |
+
+**Tokens.** Every generated token equals the same 44K program's without drafts (`b16-session-hw-003`) on every input
+both ran: chat turns 1-3 and their replay, 2,041 tokens of the long conversation to its EOS, and 3,936 tokens to the
+KV limit. **Gate** (the CPU reference with FP8 KV, chunks of 256; a position passes at a tie or with the runner-up
+within 0.5 logits): the 5-turn chat (619 tokens) and the four single prompts have no failure; the long
+conversation's 2,041 tokens have 2, the same two as without drafts (at 40,494 the wafer's token is the runner-up,
+0.625 below the top; at 42,034 it is third, 0.125 below a two-way tie). Strict counts, ties aside (the wafer's token
+is not the reference's top): chat 12, list_planets 2, the long conversation 28, all others 0. **Drafts:**
+every issued draft is replayed on a CPU reference of the MTP layer (tools/mtp_draft_check.py, the 1,664-position
+window's slot order). The chat and the four single prompts: 1,095 drafts checked, 1,041 equal to the reference's, 44
+within 0.5 logits of its top, 10 outside (main chat 4, chat_lisbon 1, code_palindrome 1, list_planets 2,
+reasoning_change 2). Nine are small numerical differences at uncertain draft steps: all within 2 logits of the
+reference's top (0.625-2.0), in 7 the wafer's draft is the reference's runner-up, and 7 are the first rejected draft
+of their pass. The tenth, in the main chat (position 128), is 9.75 below the reference's top, at a draft the main
+model accepted. The main chat's four follow turn starts, where the device's first draft takes a stale input (a known
+gap, listed in future work); rechecked with an exact model of that input, the five give 1,049 / 38 / 8. The long
+conversation's draft check was not finished. Drafts never change the output: every output is verified.
+
+Sections 1-5 below are the measurements of the previous release, rc2 (18,496 positions, no drafts), whose blocks
+rc3 reuses.
+
 ## 1. Speed against context
 
 One run of 18,400 positions on one program load (`hwafer4l-rc1-long-hw-001`): a 15,982-token prompt, a 1,980-token

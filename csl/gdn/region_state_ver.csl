@@ -1,7 +1,23 @@
-// region_state.csl — region version of csl/gdn/state.csl (GDN state PE inside the region,
+// region_state_ver.csl — region version of csl/gdn/state.csl (GDN state PE inside the region,
 // gen/region_band.py): the same program with region run control (f_init + barrier + f_run,
-// either order of finishing and f_run) and per-layer state (see below).
+// either order of finishing and f_run), per-layer state and state versions (see below).
 // Per-layer state: the host symbols S / wgt hold every GDN layer's state and norm weight.
+// State versions (streamed verify, docs/mtp.md §4.3): S holds NV = k + 1 versions per layer, slot = position
+// mod NV (csl/lib/postag.csl). The token packet starts with the position's tag (one header word before k);
+// position p reads the state of p - 1 from slot (p - 1) mod NV and writes its update out of place into
+// slot p mod NV, so the stale positions after a rejected draft (at most k) never overwrite the slot the
+// next pass reads: rollback is implicit. p = 0 reads the zero state (its read slot is zeroed first: a new
+// conversation). NV = 1 is the in-place update of plain decode.
+//
+// P-groups (gen/mlp.py --positions P with --mtp-k, docs/dataflow.md §11): PG positions per pass. Step k of a
+// pass is GDN layer lay = k / PG at position p0 + gp, gp = k % PG (the row ends send their jobs in that
+// order): per-layer data (conv weights, rings, state versions, norm weights) by lay, records by step.
+// PG = 1 compiles to the program without P-groups (step = layer; every P-group line is under `if (PG > 1)`).
+//
+// Streamed-verify variant (gen/mlp.py --mtp-k K; ported from mtp-integrate 32e38be, docs/mtp.md §7.2-7.3): the
+// band takes the pass's position tag and keeps its state per position. Without --mtp-k the region uses
+// csl/gdn/region_state.csl (per-layer state, host-reset between conversations), unchanged; this file
+// replaces it when the integrated build takes the tag (plain decode is k = 0 on this path).
 //
 // state.csl — Gated DeltaNet state PE (WSE-3, SDK 2.10.1).
 //
@@ -10,14 +26,14 @@
 //   the head's 128 columns are spread over P = 128 / VB state PEs (gen/gdn.py). The state
 //   persists across the T token steps of a launch. Per step:
 //     1. receive the token packet from the row's feeder (gdn.in) in three async receives:
-//          k (KD)  -> products S_j * k while q streams in
+//          tag, k (1 + KD) -> the position p, its state version; products S_j * k while q streams in
 //          q (KD)  -> products S_j * q, accumulate, combine
 //          tail    =  decay = exp(g), beta, kq, r_k, s_q, the row's v and gate slices
 //        k and q may arrive un-normalized (the band's row ends send silu(conv) values):
 //        r_k and s_q are the L2-norm factors (s_q includes 1/sqrt(KD)), folded into the
 //        scalars below; kq = (r_k k) . (s_q q). A feeder that sends normalized vectors
 //        sends r_k = s_q = 1 (exact: no change).
-//     2. dot products of the OLD state:  Sk_j = r_k (S_j . k),  Sq_j = s_q (S_j . q)
+//     2. dot products of the OLD state (version p - 1):  Sk_j = r_k (S_j . k),  Sq_j = s_q (S_j . q)
 //          (f32 products, NACC interleaved accumulators, one combine op)
 //        delta_j = (v_j - decay*Sk_j) * beta
 //        o_j     = decay*Sq_j + kq*delta_j      (= ((decay S + k delta^T)^T q)_j)
@@ -31,7 +47,7 @@
 //        this PE's slots; -0.0 is the additive identity, so values and signed zeros arrive
 //        unchanged). The feeder quantizes the row with the scale (exact vLLM semantics).
 //     5. state update after this PE's pass 2 is done (off the critical path):
-//        S = decay*S;  S_j += k * (r_k delta_j); then prepare the next step.
+//        S' = decay*S;  S'_j += k * (r_k delta_j) into version p; then prepare the next step.
 //   bf16() is scalar.csl round_bf16 (RNE on the bit pattern).
 //
 // Colors and queues (all from gen/gdn.py; queue ids are allocated per PE for the roles
@@ -50,16 +66,25 @@
 param memcpy_params;
 param NR: u16;         // regions in the program; R = this PE's (csl/lib/runctl.csl)
 param R: u16;
+param NV: u16;           // state versions per layer (k + 1; 1 = in place)
+param PG: u16 = 1;       // positions per pass (P-groups; dims.T = GDN layers x PG steps)
 param dims;              // .KD .VB .T .NACC .N_TS .GW
 param EPS: f32;          // RMSNorm variance epsilon
 param RSQRT_MAGIC: u32;  // Newton rsqrt initial-guess constant
 param NEWTON: u16;       // Newton steps of the rsqrt
-param pk;                // packet word offsets: .k .q .decay .beta .kq .rk .sq .v .gate .n
+param pk;                // packet word offsets: .tag .k .q .decay .beta .kq .rk .sq .v .gate .n
 param role;              // .col (column in the block), .row_root (on the root column), .norm_root
 param in_c: u16;         // gdn.in color
 param in_res;
 param row;
 param row_res;
+param DBG: bool = false;  // gen/mlp.py --band-stress (tests only; docs/dataflow.md §11): run-time delays in
+                          // 16-cycle units, field i = half i % 2 of the host symbol pkts[i / 2] (a dummy
+                          // here; 4 words in DBG builds), low half first, spun at:
+                          //   0: when the step's tag and k are in, before q's receive is armed (gdn.in: the v/z PE's forward waits)
+                          //   1: when q is in, before the tail's receive is armed
+                          //   2: before the state update (version p from p - 1: the next position's dot products wait for it)
+                          //   3: at the step end, before the next step's packet receive is armed
 param colr;
 param col_res;
 param bc;
@@ -75,10 +100,13 @@ const rrow = @import_module("reduce2.csl", .{ .cfg = row, .res = row_res });
 const rcol = @import_module("reduce2.csl", .{ .cfg = colr, .res = col_res });
 const mbc = @import_module("../lib/collectives.csl", .{ .cfg = bc, .res = bc_res });
 const rgat = @import_module("../lib/collectives.csl", .{ .cfg = gat, .res = gat_res });
+const pt = @import_module("../lib/postag.csl");
+const rs = @import_module("../lib/ring_slot.csl", .{ .N = NV });
 
 const KD: u16 = dims.KD;
 const VB: u16 = dims.VB;
-const T: u16 = dims.T;
+const T: u16 = dims.T;               // steps per pass
+const TL: u16 = T / PG;              // GDN layers
 const NACC: u16 = dims.NACC;
 const N_TS: u16 = dims.N_TS;
 const GW: u16 = dims.GW;                 // values per state row (gather width)
@@ -109,13 +137,13 @@ const TS_UPD: u16 = 11;       // state update done
 const TS_END: u16 = 12;       // step finished (update, gather, scale word)
 
 comptime {
-  @comptime_assert(pk.k == 0 and pk.q == KD and pk.decay == 2 * KD);   // receive order k, q, tail
+  @comptime_assert(pk.tag == 0 and pk.k == 1 and pk.q == 1 + KD and pk.decay == 1 + 2 * KD);   // [tag | k], q, tail
+  @comptime_assert(NV >= 1 and TL * NV * VB * KD < 32768 and TL * PG == T);
   @comptime_assert(NACC % W2 == 0 and NPROD % NACC == 0 and N_TS == TS_END + 1 and gat.n == GW);
 }
 
 // ---------------------------------------------------------------- memory
-var S = @zeros([VB * KD]f32);       // S[:, own column j] at S[j*KD ..]
-var pkt = @zeros([NPK]f32);         // token packet
+var pkt = @zeros([NPK]f32);         // token packet [tag (u32 bits) | k | q | tail]
 var prod = @zeros([NPROD]f32);      // prod[i*W2 + m*VB + j] = S_j[i] * (k, q)_m[i]
 var acc = @zeros([NACC]f32);
 var dots = @zeros([W2]f32);         // [S_j.k for j < VB, S_j.q for j < VB]
@@ -127,14 +155,14 @@ var ymax = @zeros([1]f32);          // pass 2: max |o_n| -> row max -> head max 
 var y16 = @zeros([GW]f32);          // gather vector (one-hot over -0.0)
 var rbuf = @zeros([1]u32);          // broadcast word 1: r (f32 bits)
 var sbuf = @zeros([1]u32);          // broadcast word 2: FP8 scale (f32 bits)
-var wgt = @zeros([VB]f32);          // norm weight (bf16 values), working copy
-var Sl = @zeros([T * VB * KD]f32);  // host: S of GDN layer t (step t, P = 1)
-var wl = @zeros([T * VB]f32);       // host: norm weight of GDN layer t
+// host: S of GDN layer t (step t, P = 1), version s: Sl[((t NV + s) VB + j) KD + i] = S_j[i]
+var Sl = @zeros([TL * NV * VB * KD]f32);
+var wl = @zeros([TL * VB]f32);      // host: norm weight of GDN layer t
 var o = @zeros([T * VB]f32);        // outputs per step: o (f32), o_n (bf16 values)
 var on = @zeros([T * VB]f32);
 var ts = @zeros([T * N_TS]u32);
 // symbols of the other programs of the GDN layouts (uniform host API)
-var pkts = @zeros([1]u32); var fts = @zeros([1]u32); var sums = @zeros([1]f32); var cw = @zeros([1]f32);
+var pkts = @zeros([NPKTS]u32); var fts = @zeros([1]u32); var sums = @zeros([1]f32); var cw = @zeros([1]f32);
 var hist = @zeros([1]f32); var tab = @zeros([1]u16); var gtab = @zeros([1]f32); var par = @zeros([1]f32);
 var q16 = @zeros([1]u16); var scl = @zeros([1]f32); var dbg = @zeros([1]f32);
 
@@ -145,7 +173,14 @@ var gtab_ptr: [*]f32 = &gtab; var par_ptr: [*]f32 = &par; var q16_ptr: [*]u16 = 
 var dbg_ptr: [*]f32 = &dbg;
 
 var step: u16 = 0;
+var lay: u16 = 0;                   // the step's GDN layer and its position in the group (P-groups)
+var gp: u16 = 0;
 var left: u16 = 0;                  // parts of the step still running (see finish_part)
+var rd_off: i16 = 0;                // this step's state versions in Sl: read (p - 1), write (p)
+var wr_off: i16 = 0;
+var slots_p: u32 = 0xFFFFFFFF;      // the position the two slots below belong to
+var rd_slot: u16 = 0;
+var wr_slot: u16 = 0;
 var t_buf = @zeros([tsc.tsc_size_words]u16);
 fn now() u32 {
   tsc.get_timestamp(&t_buf);
@@ -154,18 +189,29 @@ fn now() u32 {
 fn stamp(comptime slot: u16) void {
   ts[step * N_TS + slot] = now();
 }
+fn wait(cycles: u32) void {           // DBG only (dly)
+  const t0 = now();
+  while (now() - t0 < cycles) {}
+}
+const NPKTS: u16 = if (DBG) 4 else 1;   // pkts: a dummy, or DBG's delay fields
+// DBG: spin delay field i (see the DBG param); the call sites are `if (DBG)`, so production builds are unchanged
+fn dly(comptime i: u16) void {
+  const w = pkts[i / 2];
+  wait((if (i % 2 == 0) (w & 0xFFFF) else (w >> 16)) << 4);
+}
 
 // ---------------------------------------------------------------- DSDs (compile time)
 const KD_I: i16 = @as(i16, KD);
 const VB_I: i16 = @as(i16, VB);
 const W2_I: i16 = @as(i16, W2);
+const K_I: i16 = @as(i16, pk.k);
 const Q_I: i16 = @as(i16, pk.q);
 const TAIL_I: i16 = @as(i16, pk.decay);
 // products: prod[i][0][j] = S_j[i] * k[i],  prod[i][1][j] = S_j[i] * q[i]
 const prod_k = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{KD, VB} -> prod[W2_I * i + j] });
 const prod_q = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{KD, VB} -> prod[W2_I * i + VB_I + j] });
-const s_ij = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{KD, VB} -> S[KD_I * j + i] });
-const k_ij = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{KD, VB} -> pkt[i] });
+const s_ij = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{KD, VB} -> Sl[KD_I * j + i] });   // + version offset
+const k_ij = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{KD, VB} -> pkt[K_I + i] });
 const q_ij = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{KD, VB} -> pkt[Q_I + i] });
 // accumulate: acc[a] += prod[NACC*n + a]  (zero stride over n: NACC interleaved chains)
 const acc_into = @get_dsd(mem4d_dsd, .{ .tensor_access = |n, a|{NPROD / NACC, NACC} -> acc[a] });
@@ -175,9 +221,9 @@ const acc_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NACC} -> acc[i] });
 const dots_into = @get_dsd(mem4d_dsd, .{ .tensor_access = |a, m|{A, W2} -> dots[m] });
 const dots_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |m|{W2} -> dots[m] });
 // update
-const s_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VB * KD} -> S[i] });
-const s_col0 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KD} -> S[i] });
-const k_vec = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KD} -> pkt[i] });
+const s_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VB * KD} -> Sl[i] });              // + version offset
+const s_col0 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KD} -> Sl[i] });
+const k_vec = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KD} -> pkt[K_I + i] });
 const tk_vec = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KD} -> tk[i] });
 const y16_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{GW} -> y16[i] });
 
@@ -187,12 +233,12 @@ const ut_in = @get_ut_id(in_res.ut);
 const t_k = @get_local_task_id(in_res.t_k);
 const t_q = @get_local_task_id(in_res.t_q);
 const t_tail = @get_local_task_id(in_res.t_tail);
-const rx_k_mem = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KD} -> pkt[i] });
+const rx_k_mem = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1 + KD} -> pkt[i] });      // tag + k
 const rx_q_mem = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KD} -> pkt[Q_I + i] });
-const rx_tail_mem = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NPK - 2 * KD} -> pkt[TAIL_I + i] });
-const rx_k = @get_dsd(fabin_dsd, .{ .extent = KD, .input_queue = iq_in });
+const rx_tail_mem = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NPK - pk.decay} -> pkt[TAIL_I + i] });
+const rx_k = @get_dsd(fabin_dsd, .{ .extent = 1 + KD, .input_queue = iq_in });
 const rx_q = @get_dsd(fabin_dsd, .{ .extent = KD, .input_queue = iq_in });
-const rx_tail = @get_dsd(fabin_dsd, .{ .extent = NPK - 2 * KD, .input_queue = iq_in });
+const rx_tail = @get_dsd(fabin_dsd, .{ .extent = NPK - pk.decay, .input_queue = iq_in });
 
 // ---------------------------------------------------------------- per-step tasks
 // Before a step (off the critical path): zero the sums, arm the r and k receives.
@@ -205,20 +251,37 @@ fn prepare_step() void {
   @mov32(rx_k_mem, rx_k, .{ .async = true, .ut_id = ut_in, .activate = t_k });
 }
 
-// 1. k arrived: arm q, start the k products.
+// The state versions of this step's layer at position p: read p - 1, write p (slots once per position,
+// csl/lib/ring_slot.csl).
+// p = 0: the read version is zeroed (a new conversation starts from the zero state).
+const LAYER_WORDS: u16 = NV * VB * KD;
+fn select_versions(p: u32) void {
+  if (p != slots_p) {
+    slots_p = p;
+    wr_slot = rs.at(p);
+    rd_slot = rs.back(wr_slot, 1);
+  }
+  rd_off = @as(i16, (if (PG > 1) lay else step) * LAYER_WORDS + rd_slot * VB * KD);
+  wr_off = @as(i16, (if (PG > 1) lay else step) * LAYER_WORDS + wr_slot * VB * KD);
+  if (p == 0) { @fmovs(@increment_dsd_offset(s_all, rd_off, f32), 0.0); }
+}
+
+// 1. tag and k arrived: the state versions, arm q, start the k products.
 task got_k() void {
+  if (DBG) { dly(0); }
   stamp(TS_K);
   @mov32(rx_q_mem, rx_q, .{ .async = true, .ut_id = ut_in, .activate = t_q });
-  if (step == 0) { load_S(0); }             // layer 0's S (see swap_layer)
-  @fmuls(prod_k, s_ij, k_ij);
+  select_versions(pt.pos(@bitcast(u32, pkt[pk.tag])));
+  @fmuls(prod_k, @increment_dsd_offset(s_ij, rd_off, f32), k_ij);
   stamp(TS_MULK);
 }
 
 // 2a. q arrived: arm the tail, q products, accumulate, combine.
 task got_q() void {
+  if (DBG) { dly(1); }
   stamp(TS_Q);
   @mov32(rx_tail_mem, rx_tail, .{ .async = true, .ut_id = ut_in, .activate = t_tail });
-  @fmuls(prod_q, s_ij, q_ij);
+  @fmuls(prod_q, @increment_dsd_offset(s_ij, rd_off, f32), q_ij);
   @fadds(acc_into, acc_into, prod_all);
   @fadds(dots_into, dots_into, acc_all);
   stamp(TS_DOTS);
@@ -321,7 +384,7 @@ fn factor(r: f32) void {
   var m: f32 = 0.0;
   for (@range(u16, VB)) |j| {
     const nj = sc.round_bf16(ob[j] * r);
-    const wj = sc.round_bf16(wgt[j] * nj);
+    const wj = sc.round_bf16(wl[(if (PG > 1) lay else step) * VB + j] * nj);
     const onj = sc.round_bf16(wj * pkt[G_OWN + j]);
     on[step * VB + j] = onj;
     y16[SLOT + j] = onj;
@@ -334,12 +397,14 @@ fn factor(r: f32) void {
   stamp(TS_ON);
 }
 
-// 5. state update once this PE's pass-2 stages are forwarded.
+// 5. state update once this PE's pass-2 stages are forwarded: version p = decay * version (p - 1), then
+//    the rank-1 update in place in version p (NV = 1: both are the same slot, the in-place update).
 fn pass2_done() void {
+  if (DBG) { dly(2); }
   stamp(TS_P2);
   const decay = pkt[pk.decay];
-  @fmuls(s_all, s_all, decay);
-  var s_col = s_col0;
+  @fmuls(@increment_dsd_offset(s_all, wr_off, f32), @increment_dsd_offset(s_all, rd_off, f32), decay);
+  var s_col = @increment_dsd_offset(s_col0, wr_off, f32);
   for (@range(u16, VB)) |j| {
     @fmuls(tk_vec, k_vec, dk[j]);
     @fadds(s_col, s_col, tk_vec);
@@ -353,9 +418,13 @@ fn finish_part() void {
   left -= 1;
   if (left == 0) {
     stamp(TS_END);
-    swap_layer(step, step + 1);
     step += 1;
+    if (PG > 1) {
+      gp += 1;
+      if (gp == PG) { gp = 0; lay += 1; }
+    }
     if (step < T) {
+      if (DBG) { dly(3); }
       prepare_step();
     } else {
       finish();
@@ -364,29 +433,11 @@ fn finish_part() void {
 }
 
 var armed: bool = false;
-// per-layer state: step t works on GDN layer t's S and norm weight (P = 1), swapped in and out
-// of the working copies at the step boundary (after the update, before the next k)
-// Layer 0's S comes in at the pass's first k (got_k: load_S), not at the pass end with the rest: between
-// turns the host may rewrite the store (a new conversation: "S" zeroed, host/session.py), and the
-// pass must see that.
-fn load_S(next: u16) void {
-  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VB * KD} -> S[i] }),
-         @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VB * KD} -> Sl[i] }),
-                               @as(i16, next * VB * KD), f32));
-}
-fn swap_layer(done: u16, next: u16) void {
-  const w = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VB * KD} -> S[i] });
-  const store = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VB * KD} -> Sl[i] });
-  if (done < T) { @fmovs(@increment_dsd_offset(store, @as(i16, done * VB * KD), f32), w); }
-  if (next < T) {
-    if (next > 0) { load_S(next); }          // layer 0: at the pass's first k
-    for (@range(u16, VB)) |j| { wgt[j] = wl[next * VB + j]; }
-  }
-}
-
+// per-layer state: step t works on GDN layer t's versions of S and its norm weight (P = 1), addressed in
+// place (no working copies)
 fn arm_pass() void {
   step = 0;
-  swap_layer(T, 0);
+  if (PG > 1) { lay = 0; gp = 0; }
   got_r = false;
   row_n = 0;
   col_n = 0;

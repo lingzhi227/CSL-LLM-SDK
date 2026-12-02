@@ -13,6 +13,10 @@ x*rsqrt(var+eps) rounded to bf16, times the bf16 weight -> bf16, times silu(z) i
 * `transformers_f64`  the Transformers formula in float64 without roundings (the accuracy reference)
 * `transformers_f32`  the Transformers formula with its dtypes (f32 state, bf16 roundings of the
                       norm), numpy summation order: the f32 baseline error
+* `BandVersions`      streamed verify (docs/mtp.md §4.3): one band's state as the region programs keep it,
+                      k + 1 versions of S and conv input rings of k + 3 positions, slot = position mod size
+                      (csl/gdn/region_state.csl, csl/gdn/conv_ring.csl); `conv_ring_rows`, `state_ring`: the
+                      host upload layout of a band state at a first position t0
 """
 import numpy as np
 
@@ -527,3 +531,63 @@ def band_transformers(inp):
         heads.append(dict(o=o32, on=on32, S=S32, o64=o64, on64=on64, S64=S64, scale=scale, codes=codes))
     rec["heads"] = heads
     return rec
+
+
+# ---------------------------------------------------------------- state versions (streamed verify)
+def ring_sizes(k):
+    """(state versions, conv input ring rows) for k drafts in flight (= gen/region_band.ring_sizes)."""
+    return k + 1, k + 3
+
+
+def conv_ring_rows(hist, t0, NC):
+    """A conv history (..., KW - 1, ch) of the inputs of t0 - 3 .. t0 - 1 (oldest first) as ring rows
+    (..., NC, ch): the input of position q in row q mod NC (negative q: rows NC - 3 .. NC - 1)."""
+    hist = np.asarray(hist, F)
+    out = np.zeros(hist.shape[:-2] + (NC, hist.shape[-1]), F)
+    for j in range(KW - 1):
+        out[..., (t0 - (KW - 1) + j) % NC, :] = hist[..., j, :]
+    return out
+
+
+def state_ring(S, t0, NV):
+    """A state (..., n), the one after position t0 - 1, as NV versions (..., NV, n): slot (t0 - 1) mod NV,
+    zeros elsewhere (the host upload layout of csl/gdn/region_state.csl's S per layer)."""
+    S = np.asarray(S, F)
+    out = np.zeros(S.shape[:-1] + (NV, S.shape[-1]), F)
+    out[..., (t0 - 1) % NV, :] = S
+    return out
+
+
+class BandVersions:
+    """One GDN band's state over positions as the region programs keep it (bit-exact contents):
+
+      S       (NV, NH, KD, VD)  slot p mod NV = the state after position p (region_state.csl)
+      cq, ck  (NC, KD), cv (NH, NC, VD)   slot p mod NC = the bf16 conv input of position p (conv_ring.csl)
+
+    `band_state(p)` is band_engine's state for a step at p: S of p - 1, the inputs of p - 3 .. p - 1; at
+    p = 0 the device zeroes the read version and the conv rings first (a new conversation), and so does
+    this model. `store(p, final)` keeps band_engine's final state of the step at p. Stale positions after a
+    rejected draft are stored like any other: the next pass at q + 1 reads only slots of q - 2 .. q."""
+
+    def __init__(self, k, state=None, t0=0):
+        self.NV, self.NC = ring_sizes(k)
+        self.S = np.zeros((self.NV, NH, KD, VD), F)
+        self.cq, self.ck = np.zeros((self.NC, KD), F), np.zeros((self.NC, KD), F)
+        self.cv = np.zeros((NH, self.NC, VD), F)
+        if state is not None:
+            self.S[(t0 - 1) % self.NV] = state["S"]
+            self.cq, self.ck = conv_ring_rows(state["hq"], t0, self.NC), conv_ring_rows(state["hk"], t0, self.NC)
+            self.cv = conv_ring_rows(state["hv"], t0, self.NC)
+
+    def band_state(self, p):
+        if p == 0:
+            self.S[(p - 1) % self.NV] = 0
+            self.cq[:], self.ck[:], self.cv[:] = 0, 0, 0
+        rows = [(p - (KW - 1) + j) % self.NC for j in range(KW - 1)]
+        return dict(S=self.S[(p - 1) % self.NV].copy(), hq=self.cq[rows].copy(), hk=self.ck[rows].copy(),
+                    hv=self.cv[:, rows].copy())
+
+    def store(self, p, final):
+        self.S[p % self.NV] = final["S"]
+        self.cq[p % self.NC], self.ck[p % self.NC] = final["hq"][-1], final["hk"][-1]
+        self.cv[:, p % self.NC] = final["hv"][:, -1]

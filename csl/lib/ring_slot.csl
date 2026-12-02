@@ -1,0 +1,42 @@
+// ring_slot.csl — the slot p mod N of a ring of per-position state (GDN state versions, conv input rings:
+// docs/mtp.md §4.3) for the stream of positions a PE sees, without a division (a u32 % pulls a multiply
+// helper into the program). Library module: no fabric, no tasks; one instance per ring size.
+//
+// The slot follows the position: the next position (+1), or a rollback by less than N (the next pass
+// after rejected drafts) are one compare and add; any other jump (a conversation start at p = 0, a
+// host-set position) is a binary long division by N (17 compare-subtract steps with the multiples
+// N 2^16 .. N; written over a table so that the compiler does not turn it back into a modulo call).
+//   const rs = @import_module("../lib/ring_slot.csl", .{ .N = NV });
+//   const s = rs.at(p);  const s1 = rs.back(s, 1);      // slots of p and p - 1
+param N: u16;
+
+const N32: u32 = @as(u32, N);
+const MULT = [17]u32 { N32 << 16, N32 << 15, N32 << 14, N32 << 13, N32 << 12, N32 << 11, N32 << 10, N32 << 9,
+                       N32 << 8, N32 << 7, N32 << 6, N32 << 5, N32 << 4, N32 << 3, N32 << 2, N32 << 1, N32 };
+
+var cur_p: u32 = 0;      // the position whose slot is cur_s (0 mod N = 0)
+var cur_s: u16 = 0;
+
+fn at(p: u32) u16 {
+  if (N == 1) { return 0; }
+  if (p == cur_p + 1) {
+    cur_s += 1;
+    if (cur_s == N) { cur_s = 0; }
+  } else if (p < cur_p and cur_p - p < N32) {
+    const d = @as(u16, cur_p - p);
+    cur_s = if (cur_s >= d) cur_s - d else cur_s + N - d;
+  } else if (p != cur_p) {
+    var r: u32 = p;                      // p < 2^17 <= N 2^17
+    for (@range(u16, 17)) |i| {
+      if (r >= MULT[i]) { r -= MULT[i]; }
+    }
+    cur_s = @as(u16, r);
+  }
+  cur_p = p;
+  return cur_s;
+}
+
+// the slot of position p - b (b <= N) where s is p's: negative positions take the slots N - b .. N - 1
+fn back(s: u16, b: u16) u16 {
+  return if (s >= b) s - b else s + N - b;
+}

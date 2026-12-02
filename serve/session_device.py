@@ -20,6 +20,8 @@ Commands (serve/protocol.py; the one slot is index 0):
              CONTEXT or STOPPED from last_turn["finish"]) whose record carries the turn's timings (info).
     STOP     session.stop_turn(): the wafer stops after the pass in flight; every token it made is still
              reported, so the scheduler's mirror of the conversation stays exact.
+    reset()  (not a protocol record; Scheduler.reset) a new conversation as for ADMIT, in order with the
+             commands, then done(position) once the wafer's conversation is cleared, or done(error=why).
     PARK / RESUME  not supported (the wafer holds one conversation): ERROR.
 
 Timings (the final record's `info`, from the corner's TSC at info["clock_hz"], 749 MHz): prefill is the
@@ -34,6 +36,13 @@ from serve import protocol
 from serve.protocol import CONTEXT, EOS, ERROR, LENGTH, RUNNING, STOPPED, Entry, Result
 
 FINISH_CODES = dict(eos=EOS, length=LENGTH, context=CONTEXT, stopped=STOPPED)
+
+
+class _Reset:
+    """Scheduler.reset's item in the inbox (applied in order with the commands, in the main thread)."""
+
+    def __init__(self, done):
+        self.done = done
 
 
 class SessionDevice:
@@ -73,6 +82,11 @@ class SessionDevice:
         if any(c.op == protocol.STOP for c in commands) and self._running.is_set():
             self.session.stop_turn()
         self._inbox.put(commands)
+
+    def reset(self, done):
+        """Clear the conversation (scheduler side): done(position) is called from the main thread once the wafer's
+        conversation is cleared, or done(error=why) if it cannot be."""
+        self._inbox.put([_Reset(done)])
 
     def poll(self, timeout):
         out = []
@@ -134,6 +148,9 @@ class SessionDevice:
         self._push(Entry(0, [], ERROR, self.session.position), note=why)
 
     def _apply(self, cmd):
+        if isinstance(cmd, _Reset):
+            self._reset(cmd.done)
+            return
         self._seq = cmd.seq
         self.counters["commands"] += 1
         if self.closed_reason:
@@ -145,7 +162,7 @@ class SessionDevice:
         elif cmd.op == protocol.ADMIT:
             self._queued, self._max_new, self._failed = [], None, False
             if self.session.position > 0 or self.session.pending_token is not None:
-                self._new_conversation()
+                self._new_conversation(for_request=True)
         elif cmd.op == protocol.PROMPT:
             if self._failed:
                 return
@@ -168,31 +185,56 @@ class SessionDevice:
         else:
             self._fail(f"{protocol.OP_NAMES.get(cmd.op, cmd.op)} is not supported by the wafer session")
 
-    def _new_conversation(self):
+    def _reset(self, done):
+        """Scheduler.reset in the main thread: a new conversation unless the session is still empty."""
+        self._queued, self._max_new, self._failed = [], None, False
+        if self.closed_reason:
+            done(error=f"the CS-3 session has ended ({self.closed_reason})")
+            return
+        why = None
+        if self.session.position > 0 or self.session.pending_token is not None:
+            why = self._new_conversation(for_request=False)
+        if why:
+            done(error=why)
+        else:
+            self.log(f"conversation reset by a client: position {self.session.position}")
+            done(self.session.position)
+
+    def _new_conversation(self, for_request):
+        """session.new_conversation(): None when done, else why not. for_request: an ADMIT's (a reload's note
+        and the failure go to the request as entries)."""
         from host.session import ResetUnsupported, SessionError
         reload = self.session.info.get("reset") == "reload"
         if reload and not self.allow_reload:
-            self._fail("this build cannot start a new conversation without reloading the program "
-                       "(rc1: positions are latched at load). Continue the current conversation, restart the "
-                       "server, or run it with --allow-reload")
-            return
+            why = ("this build cannot start a new conversation without reloading the program "
+                   "(rc1: positions are latched at load). Continue the current conversation, restart the "
+                   "server, or run it with --allow-reload")
+            if for_request:
+                self._fail(why)
+            return why
         if reload:
-            self._note("starting a new conversation: this build reloads the program for it "
-                       "(a new CS-3 job and 10-40 min of loading)")
+            if for_request:
+                self._note("starting a new conversation: this build reloads the program for it "
+                           "(a new CS-3 job and 10-40 min of loading)")
             self.counters["reloads"] += 1
         t = time.monotonic()
         try:
             self.session.new_conversation(allow_reload=self.allow_reload)
         except ResetUnsupported as exc:
-            self._fail(str(exc))
-            return
+            if for_request:
+                self._fail(str(exc))
+            return str(exc)
         except SessionError as exc:
-            self._closed(exc)
-            return
+            self.closed_reason = f"{type(exc).__name__}: {exc}"
+            why = f"the CS-3 session has ended ({self.closed_reason})"
+            if for_request:
+                self._fail(why)
+            return why
         self.counters["resets"] += 1
         if self.recorder:
             self.recorder.new_conversation()
         self.log(f"new conversation in {time.monotonic() - t:.3f} s ({'reload' if reload else 'on chip'})")
+        return None
 
     def _closed(self, exc):
         self.closed_reason = f"{type(exc).__name__}: {exc}"
@@ -246,16 +288,21 @@ class SessionDevice:
         self._push(Entry(0, [], FINISH_CODES.get(last["finish"], LENGTH), self.session.position), info=info)
 
     def timings(self, last, host_first_s, host_s):
-        """A turn's numbers for the client: wafer prefill and decode from the corner's TSC, and context."""
+        """A turn's numbers for the client: wafer prefill and decode from the corner's TSC, and context; a verify
+        turn (MTP) adds mtp_tokens_per_pass, its acceptance E (tokens emitted per verify pass)."""
         hz = float(self.session.info.get("clock_hz", 749e6))
         n_p, n_g = int(last["n_prompt"]), int(last["n_generated"])
         prefill_s = last["prefill_cycles"] / hz * n_p / (n_p - 1) if n_p > 1 else None
         decode_s = last["decode_cycles"] / hz if n_g > 1 else None
         capacity, position = self.session.capacity, self.session.position
-        return dict(clock="wafer corner TSC", clock_hz=hz, backend=self.session.info.get("backend"),
-                    prompt_positions=n_p, prefill_s=prefill_s,
-                    prefill_tok_s=n_p / prefill_s if prefill_s else None,
-                    generated=n_g, decode_s=decode_s,
-                    decode_tok_s=(n_g - 1) / decode_s if decode_s else None,
-                    finish=last["finish"], host_first_token_s=host_first_s, host_turn_s=host_s,
-                    context_used=position, context_max=capacity, context_left=capacity - position)
+        out = dict(clock="wafer corner TSC", clock_hz=hz, backend=self.session.info.get("backend"),
+                   prompt_positions=n_p, prefill_s=prefill_s,
+                   prefill_tok_s=n_p / prefill_s if prefill_s else None,
+                   generated=n_g, decode_s=decode_s,
+                   decode_tok_s=(n_g - 1) / decode_s if decode_s else None,
+                   finish=last["finish"], host_first_token_s=host_first_s, host_turn_s=host_s,
+                   context_used=position, context_max=capacity, context_left=capacity - position)
+        acceptance = last.get("acceptance")
+        if acceptance and acceptance.get("E") is not None:
+            out["mtp_tokens_per_pass"] = float(acceptance["E"])
+        return out

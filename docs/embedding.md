@@ -1,5 +1,7 @@
 # Token embedding on the wafer
 
+> **rc3.** This note was written for the previous release, rc2: where it says "the release", it means rc2, which did not have the table in holders (sections 8-10). rc3 builds the memcpy-free cell holders of section 10: see [architecture](architecture.md#5-the-embedding-table).
+
 The token embedding runs on the wafer. Its input is a token id (u32) at one PE; its output is the token's
 embedding row, 5,120 bf16 values, at region 0's 320 heads, 8 words each, in the format a hand-off delivers
 (`csl/lib/handoff.csl`). Every row is bit-exact. [Architecture §5](architecture.md#5-the-embedding-table) gives

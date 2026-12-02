@@ -1,19 +1,19 @@
 {
  "ok": true,
- "tokenizers_version": "0.22.2",
- "python": "3.13.11",
- "unicodedata": "15.1.0",
- "load_s": 0.79,
- "seed": 7,
+ "tokenizers_version": "0.20.3",
+ "python": "3.10.12",
+ "unicodedata": "13.0.0",
+ "load_s": 0.36,
+ "seed": 1,
  "groups": {
   "repo": {
-   "texts": 221,
-   "chars": 2749602,
-   "tokens": 1025872,
+   "texts": 217,
+   "chars": 7175172,
+   "tokens": 3869721,
    "mismatches": 0,
    "unicode_data": 0,
-   "ours_s": 2.12,
-   "hf_s": 4.47
+   "ours_s": 5.16,
+   "hf_s": 6.62
   },
   "workloads": {
    "texts": 6,
@@ -21,29 +21,29 @@
    "tokens": 16244,
    "mismatches": 0,
    "unicode_data": 0,
-   "ours_s": 0.05,
-   "hf_s": 0.08
+   "ours_s": 0.03,
+   "hf_s": 0.03
   },
   "fuzz": {
-   "texts": 100000,
-   "chars": 2944743,
-   "tokens": 2039478,
+   "texts": 20000,
+   "chars": 587304,
+   "tokens": 407717,
    "mismatches": 0,
    "unicode_data": 0,
-   "ours_s": 9.44,
-   "hf_s": 12.52
+   "ours_s": 1.04,
+   "hf_s": 0.79
   },
   "codepoints": {
-   "texts": 50000,
-   "chars": 291209,
-   "tokens": 908578,
+   "texts": 10000,
+   "chars": 57968,
+   "tokens": 180785,
    "mismatches": 0,
-   "unicode_data": 5,
-   "ours_s": 2.15,
-   "hf_s": 2.66
+   "unicode_data": 1,
+   "ours_s": 0.26,
+   "hf_s": 0.22
   },
   "decode": {
-   "lists": 50000,
+   "lists": 10000,
    "mismatches": 0
   }
  },

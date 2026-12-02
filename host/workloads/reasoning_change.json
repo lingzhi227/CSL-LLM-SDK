@@ -1,0 +1,9 @@
+{
+  "name": "reasoning_change",
+  "source": "tools/make_workload.py: a longer step-by-step reasoning answer (chat_template.jinja, enable_thinking false; tokenizer.json)",
+  "messages": [{"role": "user", "content": "A shop sells pencils at 3 for $0.75 and notebooks at $2.40 each. Maya buys 12 pencils and 3 notebooks and pays with a $20 bill. How much change does she get? Explain your reasoning step by step."}],
+  "template_flags": {"enable_thinking": false, "preserve_thinking": true, "add_generation_prompt": true},
+  "rendered_prompt": "<|im_start|>user\nA shop sells pencils at 3 for $0.75 and notebooks at $2.40 each. Maya buys 12 pencils and 3 notebooks and pays with a $20 bill. How much change does she get? Explain your reasoning step by step.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+  "prompt_ids": [248045, 846, 198, 32, 7808, 29772, 93008, 506, 220, 18, 364, 393, 15, 13, 22, 20, 321, 75842, 506, 393, 17, 13, 19, 15, 1754, 13, 48654, 47866, 220, 16, 17, 93008, 321, 220, 18, 75842, 321, 20589, 440, 264, 393, 17, 15, 3896, 13, 2500, 1691, 2222, 1503, 1292, 615, 30, 79091, 678, 31626, 2923, 539, 2923, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271],
+  "max_new_tokens": 186
+}

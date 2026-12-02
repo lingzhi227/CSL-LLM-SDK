@@ -1,0 +1,90 @@
+// lane_rx.csl — an MTP row end's input lane in the closed loop (gen/mtp.py --loop; WSE-3, SDK 2.10.1).
+//
+// What the PE does
+//   The row ends of one lane (e or g) form a peel chain down the row-end column, as csl/lib/handoff.csl's receive:
+//   each arrival brings the words of every row end from here to the lane's far end, the farthest one's first
+//   (bf16 pairs, low half first, in the stream's order: gen/mtp.fc_order); this one forwards the first FWD words on its forward color, then keeps
+//   the last W8 in ring slot (arrivals mod SLOTS). The receive stays armed: the next arrival is issued as soon as
+//   one completes, except that an ORDERED ring (e: the steps read it in order) waits while it is full and goes on
+//   when the reader frees a slot (consume()).
+//   `arrived` counts completed arrivals from f_init and is never reset (u16, wraps: readers compare differences);
+//   each completion activates t_done (the reader's task).
+// Colors, queues, microthread, tasks: from gen/mtp.py loop_role (a free input queue, the lane's own microthread,
+//   the forward color's output queue when FWD > 0, t_step bound here, t_done the caller's).
+param on: bool;          // false: nothing here is used (the row end has no lane)
+param W8: u16;           // words kept per arrival
+param FWD: u16;          // words forwarded per arrival, before them
+param SLOTS: u16;        // ring slots (a power of two)
+param ORDERED: bool;     // the reader takes the arrivals in order (consume())
+param iq: u16;
+param oq: u16;
+param ut: u16;
+param t_step: u16;
+param t_done: u16;
+param r_c: u16;          // arrival color
+param f_c: u16;          // forward color (FWD > 0)
+
+var ring = @zeros([if (on) SLOTS * W8 else 1]u32);
+var arrived: u16 = 0;    // arrivals complete
+var consumed: u16 = 0;   // ORDERED: arrivals read
+var fwd_next: bool = true;
+var waiting: bool = false;
+
+const UT = @get_ut_id(if (on) ut else 2);
+const IQ = @get_input_queue(if (on) iq else 2);
+const T_STEP = @get_local_task_id(if (on) t_step else 8);
+const T_DONE = @get_local_task_id(if (on) t_done else 8);
+
+fn fin(n: u16) fabin_dsd {
+  return @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = IQ }), n);
+}
+
+fn issue() void {
+  if (FWD > 0 and fwd_next) {
+    const out = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(if (FWD > 0) oq else 2) });
+    @mov32(@set_dsd_length(out, FWD), fin(FWD), .{ .async = true, .ut_id = UT, .activate = T_STEP });
+    return;
+  }
+  const s = (arrived & (SLOTS - 1)) * W8;
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &ring[s]), .extent = W8 }), fin(W8),
+         .{ .async = true, .ut_id = UT, .activate = T_STEP });
+}
+
+// the next arrival's receive (f_init, after each arrival, after a consume that frees a slot)
+fn arm() void {
+  if (ORDERED and arrived - consumed >= SLOTS) { waiting = true; return; }
+  issue();
+}
+
+task step() void {
+  if (FWD > 0 and fwd_next) { fwd_next = false; issue(); return; }
+  fwd_next = true;
+  arrived += 1;
+  @activate(T_DONE);
+  arm();
+}
+
+// arrival k (any count; its slot) as 2 W8 f32 values, the bf16 bits in the high halves, into dst
+fn unpack(k: u16, dst: [*]f32) void {
+  const n = 2 * W8;
+  const src = @ptrcast([*]u16, &ring[(k & (SLOTS - 1)) * W8]);
+  const d16 = @ptrcast([*]u16, dst);
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = dst, .extent = n }), 0.0);
+  @mov16(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &d16[1]), .extent = n, .stride = 2 }),
+         @get_dsd(mem1d_dsd, .{ .base_address = src, .extent = n }));
+}
+
+// ORDERED: the oldest unread arrival is read; its slot is free again
+fn consume() void {
+  consumed += 1;
+  if (waiting) { waiting = false; issue(); }
+}
+
+comptime {
+  if (on) {
+    @comptime_assert(SLOTS > 0 and (SLOTS & (SLOTS - 1)) == 0 and r_c != 0 and (FWD == 0 or f_c != 0));
+    @bind_local_task(step, T_STEP);
+    @initialize_queue(IQ, .{ .color = @get_color(r_c) });
+    if (FWD > 0) { @initialize_queue(@get_output_queue(oq), .{ .color = @get_color(f_c) }); }
+  }
+}

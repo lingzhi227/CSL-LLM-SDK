@@ -1,0 +1,9 @@
+{
+  "name": "code_palindrome",
+  "source": "tools/make_workload.py: code (chat_template.jinja, enable_thinking false; tokenizer.json)",
+  "messages": [{"role": "user", "content": "Write a Python function is_palindrome(s) that ignores case and any non-alphanumeric characters, with a short docstring. Code only."}],
+  "template_flags": {"enable_thinking": false, "preserve_thinking": true, "add_generation_prompt": true},
+  "rendered_prompt": "<|im_start|>user\nWrite a Python function is_palindrome(s) that ignores case and any non-alphanumeric characters, with a short docstring. Code only.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+  "prompt_ids": [248045, 846, 198, 7734, 264, 12654, 709, 369, 70817, 34864, 1104, 8, 421, 46668, 1105, 321, 866, 2397, 18212, 63569, 5587, 11, 440, 264, 2716, 4479, 889, 13, 5927, 1132, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271],
+  "max_new_tokens": 160
+}

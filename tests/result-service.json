@@ -1,6 +1,6 @@
 {
  "passed": true,
- "python": "3.13.11",
+ "python": "3.10.12",
  "checks": [
   {
    "check": "resident_turns",
@@ -47,26 +47,26 @@
    "check": "stop_and_cancel",
    "status": "passed",
    "seconds": 0.21,
-   "stop_string_tokens": 11,
+   "stop_string_tokens": 12,
    "cancelled_after": 5
   },
   {
    "check": "reload_policy",
    "status": "passed",
-   "seconds": 0.23,
+   "seconds": 0.21,
    "without": "the wafer holds another conversation, and this build cannot start a new one without reloading the program: continue that conversation, or restart the server (or run it with --allow-reload)",
    "with_allow_reload": "starting a new conversation: this build reloads the program for it (a new CS-3 job and 10-40 min of loading)"
   },
   {
    "check": "http_session",
    "status": "passed",
-   "seconds": 0.14,
+   "seconds": 0.07,
    "stream_chunks": 8,
    "final_timings": {
-    "ttft_s": 0.001,
+    "ttft_s": 0.002,
     "queue_s": 0.0,
-    "total_s": 0.001,
-    "host_decode_tok_s": 22342.182,
+    "total_s": 0.002,
+    "host_decode_tok_s": 21341.622,
     "prompt_cached": 0,
     "clock": "wafer corner TSC (749 MHz)",
     "prompt_positions": 17,
@@ -97,16 +97,112 @@
   {
    "check": "launcher",
    "status": "passed",
-   "seconds": 21.34,
+   "seconds": 32.43,
    "client_lines": [
-    "[wafer 529.3 tok/s | first token 0.04 s (prefill 18 tok, 0.03 s) | 7 tokens | context 24 / 18,496, 18,472 left | CS-3 hold 10 min left]",
-    "[wafer 529.3 tok/s | first token 0.04 s (prefill 19 tok, 0.04 s, 24 resident) | 6 tokens | context 48 / 18,496, 18,448 left | CS-3 hold 10 min left]",
-    "[wafer 529.3 tok/s | first token 0.03 s (prefill 16 tok, 0.03 s) | 5 tokens | context 20 / 18,496, 18,476 left | CS-3 hold 10 min left]"
+    "Tokens                 18        7      25",
+    "Tokens                 43 (24 cached)        6      49",
+    "Tokens                 16        5      21"
    ],
    "idle_sigterm": "clean",
    "sigterm_during_reply": "stopping: signal SIGTERM",
-   "max_hold": "stopping: the maximum hold time (0 min) is over",
-   "idle_release": "stopping: no request for 0 min (--idle-release)"
+   "max_hold": "stopping: the maximum hold time (2 s) is over",
+   "idle_release": "stopping: not used for 2 s (--idle-release)",
+   "in_use_reply_tokens": 3201,
+   "in_use_longer_than_idle": "stopping: not used for 2 s (--idle-release)"
+  },
+  {
+   "check": "conversation_reset",
+   "status": "passed",
+   "seconds": 1.51,
+   "reset": {
+    "object": "conversation.reset",
+    "status": "cleared",
+    "context": {
+     "used": 0,
+     "max": 18496,
+     "left": 18496
+    },
+    "waited_s": 0.0,
+    "server": {
+     "device": "stub",
+     "idle_release_s": null,
+     "hold_left_s": 3600
+    }
+   },
+   "reset_behind_reply": {
+    "waited_s": 1.294,
+    "reply_chars": 3420,
+    "device_at_reset": {
+     "turns": 3,
+     "position": 677,
+     "running": false
+    }
+   }
+  },
+  {
+   "check": "chat_end",
+   "status": "passed",
+   "seconds": 0.08,
+   "ctrl_c_at_prompt": [
+    "First message.",
+    "[wafer 529.3 tok/s | first token 0.00 s (prefill 15 tok, 0.03 s) | 4 tokens | context 18 / 18,496, 18,478 left]",
+    "",
+    "[conversation cleared; the service keeps running — qwen38-stop releases the CS-3]"
+   ],
+   "ctrl_d": [
+    "First message.",
+    "[wafer 529.3 tok/s | first token 0.00 s (prefill 15 tok, 0.03 s) | 4 tokens | context 18 / 18,496, 18,478 left]",
+    "",
+    "[conversation cleared; the service keeps running — qwen38-stop releases the CS-3]"
+   ],
+   "quit": [
+    "First message.",
+    "[wafer 529.3 tok/s | first token 0.00 s (prefill 15 tok, 0.03 s) | 4 tokens | context 18 / 18,496, 18,478 left]",
+    "[conversation cleared; the service keeps running — qwen38-stop releases the CS-3]"
+   ]
+  },
+  {
+   "check": "chat_ctrl_c",
+   "status": "passed",
+   "seconds": 2.79,
+   "during_stream": [
+    "alpha beta gamma delta epsilon",
+    "[ending the chat: the reply finishes, then the conversation is cleared]",
+    "[conversation cleared; the service keeps running — qwen38-stop releases the CS-3]"
+   ],
+   "double_ctrl_c": {
+    "exit": 130,
+    "seconds": 0.3,
+    "text": [
+     "[exited without waiting; the next chat clears the conversation when it starts]"
+    ]
+   }
+  },
+  {
+   "check": "released_message",
+   "status": "passed",
+   "seconds": 0.06,
+   "client": "The service was released after 30 min without use. Run qwen38-start to load it again.",
+   "released": [
+    5,
+    "The service was released after 30 min without use. Run qwen38-start to load it again."
+   ],
+   "stopped": [
+    4,
+    "not running: signal SIGTERM"
+   ],
+   "loading": [
+    3,
+    "loading the program onto the CS-3, 60 s"
+   ],
+   "ready": [
+    0,
+    "ready: context 44032 positions, new conversation on chip, loaded in 0 s"
+   ],
+   "closing": [
+    5,
+    "The service was released after 30 min without use. Run qwen38-start to load it again."
+   ]
   }
  ]
 }

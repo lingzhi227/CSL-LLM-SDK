@@ -70,9 +70,13 @@ the GDN layers, the attention band over the attention layers at the run-time pos
     python3 gen/mlp.py --W 320 --H 544 --centre --gdn gmgmgmamgmgmgmamgmgmgmamgmgmgmam \\
             --attn-NR 136 --compile --fabric 762,1172                          # full size: 348 x 545 (fp8)
 
-Block profile (--profile B0:NB, a debug build with memcpy cells): the heads, cells, row ends and the norm root
+Block profile (--profile B0:NB, tools/block_profile.py): the heads, cells, row ends and the norm root
 stamp their stage boundaries of blocks B0 .. B0+NB-1 (csl/lib/prof.csl) into their stats symbols;
 without it (production) the programs compile to the same code as without the stamps.
+
+Yielding tile decode (--yield-decode; docs/dataflow.md §2): the cells decode the next layer's tiles one
+128-word chunk per task run (csl/mlp/cell.csl DEC_YIELD), so a packet or tree stage that arrives meanwhile
+waits for one chunk, not the whole tile. Same values; off, the programs are main's.
 
 Memcpy-free cells (--mcfree, the production build; gen/mcfree.py, docs/context-max.md §6.4): the cells
 have no memcpy module (2,896 B more room each at full size), take their weights over the fabric from their column's
@@ -81,7 +85,7 @@ by the host (no stats, no stack probe, no profile: those need the default memcpy
 rectangle gets an idle memcpy column east (x = RW), and cslc needs --params=MEMCPYH2D_DATA_1_ID:<load
 color> (plan.json "cell_load"; --compile passes it).
 
-    python3 gen/mlp.py --W 16 --H 8 --layers 4 --mcfree --compile    # an MLP-only region
+    python3 gen/mlp.py --W 16 --H 8 --layers 4 --mcfree --compile    # tests/test_mlp_slice.py
 
 For CS-3 (tools/alcf_job.py skips build/ and out*/ dirs) generate outside build/ with
 --out, and pass the plan.json beside the layout to the test (--plan ... --no-ref).
@@ -90,6 +94,7 @@ The compiled layout and its plan.json belong together: the test rebuilds the pla
 """
 from __future__ import annotations
 
+import copy
 import argparse
 import json
 import os
@@ -118,14 +123,28 @@ PER_HEAD = 16                           # hidden values per head
 HEAD_GROUP, END_GROUP = 8, 4            # 128-groups: 128/16 heads, 128/32 row ends
 LAYER_WORDS = 768                       # weight words per cell and MLP layer (gate/up 512 + down 256)
 MIXER_WORDS = 384                       # GDN / attention layer: A 16 x 32 (256) + B 16 x 16 (128)
+NR_SLOT_MTP = 136                       # positions per page at most of a slot-only KV pool (no far sub-pools) with
+                                        # streamed verify (mtp_k > 0): the tag code (docs/mtp.md §7.4) must leave its
+                                        # cache PEs 512 B of stack (NR 136 since the out-of-line arm, 7b4aa4a: 560 B)
 MAX_LAYERS = 32                         # blocks per run (16 MLP + 16 mixer blocks: ~37 KB of weights)
 MIXER_KINDS = "ga"                      # layer kinds with the mixer tile shape (GDN, attention)
 # hand-off role of a head (csl/lib/handoff.csl): the layout function ho_role(rg, x) returns one;
 # a region program has none (HO_ROLE_STUB), gen/wafer.py --handoff fills it in (gen/handoff.py)
+# csl/mlp/idle_holder.csl's resources (an idle PE: memcpy keeps its own queues 0 / 1)
+EMB_IDLE_RES = dict(iq=2, oq=2, oq_tok=3, ut=2, t_step=8)
 HO_ROLE_FIELDS = ("recv", "r_c", "r_fc", "send", "s_c", "s_fc", "probe", "start")
-HO_ROLE_BOOLS = ("recv", "send", "probe", "start")
-HO_ROLE_STRUCT = ("const HoRole = struct { "
-                  + ", ".join(f"{f}: {'bool' if f in HO_ROLE_BOOLS else 'u16'}" for f in HO_ROLE_FIELDS) + " };")
+HO_ROLE_BOOLS = ("recv", "send", "probe", "start", "embed")   # embed: an embedding holder's record (head.csl)
+HO_ROLE_EMBED = HO_ROLE_FIELDS + ("embed",)     # with region 0's decode role (gen/wafer.py --embed-cells, --embed-decode)
+
+
+def ho_role_struct(fields=HO_ROLE_FIELDS) -> str:
+    return ("const HoRole = struct { "
+            + ", ".join(f"{f}: {'bool' if f in HO_ROLE_BOOLS else 'u16'}" for f in fields) + " };")
+
+
+LT_C_STUB = ("fn lt_in(rg: u16) u16 { return 0; }   // --loop-tag: the group tags' route colors into and on from\n"
+             "fn lt_fwd(rg: u16) u16 { return 0; }  // region rg's norm root (gen/wafer.py replaces both)")
+HO_ROLE_STRUCT = ho_role_struct()               # csl/mlp/head.csl reads `embed` only if the struct has it
 HO_ROLE_STUB = ("fn ho_role(rg: u16, x: u16) HoRole { return .{ "
                 + ", ".join(f".{f} = {'false' if f in HO_ROLE_BOOLS else 0}" for f in HO_ROLE_FIELDS) + " }; }")
 
@@ -138,6 +157,8 @@ def gdn_mask(kinds: str) -> int:
     """bit l: block l is a GDN mixer block (its x packet carries the bf16 input for the b/a rows)."""
     return sum(1 << l for l, k in enumerate(kinds) if k == "g")
 MAX_POSITIONS = 4                       # positions per pass (head.csl dispatch)
+CELL_FLAGS = {"diet": ".PG_DIET = true", "nbuf1": ".ONE_BUF = true", "share": ".SHARE_TILES = true",
+              "lean": ".LEAN_LOAD = true"}   # gen/mlp.py --cell-* -> csl/mlp/cell.csl params (memory levers at P >= 2, docs/dataflow.md §11)
 EPS = 1e-6                              # Qwen3_5RMSNorm eps
 RSQRT_MAGIC = 0x5F3759DF                # Newton rsqrt initial guess (csl/lib/headnorm.csl)
 NEWTON = 3
@@ -166,13 +187,19 @@ class SlicePlan:
     attn_NR: int = 8            # attention: positions per page (gen/kv_pool.py)
     attn_kv: str = "fp8"        # attention KV cache format: 'fp8' (E4M3 + E8M0 per 32 dims, production) or 'f16' (exact)
     attn_far: Optional[dict] = None   # far KV sub-pools (gen/region_attn.far_spec: bands per group, nr_far, reserved)
-    pos_tag: bool = False       # the position tag (gen/ptag.py) without speculative drafts: attention takes
+    pos_tag: bool = False       # the position tag (gen/ptag.py, docs/mtp.md §7.3-7.4, without drafts): attention takes
                                 # each pass's position from it, so a new conversation is a pass at p = 0
     band: object = None
     attn: object = None         # gen/region_attn.AttnArea ('a' layers)
     mcfree: bool = False        # memcpy-free cells (gen/mcfree.py); False: the debug build (memcpy cells)
-    embed_cells: int = 0        # memcpy-free cells' embedding holder role: tab words per cell (csl/mlp/cell.csl
-                                # embed; 0 in this release, which keeps the whole table in its own strip)
+    embed_cells: int = 0        # memcpy-free cells' embedding holder role: tab words per cell (0: none;
+                                # csl/mlp/cell.csl embed, docs/embedding.md §10)
+    embed_rt: bool = False      # the holders' embedding routes from their tabs (D6, docs/embedding.md §10.7): EMBED_NRT
+    hq_outer: bool = False      # the heads' 128-group max chains rooted at the group end away from the centre (west half)
+    q_share: bool = False       # --head-q-share: the heads' Q.max / Q.scale share a microthread and (middle heads) a queue
+                                # route-table words after the records of every cell / GDN idle holder
+    embed_idle: int = 0         # the GDN band area's idle PEs as embedding holders: tab words each (0: none;
+                                # csl/mlp/idle_holder.csl)
     load_color: int = -1        # memcpy-free cells: their load color = A.mcast's = the heads' streaming H2D color
     colls: Dict[str, LineCollective] = field(default_factory=dict)
     colors: Dict[str, Tuple[int, ...]] = field(default_factory=dict)
@@ -185,6 +212,16 @@ class SlicePlan:
     cell_res: Dict[str, Dict[str, int]] = field(default_factory=dict)
     checks: Dict[str, object] = field(default_factory=dict)
     ptag: object = None         # pos_tag: the tag's route (gen/ptag.PosTag)
+    yield_decode: bool = False  # cells decode tiles one chunk per task run (csl/mlp/cell.csl DEC_YIELD)
+    chunks: int = 1             # D1 prototype: the A side in row chunks (csl/mlp/cell.csl, rowend.csl CHUNKS)
+    attn_pipe: bool = False     # attention softmax PEs: rounding and p per chunk (csl/attn/softmax_kv.csl PIPE)
+    dsr_diet: bool = False      # heads / row ends: vector chains with explicit DSRs (head.csl, rowend.csl DSR_DIET)
+    attn_qkt: bool = False      # attention cache PEs: QK over a full chunk's slots (csl/attn/cache_kv.csl QKT)
+    attn_band_diet: bool = False   # attention band k / v rows: power-of-two E8M0 quantizer (region_band.csl BAND_DIET)
+    loop_tag: bool = False      # the closed loop's tag (--loop-tag): the norm root sends each group's tag, which
+                                # arrives over the wafer's tag route (gen/ptag.py src_root; docs/pipeline.md §7.2)
+    mtp_k: Optional[int] = None  # streamed verify (docs/mtp.md §7.2-7.4): drafts in flight; GDN state versions k + 1,
+                                 # conv rings k + 3, positions from the routed tag; 0: plain decode on that path; None: off
 
     @property
     def XR(self) -> int:
@@ -280,21 +317,35 @@ class SlicePlan:
                 + ("-fold" if self.fold else "") + ("-split" if self.split else "")
                 + (f"-gdn{self.kinds}" if self.gdn else "")
                 + (f"-r{self.attn_R}n{self.attn_NR}" if self.has_attn else "")
-                + ("-f16kv" if self.has_attn and self.attn_kv == "f16" else "") + ("-mcf" if self.mcfree else "") + ("-ptag" if self.pos_tag else ""))
+                + ("-f16kv" if self.has_attn and self.attn_kv == "f16" else "") + ("-mcf" if self.mcfree else "") + ("-ptag" if self.pos_tag else "")
+                + ("-yd" if self.yield_decode else "") + (f"-c{self.chunks}" if self.chunks > 1 else "")
+                + ("-sp" if self.attn_pipe else "") + ("-dd" if self.dsr_diet else "")
+                + ("-qkt" if self.attn_qkt else "") + ("-bd" if self.attn_band_diet else "")
+                + (f"-k{self.mtp_k}" if self.mtp_k is not None else ""))
 
     def to_json(self) -> Dict[str, object]:
         return dict(W=self.W, H=self.H, L=self.L, P=self.P, fold=self.fold, split=self.split, gdn=self.gdn,
                     kinds=self.kinds, mlp_rows=self.mlp_rows, band=self.band.spec() if self.band else None,
                     attn_R=self.attn_R, attn_NR=self.attn_NR, attn_kv=self.attn_kv, attn_far=self.attn_far,
                     pos_tag=self.pos_tag, ptag=self.ptag.spec() if self.ptag is not None else None, XA=self.XA,
+                    **({"loop_tag": True} if self.loop_tag else {}),
                     attn=self.attn.spec() if self.attn else None,
                     reduce=self.reduce,
                     centre=self.centre, seg_a=self.seg_a,
                     seg_b=self.seg_b, seg_n=self.seg_n, XR=self.XR, YH=self.YH, colors=self.colors,
                     scopes=self.scopes, checks=self.checks,
                     collectives={k: c.info for k, c in self.colls.items()}, mcfree=self.mcfree,
-                    embed_cells=self.embed_cells,
-                    **({"cell_load": MCF.stream_spec(self)} if self.mcfree else {}))
+                    embed_cells=self.embed_cells, embed_idle=self.embed_idle,
+                    **({"embed_rt": True} if self.embed_rt else {}), **({"hq_outer": True} if self.hq_outer else {}),
+                    **({"q_share": True} if self.q_share else {}),
+                    **({"cell_load": MCF.stream_spec(self)} if self.mcfree else {}),
+                    **({"yield_decode": True} if self.yield_decode else {}),
+                    **({"chunks": self.chunks} if self.chunks > 1 else {}),
+                    **({"attn_pipe": True} if self.attn_pipe else {}),
+                    **({"dsr_diet": True} if self.dsr_diet else {}),
+                    **({"attn_qkt": True} if self.attn_qkt else {}),
+                    **({"attn_band_diet": True} if self.attn_band_diet else {}),
+                    **({"mtp_k": self.mtp_k} if self.mtp_k is not None else {}))
 
 
 def _segment(reduce: str, seg: Optional[int], N: int, n: int, centre: bool, model: CostModel) -> Optional[int]:
@@ -326,7 +377,7 @@ def head_params(c: Dict[str, LineCollective], x: int, k: int, YH: int, fold: boo
                 norm_common: Dict[str, object], plan=None) -> Dict[str, object]:
     """Parameters of the column head (csl/mlp/head.csl) at offset x of the head-row lines (norm.reduce,
     norm.bcast), position k in its 8-head quantization group; c: the plan's collectives (A.mcast,
-    B.reduce, norm.*, HQ.*) rooted at row YH. plan: the region plan
+    B.reduce, norm.*, HQ.*) rooted at row YH. Shared by gen/mlp.py and gen/mtp.py. plan: the region plan
     when its heads stream the memcpy-free cells' load (gen/mcfree.head_role); None: no load role."""
     a_mc, b_rd = c["A.mcast"].positions[YH].cfg, c["B.reduce"].positions[YH].cfg
     n_rd = c["norm.reduce"].positions[x].cfg
@@ -349,15 +400,18 @@ def head_params(c: Dict[str, LineCollective], x: int, k: int, YH: int, fold: boo
     # multicast's (rebound at run time while that collective is idle)
     needs += [("oq", "ho.send"), ("oq", "ho.fwd")]
     # the position tag's sender (gen/ptag.py): the head next to the corner of a pos_tag program
-    tag_send = bool(plan is not None and getattr(plan, "ptag", None) is not None and x == plan.XR - 1)
+    tag_send = bool(plan is not None and getattr(plan, "ptag", None) is not None and x == plan.XR - 1
+                    and not getattr(plan, "loop_tag", False))
     needs += [("oq", "ptag.out")] if tag_send else []
     needs += [("iq", "ho.in")] if sum(kind == "iq" for kind, _ in needs) < USER_QUEUES else []
     qid = _assign_queues(needs)
     r = PEResources()                         # microthreads and tasks: the same for every head
     ut = {n: r.ut(n) for n in ("A.mcast", "B.reduce", "norm.reduce", "norm.bcast", "Q.max", "Q.scale")}
+    q_share = getattr(plan, "q_share", False)
     t = {n: r.task(n) for n in ("A.mcast.done", "B.reduce.done", "B.reduce.step", "norm.reduce.done",
                                 "norm.reduce.step", "norm.bcast.done", "norm.ready", "Q.max", "Q.scale",
-                                "ho.send", "ho.recv", "ho.sdone", "ho.rdone", "load.start")}
+                                "ho.send", "ho.recv", "ho.sdone", "ho.rdone", "load.start")
+         + (("e.send", "e.sdone") if q_share else ())}
     ho_shared = "ho.in" not in qid             # borrow the norm factor's queue (0: none to borrow)
     ho_res = dict(iq=qid["norm.bcast.in"] if ho_shared and n_mc["recv"] else qid.get("ho.in", 0),
                   iq_shared=ho_shared, c_iq=n_mc["c"] if ho_shared else 0, oq_s=qid["ho.send"],
@@ -383,28 +437,65 @@ def head_params(c: Dict[str, LineCollective], x: int, k: int, YH: int, fold: boo
         n_mc=n_mc, n_mc_res=dict(**({"iq": qid["norm.bcast.in"]} if n_mc["recv"] else {}),
                                  ut=ut["norm.bcast"], done=t["norm.bcast.done"]),
         norm=dict(norm_common, is_root=False, ready=t["norm.ready"]),
-        q=dict(iq_max=qid.get("Q.max.in", 0), oq_max=qid.get("Q.max.out", 0),
-               iq_scale=qid.get("Q.scale.in", 0), oq_scale=qid.get("Q.scale.out", 0),
-               ut_max=ut["Q.max"], ut_scale=ut["Q.scale"], t_max=t["Q.max"], t_scale=t["Q.scale"]),
+        q={**dict(iq_max=qid.get("Q.max.in", 0), oq_max=qid.get("Q.max.out", 0),
+                  iq_scale=qid.get("Q.scale.in", 0), oq_scale=qid.get("Q.scale.out", 0),
+                  ut_max=ut["Q.max"], ut_scale=ut["Q.scale"], t_max=t["Q.max"], t_scale=t["Q.scale"]),
+           **(q_share_free(first, last, qid, ut, needs, n_mc) if getattr(plan, "q_share", False) else {})},
         ho_res=ho_res,
         qk=dict(first=first, last=last, c_send=hq["c_out"] if hq["out"] else 0,
                 c_recv=hq["c_fwd"] if hq["fwd"] else 0, c_scale=hs["c"]),
         GDN=gdn_mask(kinds),
         ptag=dict(send=tag_send, c=plan.ptag.color if tag_send else 0, oq=qid.get("ptag.out", 0)),
         load=(MCF.head_role(plan, t["load.start"]) if plan is not None else
-              dict(on=False, c=0, north=False, south=False, t=t["load.start"])))
+              dict(on=False, c=0, north=False, south=False, t=t["load.start"])),
+        **({"Q_SHARE": True} if q_share else {}),
+        **({"e_res": e_res(q_share_free(first, last, qid, ut, needs, n_mc), t)} if q_share else {}))
+
+
+def e_res(free: Dict[str, int], t: Dict[str, int]) -> Dict[str, object]:
+    """The MTP e chain's send role resources (csl/lib/handoff.csl res; csl/mlp/head.csl e_res; docs/integrated-build.md
+    §4.3): the merge input on the queue --head-q-share frees, the send on its free output queue and microthread. Only
+    region 0's heads of a gen/wafer.py --mtp program use them (their hand-off role's e_s_c)."""
+    return dict(iq=free["iq_free"], iq_shared=False, c_iq=0, oq_s=free["oq_free"], oq_r=free["oq_free"],
+                ut=free["ut_free"], t_s=t["e.send"], t_r=t["e.send"], t_sdone=t["e.sdone"], t_rdone=t["e.sdone"])
+
+
+def q_share_free(first: bool, last: bool, qid: Dict[str, int], ut: Dict[str, int], needs, n_mc) -> Dict[str, int]:
+    """--head-q-share (csl/mlp/head.csl Q_SHARE): every head runs the max chain and the scale on the max chain's
+    microthread; a middle head of a quantize group takes the scale on its max input queue (iq_scale = iq_max); a
+    group end (one Q queue) with no free input queue takes its Q word on the norm factor queue (q_nq). Left for
+    another role (the e chain, docs/integrated-build.md §4; 0: none): iq_free, ut_free, and oq_free, the head's
+    first output queue no role takes (7 on most heads)."""
+    mid = not first and not last
+    used_oq = {qid[n] for kind, n in needs if kind == "oq"}
+    oq_free = next((o for o in range(7, 1, -1) if o not in used_oq), 0)
+    out = dict(ut_scale=ut["Q.max"], ut_free=ut["Q.scale"], oq_free=oq_free)
+    if mid:
+        return dict(out, iq_scale=qid["Q.max.in"], iq_free=qid["Q.scale.in"])
+    used_iq = {qid[n] for kind, n in needs if kind == "iq"}
+    spare = next((i for i in range(7, 1, -1) if i not in used_iq), 0)
+    if spare or not n_mc["recv"] or (first and last):
+        return dict(out, iq_free=spare)
+    qname = "Q.scale.in" if first else "Q.max.in"            # the group end's one Q queue -> the norm factor's
+    nq = qid["norm.bcast.in"]
+    return dict(out, q_nq=1, iq_free=qid[qname], **({"iq_scale": nq} if first else {"iq_max": nq}))
 
 
 def corner_params(c: Dict[str, LineCollective], xr: int, YH: int, fold: bool,
-                  norm_common: Dict[str, object]) -> Dict[str, object]:
-    """Parameters of the norm root (csl/mlp/normroot.csl) at offset xr of the head-row lines."""
+                  norm_common: Dict[str, object], loop_tag: Optional[int] = None) -> Dict[str, object]:
+    """Parameters of the norm root (csl/mlp/normroot.csl) at offset xr of the head-row lines. loop_tag: the tag's
+    color to the relay (--loop-tag): the root also takes each group's tag in and sends it on (its queues)."""
     n_rd = c["norm.reduce"].positions[xr].cfg
     n_mc = c["norm.r"].positions[YH].cfg if fold else c["norm.bcast"].positions[xr].cfg
     r = PEResources()
     return dict(
         n_rd=n_rd, n_rd_res=reduce_resources(r, "norm.reduce", acc=n_rd["acc"], fwd=n_rd["fwd"], out=False),
         n_mc=n_mc, n_mc_res=multicast_resources(r, "norm.r" if fold else "norm.bcast", recv=False),
-        norm=dict(norm_common, is_root=True, ready=r.task("norm.ready")))
+        norm=dict(norm_common, is_root=True, ready=r.task("norm.ready"),
+                  **({} if loop_tag is None else dict(lt_iq=r.iq("lt.in"), lt_oq=r.oq("lt.out"), lt_foq=r.oq("lt.fwd"),
+                                                      lt_ut=r.ut("lt"),
+                                                      lt_in=r.task("lt.in"), lt_out=r.task("lt.out"),
+                                                      lt_c=loop_tag))))
 
 
 def slice_plan(W: int, H: int, L: int = 1, reduce: str = "tree", centre: bool = False,
@@ -412,31 +503,50 @@ def slice_plan(W: int, H: int, L: int = 1, reduce: str = "tree", centre: bool = 
                model: CostModel = SIM, P: int = 1, fold: bool = False, split: bool = False,
                gdn: bool = False, kinds: Optional[str] = None, attn_R: int = 8, attn_NR: int = 8,
                attn_kv: str = "fp8", mcfree: bool = False, attn_far: Optional[dict] = None,
-               embed_cells: int = 0, pos_tag: bool = False) -> SlicePlan:
+               embed_cells: int = 0, embed_idle: int = 0, pos_tag: bool = False, yield_decode: bool = False,
+               chunks: int = 1, attn_pipe: bool = False, dsr_diet: bool = False, attn_qkt: bool = False,
+               attn_band_diet: bool = False, mtp_k: Optional[int] = None, embed_rt: bool = False,
+               hq_outer: bool = False, loop_tag: bool = False,
+               q_share: bool = False) -> SlicePlan:
     assert reduce in ("chain", "tree") and W >= 2 and H >= 2 and 1 <= L <= MAX_LAYERS
     assert 1 <= P <= MAX_POSITIONS
     kinds = kinds or "m" * L
     assert len(kinds) == L and set(kinds) <= {"g", "a", "m"}
+    assert mtp_k is None or (mtp_k >= 0 and gdn), "streamed verify (--mtp-k): a GDN region (the tag's band column)"
+    assert not loop_tag or mtp_k is not None, "--loop-tag: a streamed-verify region (--mtp-k)"
+    assert P == 1 or not gdn or mtp_k is not None, \
+        "P-groups in GDN / attention regions: the streamed-verify bands (--mtp-k; docs/dataflow.md §11)"
+    nr_asked = attn_NR
+    if mtp_k and "a" in kinds and attn_far is None:
+        attn_NR = min(attn_NR, NR_SLOT_MTP)
     assert kinds == "m" * L or gdn, "mixer layers need the GDN band (--gdn)"
     if "a" in kinds:
         from gen.region_attn import GROUP_ROWS
         assert H % GROUP_ROWS == 0 and (not centre or (H // 2) % GROUP_ROWS == 0), \
             "attention: whole KV groups of 136 rows (centre roots: on both sides of the head row)"
-        assert not fold, "attention + folded norm: the row end would need a 7th input queue (not supported)"
     if gdn:
         from gen.region_band import BAND_H
         assert not split and H % BAND_H == 0 and (not centre or (H // 2) % BAND_H == 0), \
             "GDN region: whole bands (centre roots: on both sides of the head row)"
-        assert P == 1, "GDN state per layer: band step t = GDN layer t (P = 1)"
+        assert P == 1 or mtp_k is not None, "GDN state per layer: band step t = GDN layer t (P = 1)"
         assert "g" in kinds, "--gdn needs at least one GDN layer (the band programs hold T = GDN layers)"
-        assert not fold, "GDN b/a rows multiply the exact-norm bf16 input (folded norm: not yet)"
     assert W % HEAD_GROUP == 0 and (gdn or H % END_GROUP == 0), "128-groups must tile the heads / row ends"
     if centre:
         assert W % 2 == 0 and H % 2 == 0 and (W // 2) % HEAD_GROUP == 0 and (H // 2) % END_GROUP == 0, \
             "centre roots: no quantization group may straddle the root column / row"
     p = SlicePlan(W, H, L, reduce, centre, None, None, seg_n, P, fold, split, gdn=gdn, kinds=kinds,
                   mlp_rows=END_GROUP * (H // END_GROUP), attn_R=attn_R, attn_NR=attn_NR, attn_kv=attn_kv, mcfree=mcfree,
-                  attn_far=attn_far, embed_cells=embed_cells, pos_tag=pos_tag)
+                  attn_far=attn_far, embed_cells=embed_cells, embed_idle=embed_idle, pos_tag=pos_tag, yield_decode=yield_decode,
+                  chunks=chunks, attn_pipe=attn_pipe, dsr_diet=dsr_diet, attn_qkt=attn_qkt,
+                  attn_band_diet=attn_band_diet, mtp_k=mtp_k, embed_rt=embed_rt, hq_outer=hq_outer,
+                  q_share=q_share)
+    assert not q_share or P == 1, "--head-q-share: P = 1 (the next job's max would not wait for this job's A input)"
+    assert not embed_rt or embed_cells or embed_idle, "--embed-rt: with --embed-cells / --embed-idle"
+    if attn_NR != nr_asked:
+        p.checks["attn_NR"] = dict(asked=nr_asked, used=attn_NR, why="slot-only KV pool with streamed verify "
+                                   f"(mtp_k = {mtp_k}): NR {NR_SLOT_MTP} leaves the cache PEs room for the tag code")
+    assert chunks == 1 or (chunks in (2, 4) and P == 1 and kinds == "m" * L and not (fold or split or gdn)), \
+        "--chunks: the D1 prototype takes MLP-only regions, P = 1, exact norm, unsplit row ends"
     assert not pos_tag or (gdn and "a" in kinds), "the position tag routes from the GDN band area to attention layers"
     assert not embed_cells or mcfree, "the cells' embedding role is for memcpy-free cells (--mcfree)"
     XR, YH, XH, RW, LW, skip = p.XR, p.YH, p.XH, p.RW, p.LW, p.skip_x
@@ -470,8 +580,21 @@ def slice_plan(W: int, H: int, L: int = 1, reduce: str = "tree", centre: bool = 
     else:         # r back along the head row to the heads
         c["norm.bcast"] = row_multicast(RL, reg, 1, "norm.bcast", root=XR, model=model, scope=headrow, skip=skip)
     G, E = Region(0, 0, HEAD_GROUP, 1), Region(0, 0, 1, END_GROUP)
+    # --hq-outer (centre plans): in the west half the chain's root is the group's west end, the end away from the
+    # centre, as it is in the east half; on the same colors (the halves' PEs are disjoint). The max is exact and its
+    # order free, so the codes are the same. The group's centre-side head, which also leads the norm reduce's segment
+    # (two norm inputs), then takes the scale: a queue a folded head that forwards a hand-off merge can borrow
+    # (gen/handoff.py MQ), while the outer end, which ends the chain, keeps an input queue free.
+    reg_hq = copy.deepcopy(reg) if hq_outer else None
     c["HQ.chain"] = row_reduce(G, reg, 1, None, "HQ.chain", root=HEAD_GROUP - 1, scope=headrow)
     c["HQ.scale"] = row_multicast(G, reg, 1, "HQ.scale", root=HEAD_GROUP - 1, scope=headrow)
+    hq_w = None
+    if hq_outer:
+        assert centre, "--hq-outer: a centre plan (the head row's two halves)"
+        hq_w = {"HQ.chain": row_reduce(G, reg_hq, 1, None, "HQ.chain", root=0, scope=headrow),
+                "HQ.scale": row_multicast(G, reg_hq, 1, "HQ.scale", root=0, scope=headrow)}
+        for nm in hq_w:
+            assert hq_w[nm].colors == c[nm].colors, (nm, hq_w[nm].colors, c[nm].colors)
     c["EQ.chain"] = column_reduce(E, reg, 1, None, "EQ.chain", root=END_GROUP - 1, scope=endcol)
     c["EQ.scale"] = column_multicast(E, reg, 1, "EQ.scale", root=END_GROUP - 1, scope=endcol)
     if split or gdn:     # row end (offset 0) <-> helper / band PE (offset 1)
@@ -487,7 +610,7 @@ def slice_plan(W: int, H: int, L: int = 1, reduce: str = "tree", centre: bool = 
         c["LA.up"] = row_multicast(LA, reg, LINK_WORDS_UP, "LA.up", root=NA - 1, scope=alink, skip=thru)
     p.colls = c
     p.checks["verify"] = {k: verify(v) for k, v in c.items()}
-    if any(k in MIXER_KINDS for k in kinds) or os.environ.get("MLP_FORCE_VAR_N"):   # per-layer lengths
+    if any(k in MIXER_KINDS for k in kinds) or os.environ.get("MLP_FORCE_VAR_N") or chunks > 1:   # run-time lengths
         for name in ("A.reduce", "B.mcast") + (("A.mcast",) if gdn else ()):   # (MLP-only: fixed lengths)
             for pos in c[name].positions:
                 if pos is not None:
@@ -502,7 +625,13 @@ def slice_plan(W: int, H: int, L: int = 1, reduce: str = "tree", centre: bool = 
     if mcfree:           # the cells' load stream: heads -> their column on the A.mcast lines (gen/mcfree.py)
         p.load_color = c["A.mcast"].colors[0]
         MCF.check_amc(p)
-    if pos_tag:          # the position tag's route (gen/ptag.py), registered before the band areas and the pools
+    if mtp_k is not None:  # streamed verify: the tag's route to the GDN band column (and the attention band roots)
+        from gen.ptag import PosTag
+        from gen.region_band import BAND_H, n_tag
+        held = tuple(reg["handoff"]) + tuple(reg["handoff.row"])     # the wafer's hand-off lanes
+        p.ptag = PosTag(p, reg, lambda y: bool(n_tag(p.end_index(y) % BAND_H)), held=held, src_root=loop_tag)
+        p.loop_tag = loop_tag
+    elif pos_tag:        # the position tag's route (gen/ptag.py), registered before the band areas and the pools
         from gen.ptag import PosTag
         held = tuple(reg["handoff"]) + tuple(reg["handoff.row"])     # the wafer's hand-off lanes
         p.ptag = PosTag(p, reg, None, held=held)                      # no band-column branch: attention only
@@ -547,6 +676,12 @@ def slice_plan(W: int, H: int, L: int = 1, reduce: str = "tree", centre: bool = 
     # free in a memcpy-free cell
     p.cell_res["embed"] = dict(on=bool(p.embed_cells), ntab=max(1, p.embed_cells), iq=0, oq=0, oq_tok=1, ut=7,
                                t_step=rc.task("cell.embed") if p.embed_cells else 0)
+    if p.embed_cells and p.embed_rt:   # the route table after the records (csl/mlp/cell.csl reads it if present)
+        p.cell_res["embed"].update(nrt=EMBED_NRT, rt_mask=0)
+    if chunks > 1:       # the chunked A side's task
+        p.cell_res["chunk"] = dict(id=rc.task("cell.chunk"))
+    if yield_decode:     # the yielding decode's task: allocated last, the cell's highest local task ID
+        p.cell_res["dec"] = dict(id=rc.task("cell.decode"))
     p.checks["cell_queues"] = rc.table()
 
     def classify(params: List[Optional[Dict[str, object]]]) -> Tuple[List[int], List[Dict[str, object]]]:
@@ -561,9 +696,10 @@ def slice_plan(W: int, H: int, L: int = 1, reduce: str = "tree", centre: bool = 
             idx.append(uniq.index(prm))
         return idx, uniq
 
+    p.hq_w = hq_w                       # --hq-outer: the west half's HQ chain / scale (rooted at the group's west end)
     p.head_cls, p.head_params = classify([None if (x in (XR, XH) or p.in_band(x)) else
-                                          head_params(c, x, p.head_index(x) % HEAD_GROUP, YH, fold, kinds,
-                                                      norm_common, plan=p)
+                                          head_params(dict(c, **hq_w) if hq_w and x < XR else c, x,
+                                                      p.head_index(x) % HEAD_GROUP, YH, fold, kinds, norm_common, plan=p)
                                           for x in range(p.RX)])
 
     def end_params(y: int) -> Dict[str, object]:
@@ -593,7 +729,8 @@ def slice_plan(W: int, H: int, L: int = 1, reduce: str = "tree", centre: bool = 
             b = p.end_index(y) % RA.GROUP_ROWS
             lk.update(amask=sum(1 << l for l, k in enumerate(kinds) if k == "a"), a_fwd=RA.n_fwd(b), a_up=RA.n_up(b),
                       c_adown=c["LA.down"].colors[0], c_aup=c["LA.up"].colors[0],
-                      oq_adown=r.oq("LA.down"), iq_aup=r.iq("LA.up"))
+                      oq_adown=r.oq("LA.down"),   # folded: L.up's queue, shared (rowend.csl)
+                      iq_aup=lk["iq_up"] if fold else r.iq("LA.up"))
         q = dict(iq_max=r.iq("Q.max.in"), oq_max=r.oq("Q.max.out"), iq_scale=r.iq("Q.scale.in"),
                  oq_scale=r.oq("Q.scale.out"), ut_max=r.ut("Q.max"), ut_scale=r.ut("Q.scale"),
                  t_max=r.task("Q.max"), t_scale=r.task("Q.scale"))
@@ -604,7 +741,7 @@ def slice_plan(W: int, H: int, L: int = 1, reduce: str = "tree", centre: bool = 
 
     p.end_cls, p.end_params = classify([None if y == YH else end_params(y) for y in range(H + 1)])
 
-    p.corner_params = corner_params(c, XR, YH, fold, norm_common)
+    p.corner_params = corner_params(c, XR, YH, fold, norm_common, p.ptag.color if p.loop_tag else None)
     if split:
         r = PEResources()
         p.helper_params = dict(link=dict(c_down=c["L.down"].colors[0], c_up=c["L.up"].colors[0],
@@ -616,10 +753,17 @@ def slice_plan(W: int, H: int, L: int = 1, reduce: str = "tree", centre: bool = 
         p.band = Band(XH, [p.cell_y(BAND_H * k) for k in range(H // BAND_H)], kinds.count("g") * P,
                       c["L.down"].colors[0], c["L.up"].colors[0],
                       reserved=tuple(sorted({col for x, y, col, _, name in applied_routes(p)
-                                             if p.in_gdn(x) and name != "ptag"})))
+                                             if p.in_gdn(x) and name != "ptag"})), k=mtp_k, pg=P)
         if p.ptag is not None:
             p.band.foreign.add(p.ptag.relay)
-        p.band.lines("../..", "../../../gdn/region_state.csl", p.RW, H + 1)      # fills its routes + resources
+        p.band.dsr_diet = dsr_diet                                                 # v/z rows: quantize_f16_dsr
+        p.band.lines("../..", state_prog(p), p.RW, H + 1)                        # fills its routes + resources
+        if p.band.ver:       # the tag's band-column color, free on every column PE now that the band exists
+            used: Dict[Tuple[int, int], set] = {}
+            for x, y, col, _, name in applied_routes(p):
+                if name != "ptag":
+                    used.setdefault((x, y), set()).add(col)
+            p.band.tag_c = p.ptag.route_column(used)
     if p.has_attn:       # attention area: region colors routed through it are reserved there, and the
         from gen.region_attn import GROUP_ROWS, AttnArea       # hand-off colors (gen/handoff.py lanes cross it)
         handoff = set(p.colors.get("handoff", ()) + p.colors.get("handoff.row", ()))
@@ -628,7 +772,8 @@ def slice_plan(W: int, H: int, L: int = 1, reduce: str = "tree", centre: bool = 
                           reserved=tuple(sorted(({col for x, y, col, _, _ in applied_routes(p) if p.in_attn(x)} | handoff
                                                  | ({p.ptag.color_b} if p.ptag is not None and p.attn_far is None else set()))
                                                 - set(c["LA.down"].colors + c["LA.up"].colors))), kv=p.attn_kv,
-                          tag_c=p.ptag.color_b if p.ptag is not None else None,
+                          tag_c=p.ptag.color_b if p.ptag is not None else None, smx_pipe=p.attn_pipe,
+                          dsr_diet=p.dsr_diet, qkt=p.attn_qkt, band_diet=p.attn_band_diet, pg=P,
                           **({} if p.attn_far is None else
                              dict(far=p.attn_far["bands"], RH=H + 1, nr_far=p.attn_far.get("nr_far"),
                                   far_reserved=[(n, cs, Region(*rect)) for n, cs, rect in p.attn_far.get("reserved", ())],
@@ -671,7 +816,24 @@ def _attn_held(p: SlicePlan, c) -> List[Tuple[str, Tuple[int, ...], Region]]:
     return out
 
 
+# The embedding's route table per PE with the holder module (csl/lib/embed_holder.csl NRT): 5 words, up to 10
+# routes (gen/embed_cells.py keeps every such PE within it). The layout holds their colors in teardown.
+EMBED_NRT = 5
+
+
 def plan_from_json(d: Dict[str, object]) -> SlicePlan:
+    p = _plan_from_json(d)
+    # what main() sets after slice_plan: the wafer (gen/wafer.py rebuilds the region from its plan.json) must get it
+    # too, or its cells are built without the P >= 2 memory levers and its cache PEs with stamps
+    if d.get("cell_flags"):
+        p.cell_flags = tuple(sorted(d["cell_flags"]))
+    if d.get("lean_cache"):
+        p.attn.lean_cache()
+        p.lean_cache = True
+    return p
+
+
+def _plan_from_json(d: Dict[str, object]) -> SlicePlan:
     return slice_plan(int(d["W"]), int(d["H"]), int(d.get("L", 1)), str(d["reduce"]), bool(d["centre"]),
                       d.get("seg_a"), d.get("seg_b"), int(d.get("seg_n", HEAD_GROUP)),
                       P=int(d.get("P", 1)), fold=bool(d.get("fold", False)), split=bool(d.get("split", False)),
@@ -679,7 +841,14 @@ def plan_from_json(d: Dict[str, object]) -> SlicePlan:
                       attn_R=int(d.get("attn_R", 8)), attn_NR=int(d.get("attn_NR", 8)),
                       attn_kv=str(d.get("attn_kv", "fp8")), attn_far=d.get("attn_far"),
                       mcfree=bool(d.get("mcfree", False)), embed_cells=int(d.get("embed_cells", 0)),
-                      pos_tag=bool(d.get("pos_tag", False)))
+                      embed_idle=int(d.get("embed_idle", 0)), pos_tag=bool(d.get("pos_tag", False)), yield_decode=bool(d.get("yield_decode", False)),
+                      chunks=int(d.get("chunks", 1)), attn_pipe=bool(d.get("attn_pipe", False)),
+                      dsr_diet=bool(d.get("dsr_diet", False)), attn_qkt=bool(d.get("attn_qkt", False)),
+                      attn_band_diet=bool(d.get("attn_band_diet", False)),
+                      mtp_k=None if d.get("mtp_k") is None else int(d["mtp_k"]),
+                      embed_rt=bool(d.get("embed_rt", False)), hq_outer=bool(d.get("hq_outer", False)),
+                      q_share=bool(d.get("q_share", False)),
+                      loop_tag=bool(d.get("loop_tag", False)))
 
 
 # ----------------------------------------------------------------------------
@@ -721,8 +890,9 @@ def applied_routes(p: SlicePlan):
     for x in range(p.RX):
         if x not in (XR, XH) and not p.in_band(x):
             k = p.head_index(x) % HEAD_GROUP
+            hq = p.hq_w if getattr(p, "hq_w", None) and x < XR else c
             for name in ("HQ.chain", "HQ.scale"):
-                for col, rt in c[name].positions[k].routes.items():
+                for col, rt in hq[name].positions[k].routes.items():
                     yield x, YH, col, rt, name
     if "norm.r" in c:
         for y in range(H + 1):
@@ -838,7 +1008,13 @@ def emit_layout(p: SlicePlan) -> str:
     alink_rt = _route_classes("ALINK", _merged(p, ("LA.down", "LA.up"), NA), "o", "XR + o, y") if NA else ([], [])
     rcol_rt = _route_classes("NORMR", _merged(p, ("norm.r",), H + 1) if "norm.r" in c else [{}] * (H + 1),
                              "y", "XR, y")
-    hq_rt = _route_classes("HQ", _merged(p, ("HQ.chain", "HQ.scale"), HEAD_GROUP), "k", "x, YH")
+    hq_per = _merged(p, ("HQ.chain", "HQ.scale"), HEAD_GROUP)
+    if getattr(p, "hq_w", None):          # --hq-outer: the west half's groups at HQ_RT[HEAD_GROUP + k]
+        hq_per = hq_per + [merge_routes(*(p.hq_w[nm].positions[o].routes for nm in ("HQ.chain", "HQ.scale")))
+                           for o in range(HEAD_GROUP)]
+    hq_rt = _route_classes("HQ", hq_per, "k", "x, YH")
+    if getattr(p, "hq_w", None):          # the west half's offset into HQ_RT, an array (the layout walkers resolve lookups)
+        hq_rt[0].append(_arr("HQ_HALF", "u16", [HEAD_GROUP if x < XR else 0 for x in range(p.RX)]))
     eq_rt = _route_classes("EQ", _merged(p, ("EQ.chain", "EQ.scale"), END_GROUP), "k", "XR, y")
 
     prof = getattr(p, "profile", None)               # (B0, NB) of --profile, else None (production)
@@ -910,6 +1086,7 @@ def emit_layout(p: SlicePlan) -> str:
         f"const CELL_BMC = {csl_struct(cell_bmc)};",
         *ard_decl, *brd_decl,
         f"const CELL_RES = {csl_struct(p.cell_res)};",
+        *([f"const RES_EMB_IDLE = {csl_struct(EMB_IDLE_RES)};   // csl/mlp/idle_holder.csl"] if p.embed_idle else []),
         "// PE classes along the head row (index x) and the row-end column (index y); -1 = corner",
         _arr("HEAD_CLS", "i16", p.head_cls),
         _arr("END_CLS", "i16", p.end_cls),
@@ -932,6 +1109,7 @@ def emit_layout(p: SlicePlan) -> str:
         "// gen/wafer.py --handoff replaces this function with its hand-off plan (gen/handoff.py)",
         HO_ROLE_STRUCT,
         HO_ROLE_STUB,
+        *([LT_C_STUB] if p.loop_tag else []),
         "",
         "layout {",
         *(["  @comptime_assert(MEMCPYH2D_DATA_1_ID == @as(i16, @get_int(LC)));",
@@ -950,14 +1128,16 @@ def emit_layout(p: SlicePlan) -> str:
            f"{_tile_fields(p.helper_params)} }});",
            "      } else if (x == XR and y == YH) {"] if p.split else ["      if (x == XR and y == YH) {"]),
         f'        @set_tile_code(x, y, "../../normroot.csl", .{{ .memcpy_params = mp, .NR = NR, .R = R, .L = L, .P = P, '
-        f"{_tile_fields(p.corner_params)}{pf} }});",
+        f"{_tile_fields(p.corner_params)}{pf}{', .LT_C = lt_in(RG), .LT_F = lt_fwd(RG)' if p.loop_tag else ''} }});",
         "      } else if (y == YH) {",
         "        const hc = HEAD_CLS[x];",
-        *tile_chain("hc", p.head_params, "head.csl", "        ", ", .ho = ho_role(RG, x)",
+        *tile_chain("hc", p.head_params, "head.csl", "        ", ", .ho = ho_role(RG, x)"
+                    + (", .DSR_DIET = true" if p.dsr_diet else "") + (", .DBG = true" if getattr(p, "stress", False) else ""),
                     mp="mph" if p.mcfree else "mp"),
         "      } else if (x == XR) {",
         "        const ec = END_CLS[y];",
-        *tile_chain("ec", p.end_params, "rowend.csl", "        "),
+        *tile_chain("ec", p.end_params, "rowend.csl", "        ", (f", .CHUNKS = {p.chunks}" if p.chunks > 1 else "")
+                    + (", .DSR_DIET = true" if p.dsr_diet else "")),
         "      } else {",
         f"        const a_rd = {ard_expr};   // A.reduce role: offset x along the row",
         f"        const b_rd = {brd_expr};   // B.reduce role: offset y along the column",
@@ -969,6 +1149,10 @@ def emit_layout(p: SlicePlan) -> str:
         "          .b_mc_res = CELL_RES.b_mc, .b_rd_res = CELL_RES.b_rd, .arm_task = CELL_RES.arm.id,",
         "          .embed = CELL_RES.embed,",
         "          .STACK_PROBE = STACK_PROBE, .BA_ROW = BA_ROWS[y] == 1" + pf + ",",
+        *(["          .DEC_YIELD = true, .dec_task = CELL_RES.dec.id,"] if p.yield_decode else []),
+        *(["          " + ", ".join(CELL_FLAGS[k] for k in sorted(getattr(p, "cell_flags", ()))) + ","]
+          if getattr(p, "cell_flags", ()) else []),
+        *([f"          .CHUNKS = {p.chunks}, .chunk_task = CELL_RES.chunk.id,"] if p.chunks > 1 else []),
         f"          .GDN = {gdn_mask(p.kinds)},",
         f"          .MIX = {sum(1 << l for l, k in enumerate(p.kinds) if k in MIXER_KINDS)}, "
         f".WTOT = {sum(layer_words(k) for k in p.kinds)} }});",
@@ -1006,7 +1190,7 @@ def emit_layout(p: SlicePlan) -> str:
         *[f"      {ln}" for ln in norm_rt[1]],
         "    }",
         "    if (x != XR and x != XH and (x < BX0 or x >= BX1)) {",
-        "      const k = head_index(x) % HEAD_GROUP;",
+        "      const k = head_index(x) % HEAD_GROUP" + (" + HQ_HALF[x];" if getattr(p, "hq_w", None) else ";"),
         *[f"      {ln}" for ln in hq_rt[1]],
         "    }",
         "  }",
@@ -1030,6 +1214,8 @@ def emit_layout(p: SlicePlan) -> str:
         '  @export_name("stats", [*]u32, true);',
         '  @export_name("f_init", fn()void);',
         '  @export_name("f_run", fn()void);',
+        *(['  @export_name("etab", [*]u32, true);', '  @export_name("erec", [*]u32, true);']
+          if p.embed_idle else []),
         *(band_exports(p) if p.gdn else []),
         "}",
     ]
@@ -1039,22 +1225,34 @@ def emit_layout(p: SlicePlan) -> str:
 def band_tiles(p: SlicePlan) -> List[str]:
     """Band area tiles and their band routes, before any region route that touches the band areas
     (the links): the GDN band area (gen/region_band.py), then the attention area (gen/region_attn.py)."""
-    out = p.band.lines("../..", "../../../gdn/region_state.csl", p.RW, p.H + 1) + [""]
+    out = p.band.lines("../..", state_prog(p), p.RW, p.H + 1, holder_ntab=p.embed_idle,
+                       holder_nrt=EMBED_NRT if p.embed_idle and p.embed_rt else 0) + [""]
     if p.attn is not None:
         out += p.attn.lines("../../../attn", "../../../attn/idle.csl", p.H + 1) + [""]
     return out
 
 
+def state_prog(p: SlicePlan) -> str:
+    """The GDN state PEs' program: the streamed-verify one (state versions, gen/mlp.py --mtp-k) or today's."""
+    return "../../../gdn/region_state_ver.csl" if p.band.ver else "../../../gdn/region_state.csl"
+
+
 def band_exports(p: SlicePlan) -> List[str]:
     """The band programs' host symbols (csl/gdn, csl/attn: every program of a family exports all of
-    its family's symbols; names shared by the two families have the same type)."""
+    its family's symbols; names shared by the two families have the same type). Streamed verify adds the conv
+    rings (cring) and, without attention layers, the tag source head's ctl."""
     from gen.gdn import SYMBOLS
     syms = dict(SYMBOLS)
+    if p.band.ver:                  # right after the GDN family's: a symbol's id (its declaration order) sizes the
+        from gen.region_band import REGION_SYMBOLS      # memcpy tables of the PEs that export it, and the v/z PE
+        syms.update(REGION_SYMBOLS)                     # (cring) has ~700 B of room
     if p.has_attn:
         from gen.attn import EXPORTS
         from gen.kv_pool import EXPORTS as KV_EXPORTS
         for n, t in EXPORTS + KV_EXPORTS:
             assert syms.setdefault(n, t) == t, f"symbol {n}: {syms[n]} vs {t}"
+    if p.band.ver:
+        assert syms.setdefault("ctl", "u32") == "u32", "symbol ctl"    # the tag source head's (no attention: here)
     return [f'  @export_name("{n}", [*]{t}, true);' for n, t in syms.items()]
 
 
@@ -1079,8 +1277,16 @@ def write(p: SlicePlan, out_dir: Path) -> Path:
     (out_dir / "layout.csl").write_text(text)
     info = p.to_json()
     info["predicted_collective_cycles"] = {"sim": predicted_cycles(p, SIM), "cs3": predicted_cycles(p, CS3)}
+    if getattr(p, "band_stress", False):
+        info["band_stress"] = True
+    if getattr(p, "lean_cache", False):
+        info["lean_cache"] = True
+    if getattr(p, "cell_flags", ()):
+        info["cell_flags"] = list(p.cell_flags)
     if getattr(p, "profile", None):
         info["profile"] = list(p.profile)
+    if getattr(p, "stress", False):
+        info["stress"] = True
     (out_dir / "plan.json").write_text(json.dumps(info, indent=1) + "\n")
     return out_dir / "layout.csl"
 
@@ -1123,27 +1329,104 @@ def main():
     ap.add_argument("--centre", action="store_true", help="head row and row-end column in the middle")
     ap.add_argument("--seg-a", type=int)
     ap.add_argument("--seg-b", type=int)
-    ap.add_argument("--profile", help="B0:NB: stamp the stage boundaries of blocks B0 .. B0+NB-1 (csl/lib/prof.csl)")
+    ap.add_argument("--profile", help="B0:NB: stamp the stage boundaries of blocks B0 .. B0+NB-1 (tools/block_profile.py)")
+    ap.add_argument("--embed-idle", type=int, default=0,
+                    help="the GDN band area's idle PEs as embedding holders: tab words each (csl/mlp/idle_holder.csl)")
+    ap.add_argument("--head-q-share", action="store_true",
+                    help="P = 1: the heads' quantize max chain and scale share a microthread and (middle heads of a group) an "
+                         "input queue, rebound causally (csl/mlp/head.csl Q_SHARE): frees one of each per head (plan "
+                         "q.iq_free / q.ut_free); off: programs unchanged")
+    ap.add_argument("--hq-outer", action="store_true",
+                    help="centre plans: the heads' 128-group max chains rooted at the group end away from the centre in both "
+                         "halves (the same codes; a folded region with pipelined hand-offs needs it where a group's "
+                         "centre-side head has no queue for the merge input, gen/handoff.py MQ)")
+    ap.add_argument("--embed-rt", action="store_true",
+                    help="the holders' embedding routes from their tabs (D6: route-table words after the records of "
+                         "every cell / GDN idle holder; the wafer holds their colors in teardown)")
+    ap.add_argument("--embed-cells", type=int, default=0,
+                    help="memcpy-free cells: tab words of the embedding holder role per cell (docs/embedding.md §10)")
     ap.add_argument("--pos-tag", action="store_true",
                     help="the position tag without drafts (gen/ptag.py): attention takes positions from it, so a new "
                          "conversation needs no reload (host/session.py)")
     ap.add_argument("--mcfree", action="store_true",
                     help="memcpy-free cells (production; gen/mcfree.py): weights loaded through the heads, no cell readback")
+    ap.add_argument("--yield-decode", action="store_true",
+                    help="cells decode the next layer's tiles one chunk per task run (docs/dataflow.md §2)")
+    ap.add_argument("--chunks", type=int, default=1,
+                    help="D1 prototype: the A side (gate/up gemv, A reduce, SiLU*mul) in 2 or 4 row chunks (docs/dataflow.md §3)")
+    ap.add_argument("--attn-band-diet", action="store_true",
+                    help="attention band k / v rows: the E8M0 quantizer in power-of-two form, same codes (docs/dataflow.md)")
+    ap.add_argument("--attn-qkt", action="store_true",
+                    help="attention cache PEs: QK over a full chunk's slots, FP8 KV (docs/dataflow.md section 6.3)")
+    ap.add_argument("--dsr-diet", action="store_true",
+                    help="heads / row ends: vector chains with explicit DSRs, same results (docs/dataflow.md §10)")
+    ap.add_argument("--attn-pipe", action="store_true",
+                    help="attention softmax PEs round and form p per chunk (exact; docs/dataflow.md §6)")
+    ap.add_argument("--loop-tag", action="store_true",
+                    help="streamed verify in the closed loop (docs/pipeline.md §7.2): the norm root takes each group's "
+                         "tag from the wafer's tag route and sends it to the bands (no host-written ctl); off: unchanged")
+    ap.add_argument("--mtp-k", type=int, default=None,
+                    help="streamed MTP verify: drafts in flight k (GDN state versions k + 1, conv rings k + 3, positions "
+                         "from the routed tag; 0: plain decode on that path; docs/mtp.md §7)")
+    ap.add_argument("--cell-nbuf1", action="store_true",
+                    help="cells at P >= 2: one partials buffer per side (-320 B; docs/dataflow.md §11); off: unchanged")
+    ap.add_argument("--cell-share-tiles", action="store_true",
+                    help="cells: the gate/up and down tiles in one buffer (-1,024 B; docs/dataflow.md §11); off: unchanged")
+    ap.add_argument("--cell-diet", action="store_true",
+                    help="cells at P >= 2: job position / block from the job index (code size; docs/dataflow.md §11); off: unchanged")
+    ap.add_argument("--cell-lean-load", action="store_true",
+                    help="memcpy-free cells: the load's last step arms the first pass (no arm task, no armed flag) and "
+                         "the trailing words of the load's last round land in acc_a (no load_junk word); off: programs "
+                         "unchanged (csl/mlp/cell.csl LEAN_LOAD)")
+    ap.add_argument("--lean-cache", action="store_true",
+                    help="KV cache PEs without per-step timestamps (cache_kv.csl STAMPS = false: ~260 B of SRAM, so P-groups "
+                         "fit at full size; tests then have no pool cycle breakdown; docs/dataflow.md §11); off: unchanged")
+    ap.add_argument("--band-stress", action="store_true",
+                    help="tests (with --mtp-k): run-time delay points in the GDN and attention band programs, the KV "
+                         "pool PEs, the row ends' mixer jobs and the tag's source head (tests/test_region_gdn.py --band-stress; docs/dataflow.md §11); "
+                         "off: programs unchanged")
     ap.add_argument("--out", help="output dir (default csl/mlp/build/<tag>)")
     ap.add_argument("--compile", action="store_true")
+    ap.add_argument("--stress", action="store_true",
+                    help="tests: run-time debug delays in the heads (csl/mlp/head.csl DBG; gen/wafer.py --pipeline "
+                         "then also gives the corner its token delay); off: programs unchanged")
     ap.add_argument("--fabric", help='fabric dims for --compile, e.g. "762,1172" (CS-3)')
     ap.add_argument("--channels", type=int, default=1, help="memcpy channels for --compile (simulator speed)")
     ap.add_argument("--sdk", default=str(Path.home() / "cerebras/sdk/2.10.1"))
     a = ap.parse_args()
     p = slice_plan(a.W, a.H, len(a.gdn) if a.gdn else a.layers, a.reduce, a.centre, a.seg_a, a.seg_b,
                    P=a.positions, fold=a.fold, split=a.split, gdn=bool(a.gdn), kinds=a.gdn,
-                   attn_R=a.attn_R, attn_NR=a.attn_NR, attn_kv=a.attn_kv, mcfree=a.mcfree,
-                   pos_tag=a.pos_tag)
+                   attn_R=a.attn_R, attn_NR=a.attn_NR, attn_kv=a.attn_kv, mcfree=a.mcfree, embed_cells=a.embed_cells,
+                   embed_idle=a.embed_idle, pos_tag=a.pos_tag, yield_decode=a.yield_decode, chunks=a.chunks, attn_pipe=a.attn_pipe,
+                   dsr_diet=a.dsr_diet, attn_qkt=a.attn_qkt, attn_band_diet=a.attn_band_diet, embed_rt=a.embed_rt,
+                   hq_outer=a.hq_outer, q_share=a.head_q_share,
+                   mtp_k=a.mtp_k, loop_tag=a.loop_tag)
+    cell_flags = {k for k, on in (("diet", a.cell_diet), ("nbuf1", a.cell_nbuf1), ("share", a.cell_share_tiles),
+                                  ("lean", a.cell_lean_load)) if on}
+    assert not a.cell_lean_load or a.mcfree, "--cell-lean-load: memcpy-free cells (--mcfree)"
+    if cell_flags:                  # cell memory levers at P >= 2 (csl/mlp/cell.csl; off: programs unchanged)
+        p.cell_flags = tuple(sorted(cell_flags))
+    if a.lean_cache:
+        assert p.attn is not None, "--lean-cache: a region with attention layers"
+        p.attn.lean_cache()
+        p.lean_cache = True
+    if a.band_stress:               # tests: delay points in the band, row-end and tag-source programs (off: unchanged)
+        assert p.band is not None and p.band.ver, "--band-stress: a GDN region with --mtp-k"
+        p.band_stress = True
+        p.band.stress()
+        if p.attn is not None:
+            p.attn.stress()
+        for prm in p.end_params:
+            prm["DBG"] = True
+        for prm in p.head_params:
+            prm["TAG_DLY"] = True
     if a.profile:
         assert not a.mcfree, "--profile reads the cells' stamps: a memcpy (debug) build"
         b0, nb = (int(v) for v in a.profile.split(":"))
         assert 0 <= b0 and nb >= 1 and b0 + nb <= p.L and p.P == 1, "profile: blocks of the plan, P = 1"
         p.profile = (b0, nb)
+    if a.stress:
+        p.stress = True
     out = Path(a.out) if a.out else PE_DIR / "build" / p.tag
     layout = write(p, out.resolve())
     msg = dict(layout=str(layout.relative_to(ROOT)), lines=layout.read_text().count("\n"),

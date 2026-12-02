@@ -1,5 +1,7 @@
 # Maximizing the on-chip context (design note)
 
+> **rc3.** This note was written for the previous release, rc2: where it says "the release", it means rc2, which did not have the larger-context floorplan. rc3 builds the v3p-final-b16-trim placement with 44,352 positions: see [architecture](architecture.md#1-the-wafer-map).
+
 **Status.** This note is the context-maximization study: how much KV cache one CS-3 can hold with all inference on
 the wafer (vocabulary head, embedding and every layer; nothing on the host, no second system), using only lossless
 compression. Most of it is **not part of the rc2 release**: floorplan v3, the far KV pools in strips between the

@@ -1,0 +1,9 @@
+{
+  "name": "list_planets",
+  "source": "tools/make_workload.py: a list (chat_template.jinja, enable_thinking false; tokenizer.json)",
+  "messages": [{"role": "user", "content": "List the planets of the solar system in order from the Sun, one per line, each followed by a short fact."}],
+  "template_flags": {"enable_thinking": false, "preserve_thinking": true, "add_generation_prompt": true},
+  "rendered_prompt": "<|im_start|>user\nList the planets of the solar system in order from the Sun, one per line, each followed by a short fact.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+  "prompt_ids": [248045, 846, 198, 826, 279, 31784, 314, 279, 12570, 1785, 303, 1906, 494, 279, 7806, 11, 799, 791, 1500, 11, 1754, 7854, 539, 264, 2716, 2029, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271],
+  "max_new_tokens": 160
+}

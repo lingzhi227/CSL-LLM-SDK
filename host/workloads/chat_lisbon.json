@@ -1,0 +1,9 @@
+{
+  "name": "chat_lisbon",
+  "source": "tools/make_workload.py: two-turn chat (the first assistant turn is fixed text) (chat_template.jinja, enable_thinking false; tokenizer.json)",
+  "messages": [{"role": "user", "content": "Hi! I'm spending a weekend in Lisbon. Which neighbourhood should I not miss?"}, {"role": "assistant", "content": "Alfama is the one to see: it is the oldest district, with narrow streets, viewpoints over the river and fado music in the evenings."}, {"role": "user", "content": "Sounds great. What should I eat while I'm there? Keep it short."}],
+  "template_flags": {"enable_thinking": false, "preserve_thinking": true, "add_generation_prompt": true},
+  "rendered_prompt": "<|im_start|>user\nHi! I'm spending a weekend in Lisbon. Which neighbourhood should I not miss?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nAlfama is the one to see: it is the oldest district, with narrow streets, viewpoints over the river and fado music in the evenings.<|im_end|>\n<|im_start|>user\nSounds great. What should I eat while I'm there? Keep it short.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+  "prompt_ids": [248045, 846, 198, 12675, 0, 353, 2688, 9862, 264, 8729, 303, 77916, 13, 15451, 38041, 1220, 353, 524, 3016, 30, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271, 2033, 69, 2933, 369, 279, 799, 310, 1436, 25, 424, 369, 279, 22778, 9014, 11, 440, 14590, 13959, 11, 86718, 888, 279, 14367, 321, 281, 2055, 4477, 303, 279, 56848, 13, 248046, 198, 248045, 846, 198, 56102, 2172, 13, 3437, 1220, 353, 7923, 1345, 353, 2688, 1017, 30, 13262, 424, 2716, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271],
+  "max_new_tokens": 120
+}

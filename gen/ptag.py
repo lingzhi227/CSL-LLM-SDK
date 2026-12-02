@@ -42,27 +42,31 @@ PREFER_A = (12,)
 PREFER_A2 = (9,)          # the GDN band area has, beyond its column collectives, only colors of its state-block
                           # internals (norm_row, norm_col) left on the band column
 PREFER_B = (13, 17)
-AVOID_HEAD = (9, 13)      # kept off the source head's hop: the colors that embedding records held in the cells
-                          # would use through the heads (not built in this release; the plan keeps the choice)
+AVOID_HEAD = (9, 13)      # the embedding's links through the heads and its lane into every region-0 head
+                          # (gen/embed_cells.py): not on the source head's hop
 
 
 class PosTag:
-    def __init__(self, plan, reg: ColorRegistry, consumer_row: Callable[[int], bool], held: Iterable[int] = ()):
+    def __init__(self, plan, reg: ColorRegistry, consumer_row: Callable[[int], bool], held: Iterable[int] = (),
+                 src_root: bool = False):
         """plan: the region plan (gen/mlp.SlicePlan with a GDN band; its own collectives allocated in reg);
         consumer_row(y): the GDN band PE at (XB, y) receives the tag (None: no band-column branch, the tag goes
-        to the attention band only, pos_tag); held: colors kept free for the wafer."""
+        to the attention band only, pos_tag); held: colors kept free for the wafer. src_root (the closed loop's
+        tag, gen/mlp.py --loop-tag): the norm root at the corner (XR, YH) sends it (csl/mlp/normroot.csl LT: each
+        group's tag arrives over the wafer's tag route, docs/pipeline.md §7.2), not the head next to it."""
         XR, YH, XB, H = plan.XR, plan.YH, plan.XH, plan.H
         self.XA = plan.XA if plan.has_attn else None
         self.attn_roots: List[int] = []
         assert XR >= 1 and XB == XR + 1, "the tag route needs a head west of the corner and the band column east of it"
-        self.x_src, self.y_src, self.XB = XR - 1, YH, XB
+        self.x_src, self.y_src, self.XB = (XR if src_root else XR - 1), YH, XB
+        self.src_root = src_root
         rows = [] if consumer_row is None else [y for y in range(H + 1) if y != YH and consumer_row(y)]
         north, south = [y for y in rows if y < YH], [y for y in rows if y > YH]
         assert north or south or (consumer_row is None and plan.has_attn), "no PE receives the tag"
         lo, hi = (min(north) if north else YH), (max(south) if south else YH)
         self.north, self.south, self.lo, self.hi = north, south, lo, hi
         self.no = no = set(MEMCPY_COLORS) | set(held)
-        self.rects_a = [(XR - 1, YH, XB - XR + 2, 1)]
+        self.rects_a = [(XR, YH, XB - XR + 1, 1)] if src_root else [(XR - 1, YH, XB - XR + 2, 1)]
         self.color = self._pick(reg, PREFER_A, no | set(AVOID_HEAD), self.rects_a, "ptag")
         self.holds = [("ptag", self.color, self.rects_a)]
         self.color_a2 = None
@@ -75,9 +79,10 @@ class PosTag:
         self.consumers: Set[PE] = {(XB, y) for y in rows}
         self.relay = (XB, YH)
         c = self.color
-        self.routes: Dict[PE, Dict[int, Route]] = {(XR - 1, YH): {c: Route("RAMP", ("EAST",))},
-                                                   (XR, YH): {c: Route("WEST", ("EAST",))},
-                                                   (XB, YH): {c: Route("WEST", ("RAMP",))}}
+        self.routes: Dict[PE, Dict[int, Route]] = (
+            {(XR, YH): {c: Route("RAMP", ("EAST",))}, (XB, YH): {c: Route("WEST", ("RAMP",))}} if src_root else
+            {(XR - 1, YH): {c: Route("RAMP", ("EAST",))}, (XR, YH): {c: Route("WEST", ("EAST",))},
+             (XB, YH): {c: Route("WEST", ("RAMP",))}})
 
     def route_column(self, used: Dict[PE, Set[int]]) -> int:
         """The band column's color A2 (the first of PREFER_A2, then any, free on every PE of the column after the

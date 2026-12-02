@@ -1,7 +1,7 @@
 {
  "passed": true,
  "counts": {
-  "passed": 11,
+  "passed": 14,
   "failed": 0,
   "skipped": 1
  },
@@ -9,7 +9,7 @@
   {
    "check": "protocol_round_trip",
    "status": "passed",
-   "seconds": 0.019,
+   "seconds": 0.013,
    "round_trips": 600,
    "rejected_malformed": 5
   },
@@ -47,7 +47,7 @@
   {
    "check": "scheduler_concurrent",
    "status": "passed",
-   "seconds": 0.205,
+   "seconds": 0.204,
    "requests": 5,
    "slots": 2,
    "overlapping_pairs": 3,
@@ -72,7 +72,7 @@
   {
    "check": "scheduler_limits",
    "status": "passed",
-   "seconds": 0.611,
+   "seconds": 0.589,
    "max_tokens_text": "Alpha beta gamma delta epsilon",
    "stop_text": "Alpha beta ",
    "cancelled_after_tokens": 1
@@ -80,7 +80,7 @@
   {
    "check": "scheduler_multi_turn",
    "status": "passed",
-   "seconds": 0.354,
+   "seconds": 0.339,
    "turn1_prompt": 18,
    "turn1_prefilled": 18,
    "turn2_prompt": 42,
@@ -92,7 +92,7 @@
   {
    "check": "device_park_resume",
    "status": "passed",
-   "seconds": 0.016,
+   "seconds": 0.003,
    "ok": true,
    "errors": 1,
    "last_error": "slot 1: PROMPT at position 3, slot is at 14"
@@ -100,7 +100,7 @@
   {
    "check": "reference_adapter_stub",
    "status": "passed",
-   "seconds": 0.124,
+   "seconds": 0.11,
    "turn1_prompt": 28,
    "turn1_forward_calls": 30,
    "turn1_text": "Sunlight war",
@@ -112,8 +112,8 @@
   {
    "check": "http_end_to_end",
    "status": "passed",
-   "seconds": 0.444,
-   "port": 36377,
+   "seconds": 0.163,
+   "port": 38723,
    "streams": [
     {
      "events": 14,
@@ -134,6 +134,87 @@
     400,
     400,
     404
+   ]
+  },
+  {
+   "check": "conversation_reset_mock",
+   "status": "passed",
+   "seconds": 0.22,
+   "reset": {
+    "object": "conversation.reset",
+    "status": "cleared",
+    "context": {
+     "used": 0,
+     "max": 131072,
+     "left": 131072
+    },
+    "waited_s": 0.0,
+    "server": {
+     "device": "mock",
+     "idle_release_s": null,
+     "hold_left_s": null
+    }
+   }
+  },
+  {
+   "check": "client_stats_table",
+   "status": "passed",
+   "seconds": 0.002,
+   "fresh": [
+    "                    INPUT   OUTPUT   TOTAL",
+    "Tokens                 31      120     151",
+    "Inference time (s)   0.08     0.23    0.31",
+    "Speed (t/s)           373      520     484",
+    "Round trip time: 0.45 s",
+    "Context: 150 of 18,496 positions used, 18,346 left"
+   ],
+   "resident_mtp": [
+    "                     INPUT                  OUTPUT    TOTAL",
+    "Tokens               6,406 (5,120 cached)    3,929   10,335",
+    "Inference time (s)    0.10                    1.87     1.96",
+    "Speed (t/s)         66,938                   2,104    5,266",
+    "Round trip time: 2.21 s",
+    "MTP: E 2.67 tokens per verify pass",
+    "Context: 10,334 of 44,032 positions used, 33,698 left",
+    "CS-3 hold: 25 min left"
+   ],
+   "host_clock": [
+    "                                INPUT               OUTPUT   TOTAL",
+    "Tokens                            140 (40 cached)      100     240",
+    "Inference time (s, host clock)   0.40                 1.90    2.30",
+    "Speed (t/s, host clock)           350                   52     104",
+    "Round trip time: 2.50 s",
+    "Context: 239 of 4,096 positions used, 3,857 left"
+   ],
+   "client_clock": [
+    "                                  INPUT   OUTPUT   TOTAL",
+    "Tokens                               20       11      31",
+    "Inference time (s, client clock)   0.50     1.00    1.50",
+    "Speed (t/s, client clock)            40       10      21",
+    "Round trip time: 1.50 s"
+   ],
+   "mtp_field": 2.667
+  },
+  {
+   "check": "client_stats_end_to_end",
+   "status": "passed",
+   "seconds": 0.179,
+   "table_turn2": [
+    "                    INPUT               OUTPUT   TOTAL",
+    "Tokens                 43 (24 cached)        6      49",
+    "Inference time (s)   0.04                 0.01    0.04",
+    "Speed (t/s)         1,194                  529   1,089",
+    "Round trip time: 0.00 s",
+    "Context: 48 of 18,496 positions used, 18,448 left"
+   ],
+   "compact_turn2": "[wafer 529.3 tok/s | first token 0.00 s (prefill 19 tok, 0.04 s, 24 resident) | 6 tokens | context 48 / 18,496, 18,448 left]",
+   "host_clock_turn2": [
+    "                                INPUT               OUTPUT   TOTAL",
+    "Tokens                             43 (24 cached)        6      49",
+    "Inference time (s, host clock)   0.01                 0.00    0.01",
+    "Speed (t/s, host clock)         5,375                1,288   4,083",
+    "Round trip time: 0.01 s",
+    "Context: 48 of 131,072 positions used, 131,024 left"
    ]
   },
   {

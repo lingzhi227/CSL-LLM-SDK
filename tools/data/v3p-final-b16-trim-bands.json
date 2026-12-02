@@ -1,0 +1,1603 @@
+{
+ "placement": "v3p-final-b16-trim",
+ "doc": "production v3 target: strips 20 / 44 / 16, cell holders, MTP region as built; top bands 10 rows x 20 strips, middle 11 rows x 20 / 19, bottom 8 rows x 37; the ~7k whole embedding PEs east of the top bands and below the MTP region; option: the trimmed bands' strips hold embedding records; the MTP lanes reserved (planned)",
+ "nr_far": 132,
+ "nr_slot": 136,
+ "band_rows": 10,
+ "reserved_routes": [
+  {
+   "name": "hand-off 1 -> 2 (vertical lanes)",
+   "rect": {
+    "name": "ho12",
+    "x": 349,
+    "y": 565,
+    "w": 348,
+    "h": 44,
+    "note": ""
+   },
+   "color": 17,
+   "built": true,
+   "note": "320 lanes down region 1 / 2's head columns x 349 .. 508, 537 .. 696 through the whole middle strip (14,036 PEs)"
+  },
+  {
+   "name": "region 3 -> lm_head lane",
+   "rect": {
+    "name": "ho3h-row",
+    "x": 298,
+    "y": 608,
+    "w": 399,
+    "h": 1,
+    "note": ""
+   },
+   "color": 9,
+   "built": true,
+   "note": "along the middle strip's last row y 608 east to the head"
+  },
+  {
+   "name": "region 3 -> lm_head lane (column)",
+   "rect": {
+    "name": "ho3h-col",
+    "x": 537,
+    "y": 565,
+    "w": 1,
+    "h": 44,
+    "note": ""
+   },
+   "color": 16,
+   "built": true,
+   "note": "up x 537 through the middle strip"
+  },
+  {
+   "name": "MTP y -> lm_head (planned)",
+   "rect": {
+    "name": "mtp-out",
+    "x": 519,
+    "y": 565,
+    "w": 178,
+    "h": 20,
+    "note": ""
+   },
+   "color": null,
+   "built": false,
+   "note": "from the MTP heads (y 565) east to the lm_head's column heads (697.., 583): one color along rows 565 .. 584, x 519 .. 696 (docs/mtp.md \u00a76.7 item 3)"
+  },
+  {
+   "name": "token / embedding row -> MTP row ends (planned)",
+   "rect": {
+    "name": "mtp-in",
+    "x": 509,
+    "y": 565,
+    "w": 1,
+    "h": 40,
+    "note": ""
+   },
+   "color": null,
+   "built": false,
+   "note": "the MTP's inputs e and n reach its row-end column x 509 (docs/mtp.md \u00a76.7 item 2)"
+  },
+  {
+   "name": "e chain: region 0 head row W -> E (planned)",
+   "rect": {
+    "name": "e-chain",
+    "x": 0,
+    "y": 292,
+    "w": 347,
+    "h": 1,
+    "note": ""
+   },
+   "color": 11,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "e chain: region 0 head row W -> E (planned)",
+   "rect": {
+    "name": "e-chain",
+    "x": 0,
+    "y": 292,
+    "w": 347,
+    "h": 1,
+    "note": ""
+   },
+   "color": 14,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "e lane: region 0 east end -> the relay (planned)",
+   "rect": {
+    "name": "e-exit",
+    "x": 347,
+    "y": 292,
+    "w": 2,
+    "h": 1,
+    "note": ""
+   },
+   "color": 17,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "e lane: down the gap column to the relay (planned)",
+   "rect": {
+    "name": "e-gap",
+    "x": 348,
+    "y": 293,
+    "w": 1,
+    "h": 272,
+    "note": ""
+   },
+   "color": 17,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "e lane: the relay -> east along the top regions' last row (planned)",
+   "rect": {
+    "name": "e-row",
+    "x": 348,
+    "y": 564,
+    "w": 163,
+    "h": 1,
+    "note": ""
+   },
+   "color": 9,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "e lane: into the MTP e port from the east (planned)",
+   "rect": {
+    "name": "e-in",
+    "x": 510,
+    "y": 565,
+    "w": 1,
+    "h": 1,
+    "note": ""
+   },
+   "color": 9,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "y chain: MTP head row (planned)",
+   "rect": {
+    "name": "y-chain",
+    "x": 189,
+    "y": 565,
+    "w": 320,
+    "h": 1,
+    "note": ""
+   },
+   "color": 7,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "y chain: MTP head row (planned)",
+   "rect": {
+    "name": "y-chain",
+    "x": 189,
+    "y": 565,
+    "w": 320,
+    "h": 1,
+    "note": ""
+   },
+   "color": 11,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "y lane: from the lowest MTP head north (planned)",
+   "rect": {
+    "name": "y-up",
+    "x": 189,
+    "y": 563,
+    "w": 1,
+    "h": 3,
+    "note": ""
+   },
+   "color": 9,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "y lane: east to the vocabulary head's east column (planned)",
+   "rect": {
+    "name": "y-row",
+    "x": 190,
+    "y": 563,
+    "w": 565,
+    "h": 1,
+    "note": ""
+   },
+   "color": 9,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "y lane: south into the head row's highest column (planned)",
+   "rect": {
+    "name": "y-down",
+    "x": 754,
+    "y": 564,
+    "w": 1,
+    "h": 19,
+    "note": ""
+   },
+   "color": 9,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "g chain: vocabulary head row (planned)",
+   "rect": {
+    "name": "g-chain",
+    "x": 697,
+    "y": 583,
+    "w": 58,
+    "h": 1,
+    "note": ""
+   },
+   "color": 2,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "g chain: vocabulary head row (planned)",
+   "rect": {
+    "name": "g-chain",
+    "x": 697,
+    "y": 583,
+    "w": 58,
+    "h": 1,
+    "note": ""
+   },
+   "color": 3,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "g lane: vocabulary head -> MTP g port (planned)",
+   "rect": {
+    "name": "g-col",
+    "x": 697,
+    "y": 584,
+    "w": 1,
+    "h": 21,
+    "note": ""
+   },
+   "color": 6,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "g lane: into the MTP g port from the east (planned)",
+   "rect": {
+    "name": "g-row",
+    "x": 510,
+    "y": 604,
+    "w": 187,
+    "h": 1,
+    "note": ""
+   },
+   "color": 6,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "tag: corner -> south along the corner column (planned)",
+   "rect": {
+    "name": "t-col",
+    "x": 725,
+    "y": 584,
+    "w": 1,
+    "h": 15,
+    "note": ""
+   },
+   "color": 15,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "tag: west along y 598 (planned)",
+   "rect": {
+    "name": "t-row",
+    "x": 510,
+    "y": 598,
+    "w": 215,
+    "h": 1,
+    "note": ""
+   },
+   "color": 15,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "tag: north along x 510, into the MTP norm root from the east (planned)",
+   "rect": {
+    "name": "t-up",
+    "x": 510,
+    "y": 565,
+    "w": 1,
+    "h": 33,
+    "note": ""
+   },
+   "color": 15,
+   "built": false,
+   "note": ""
+  },
+  {
+   "name": "embedding west-slice crossing (held for it)",
+   "rect": {
+    "name": "emb-xband",
+    "x": 8,
+    "y": 565,
+    "w": 152,
+    "h": 44,
+    "note": ""
+   },
+   "color": 8,
+   "built": false,
+   "note": "the links of the embedding's west slices through the middle-strip KV bands (docs/embedding.md \u00a710.2): the far pools keep 8, 12, 13, 16, 17 free in this box and the embedding takes its crossing colors from them (docs/kv-pages.md \u00a78)"
+  },
+  {
+   "name": "embedding west-slice crossing (held for it)",
+   "rect": {
+    "name": "emb-xband",
+    "x": 8,
+    "y": 565,
+    "w": 152,
+    "h": 44,
+    "note": ""
+   },
+   "color": 12,
+   "built": false,
+   "note": "the links of the embedding's west slices through the middle-strip KV bands (docs/embedding.md \u00a710.2): the far pools keep 8, 12, 13, 16, 17 free in this box and the embedding takes its crossing colors from them (docs/kv-pages.md \u00a78)"
+  },
+  {
+   "name": "embedding west-slice crossing (held for it)",
+   "rect": {
+    "name": "emb-xband",
+    "x": 8,
+    "y": 565,
+    "w": 152,
+    "h": 44,
+    "note": ""
+   },
+   "color": 13,
+   "built": false,
+   "note": "the links of the embedding's west slices through the middle-strip KV bands (docs/embedding.md \u00a710.2): the far pools keep 8, 12, 13, 16, 17 free in this box and the embedding takes its crossing colors from them (docs/kv-pages.md \u00a78)"
+  },
+  {
+   "name": "embedding west-slice crossing (held for it)",
+   "rect": {
+    "name": "emb-xband",
+    "x": 8,
+    "y": 565,
+    "w": 152,
+    "h": 44,
+    "note": ""
+   },
+   "color": 16,
+   "built": false,
+   "note": "the links of the embedding's west slices through the middle-strip KV bands (docs/embedding.md \u00a710.2): the far pools keep 8, 12, 13, 16, 17 free in this box and the embedding takes its crossing colors from them (docs/kv-pages.md \u00a78)"
+  },
+  {
+   "name": "embedding west-slice crossing (held for it)",
+   "rect": {
+    "name": "emb-xband",
+    "x": 8,
+    "y": 565,
+    "w": 152,
+    "h": 44,
+    "note": ""
+   },
+   "color": 17,
+   "built": false,
+   "note": "the links of the embedding's west slices through the middle-strip KV bands (docs/embedding.md \u00a710.2): the far pools keep 8, 12, 13, 16, 17 free in this box and the embedding takes its crossing colors from them (docs/kv-pages.md \u00a78)"
+  }
+ ],
+ "groups": [
+  {
+   "group": "r0g0",
+   "anchor": [
+    178,
+    76
+   ],
+   "slot_pages": 136,
+   "band_pages": 200,
+   "nr": 132,
+   "positions": 44352,
+   "max_hops": 246,
+   "band": {
+    "group": "r0g0",
+    "region": 0,
+    "kv_group": 0,
+    "y0": 0,
+    "Gy": 10,
+    "strip0": 179,
+    "x0": [
+     8,
+     17,
+     26,
+     35,
+     44,
+     53,
+     62,
+     71,
+     80,
+     89,
+     98,
+     107,
+     116,
+     125,
+     134,
+     143,
+     152,
+     161,
+     170,
+     179
+    ],
+    "west": [
+     170,
+     161,
+     152,
+     143,
+     134,
+     125,
+     116,
+     107,
+     98,
+     89,
+     80,
+     71,
+     62,
+     53,
+     44,
+     35,
+     26,
+     17,
+     8
+    ],
+    "east": [],
+    "pages": 200,
+    "rect": {
+     "name": "band r0g0",
+     "x": 8,
+     "y": 0,
+     "w": 180,
+     "h": 10,
+     "note": ""
+    }
+   }
+  },
+  {
+   "group": "r0g1",
+   "anchor": [
+    178,
+    212
+   ],
+   "slot_pages": 136,
+   "band_pages": 200,
+   "nr": 132,
+   "positions": 44352,
+   "max_hops": 372,
+   "band": {
+    "group": "r0g1",
+    "region": 0,
+    "kv_group": 1,
+    "y0": 10,
+    "Gy": 10,
+    "strip0": 179,
+    "x0": [
+     8,
+     17,
+     26,
+     35,
+     44,
+     53,
+     62,
+     71,
+     80,
+     89,
+     98,
+     107,
+     116,
+     125,
+     134,
+     143,
+     152,
+     161,
+     170,
+     179
+    ],
+    "west": [
+     170,
+     161,
+     152,
+     143,
+     134,
+     125,
+     116,
+     107,
+     98,
+     89,
+     80,
+     71,
+     62,
+     53,
+     44,
+     35,
+     26,
+     17,
+     8
+    ],
+    "east": [],
+    "pages": 200,
+    "rect": {
+     "name": "band r0g1",
+     "x": 8,
+     "y": 10,
+     "w": 180,
+     "h": 10,
+     "note": ""
+    }
+   }
+  },
+  {
+   "group": "r0g2",
+   "anchor": [
+    178,
+    349
+   ],
+   "slot_pages": 136,
+   "band_pages": 209,
+   "nr": 132,
+   "positions": 45540,
+   "max_hops": 387,
+   "band": {
+    "group": "r0g2",
+    "region": 0,
+    "kv_group": 2,
+    "y0": 565,
+    "Gy": 11,
+    "strip0": 179,
+    "x0": [
+     17,
+     26,
+     35,
+     44,
+     53,
+     62,
+     71,
+     80,
+     89,
+     98,
+     107,
+     116,
+     125,
+     134,
+     143,
+     152,
+     161,
+     170,
+     179
+    ],
+    "west": [
+     170,
+     161,
+     152,
+     143,
+     134,
+     125,
+     116,
+     107,
+     98,
+     89,
+     80,
+     71,
+     62,
+     53,
+     44,
+     35,
+     26,
+     17
+    ],
+    "east": [],
+    "pages": 209,
+    "rect": {
+     "name": "band r0g2",
+     "x": 17,
+     "y": 565,
+     "w": 171,
+     "h": 11,
+     "note": ""
+    }
+   }
+  },
+  {
+   "group": "r0g3",
+   "anchor": [
+    178,
+    485
+   ],
+   "slot_pages": 136,
+   "band_pages": 209,
+   "nr": 132,
+   "positions": 45540,
+   "max_hops": 262,
+   "band": {
+    "group": "r0g3",
+    "region": 0,
+    "kv_group": 3,
+    "y0": 576,
+    "Gy": 11,
+    "strip0": 179,
+    "x0": [
+     17,
+     26,
+     35,
+     44,
+     53,
+     62,
+     71,
+     80,
+     89,
+     98,
+     107,
+     116,
+     125,
+     134,
+     143,
+     152,
+     161,
+     170,
+     179
+    ],
+    "west": [
+     170,
+     161,
+     152,
+     143,
+     134,
+     125,
+     116,
+     107,
+     98,
+     89,
+     80,
+     71,
+     62,
+     53,
+     44,
+     35,
+     26,
+     17
+    ],
+    "east": [],
+    "pages": 209,
+    "rect": {
+     "name": "band r0g3",
+     "x": 17,
+     "y": 576,
+     "w": 171,
+     "h": 11,
+     "note": ""
+    }
+   }
+  },
+  {
+   "group": "r1g0",
+   "anchor": [
+    527,
+    76
+   ],
+   "slot_pages": 136,
+   "band_pages": 200,
+   "nr": 132,
+   "positions": 44352,
+   "max_hops": 246,
+   "band": {
+    "group": "r1g0",
+    "region": 1,
+    "kv_group": 0,
+    "y0": 0,
+    "Gy": 10,
+    "strip0": 528,
+    "x0": [
+     357,
+     366,
+     375,
+     384,
+     393,
+     402,
+     411,
+     420,
+     429,
+     438,
+     447,
+     456,
+     465,
+     474,
+     483,
+     492,
+     501,
+     510,
+     519,
+     528
+    ],
+    "west": [
+     519,
+     510,
+     501,
+     492,
+     483,
+     474,
+     465,
+     456,
+     447,
+     438,
+     429,
+     420,
+     411,
+     402,
+     393,
+     384,
+     375,
+     366,
+     357
+    ],
+    "east": [],
+    "pages": 200,
+    "rect": {
+     "name": "band r1g0",
+     "x": 357,
+     "y": 0,
+     "w": 180,
+     "h": 10,
+     "note": ""
+    }
+   }
+  },
+  {
+   "group": "r1g1",
+   "anchor": [
+    527,
+    212
+   ],
+   "slot_pages": 136,
+   "band_pages": 200,
+   "nr": 132,
+   "positions": 44352,
+   "max_hops": 372,
+   "band": {
+    "group": "r1g1",
+    "region": 1,
+    "kv_group": 1,
+    "y0": 10,
+    "Gy": 10,
+    "strip0": 528,
+    "x0": [
+     357,
+     366,
+     375,
+     384,
+     393,
+     402,
+     411,
+     420,
+     429,
+     438,
+     447,
+     456,
+     465,
+     474,
+     483,
+     492,
+     501,
+     510,
+     519,
+     528
+    ],
+    "west": [
+     519,
+     510,
+     501,
+     492,
+     483,
+     474,
+     465,
+     456,
+     447,
+     438,
+     429,
+     420,
+     411,
+     402,
+     393,
+     384,
+     375,
+     366,
+     357
+    ],
+    "east": [],
+    "pages": 200,
+    "rect": {
+     "name": "band r1g1",
+     "x": 357,
+     "y": 10,
+     "w": 180,
+     "h": 10,
+     "note": ""
+    }
+   }
+  },
+  {
+   "group": "r1g2",
+   "anchor": [
+    527,
+    349
+   ],
+   "slot_pages": 136,
+   "band_pages": 209,
+   "nr": 132,
+   "positions": 45540,
+   "max_hops": 388,
+   "band": {
+    "group": "r1g2",
+    "region": 1,
+    "kv_group": 2,
+    "y0": 565,
+    "Gy": 11,
+    "strip0": 528,
+    "x0": [
+     519,
+     528,
+     537,
+     546,
+     555,
+     564,
+     573,
+     582,
+     591,
+     600,
+     609,
+     618,
+     627,
+     636,
+     645,
+     654,
+     663,
+     672,
+     681
+    ],
+    "west": [
+     519
+    ],
+    "east": [
+     537,
+     546,
+     555,
+     564,
+     573,
+     582,
+     591,
+     600,
+     609,
+     618,
+     627,
+     636,
+     645,
+     654,
+     663,
+     672,
+     681
+    ],
+    "pages": 209,
+    "rect": {
+     "name": "band r1g2",
+     "x": 519,
+     "y": 565,
+     "w": 171,
+     "h": 11,
+     "note": ""
+    }
+   }
+  },
+  {
+   "group": "r1g3",
+   "anchor": [
+    527,
+    485
+   ],
+   "slot_pages": 136,
+   "band_pages": 209,
+   "nr": 132,
+   "positions": 45540,
+   "max_hops": 263,
+   "band": {
+    "group": "r1g3",
+    "region": 1,
+    "kv_group": 3,
+    "y0": 576,
+    "Gy": 11,
+    "strip0": 528,
+    "x0": [
+     519,
+     528,
+     537,
+     546,
+     555,
+     564,
+     573,
+     582,
+     591,
+     600,
+     609,
+     618,
+     627,
+     636,
+     645,
+     654,
+     663,
+     672,
+     681
+    ],
+    "west": [
+     519
+    ],
+    "east": [
+     537,
+     546,
+     555,
+     564,
+     573,
+     582,
+     591,
+     600,
+     609,
+     618,
+     627,
+     636,
+     645,
+     654,
+     663,
+     672,
+     681
+    ],
+    "pages": 209,
+    "rect": {
+     "name": "band r1g3",
+     "x": 519,
+     "y": 576,
+     "w": 171,
+     "h": 11,
+     "note": ""
+    }
+   }
+  },
+  {
+   "group": "r2g0",
+   "anchor": [
+    527,
+    665
+   ],
+   "slot_pages": 136,
+   "band_pages": 209,
+   "nr": 132,
+   "positions": 45540,
+   "max_hops": 240,
+   "band": {
+    "group": "r2g0",
+    "region": 2,
+    "kv_group": 0,
+    "y0": 587,
+    "Gy": 11,
+    "strip0": 528,
+    "x0": [
+     519,
+     528,
+     537,
+     546,
+     555,
+     564,
+     573,
+     582,
+     591,
+     600,
+     609,
+     618,
+     627,
+     636,
+     645,
+     654,
+     663,
+     672,
+     681
+    ],
+    "west": [
+     519
+    ],
+    "east": [
+     537,
+     546,
+     555,
+     564,
+     573,
+     582,
+     591,
+     600,
+     609,
+     618,
+     627,
+     636,
+     645,
+     654,
+     663,
+     672,
+     681
+    ],
+    "pages": 209,
+    "rect": {
+     "name": "band r2g0",
+     "x": 519,
+     "y": 587,
+     "w": 171,
+     "h": 11,
+     "note": ""
+    }
+   }
+  },
+  {
+   "group": "r2g1",
+   "anchor": [
+    527,
+    801
+   ],
+   "slot_pages": 136,
+   "band_pages": 209,
+   "nr": 132,
+   "positions": 45540,
+   "max_hops": 365,
+   "band": {
+    "group": "r2g1",
+    "region": 2,
+    "kv_group": 1,
+    "y0": 598,
+    "Gy": 11,
+    "strip0": 528,
+    "x0": [
+     519,
+     528,
+     537,
+     546,
+     555,
+     564,
+     573,
+     582,
+     591,
+     600,
+     609,
+     618,
+     627,
+     636,
+     645,
+     654,
+     663,
+     672,
+     681
+    ],
+    "west": [
+     519
+    ],
+    "east": [
+     537,
+     546,
+     555,
+     564,
+     573,
+     582,
+     591,
+     600,
+     609,
+     618,
+     627,
+     636,
+     645,
+     654,
+     663,
+     672,
+     681
+    ],
+    "pages": 209,
+    "rect": {
+     "name": "band r2g1",
+     "x": 519,
+     "y": 598,
+     "w": 171,
+     "h": 11,
+     "note": ""
+    }
+   }
+  },
+  {
+   "group": "r2g2",
+   "anchor": [
+    527,
+    938
+   ],
+   "slot_pages": 136,
+   "band_pages": 200,
+   "nr": 132,
+   "positions": 44352,
+   "max_hops": 393,
+   "band": {
+    "group": "r2g2",
+    "region": 2,
+    "kv_group": 2,
+    "y0": 1154,
+    "Gy": 8,
+    "strip0": 528,
+    "x0": [
+     357,
+     366,
+     375,
+     384,
+     393,
+     402,
+     411,
+     420,
+     429,
+     438,
+     447,
+     456,
+     465,
+     474,
+     483,
+     492,
+     501,
+     510,
+     519,
+     528,
+     537,
+     546,
+     555,
+     564,
+     573
+    ],
+    "west": [
+     519,
+     510,
+     501,
+     492,
+     483,
+     474,
+     465,
+     456,
+     447,
+     438,
+     429,
+     420,
+     411,
+     402,
+     393,
+     384,
+     375,
+     366,
+     357
+    ],
+    "east": [
+     537,
+     546,
+     555,
+     564,
+     573
+    ],
+    "pages": 200,
+    "rect": {
+     "name": "band r2g2",
+     "x": 357,
+     "y": 1154,
+     "w": 225,
+     "h": 8,
+     "note": ""
+    }
+   }
+  },
+  {
+   "group": "r2g3",
+   "anchor": [
+    527,
+    1074
+   ],
+   "slot_pages": 136,
+   "band_pages": 200,
+   "nr": 132,
+   "positions": 44352,
+   "max_hops": 265,
+   "band": {
+    "group": "r2g3",
+    "region": 2,
+    "kv_group": 3,
+    "y0": 1162,
+    "Gy": 8,
+    "strip0": 528,
+    "x0": [
+     357,
+     366,
+     375,
+     384,
+     393,
+     402,
+     411,
+     420,
+     429,
+     438,
+     447,
+     456,
+     465,
+     474,
+     483,
+     492,
+     501,
+     510,
+     519,
+     528,
+     537,
+     546,
+     555,
+     564,
+     573
+    ],
+    "west": [
+     519,
+     510,
+     501,
+     492,
+     483,
+     474,
+     465,
+     456,
+     447,
+     438,
+     429,
+     420,
+     411,
+     402,
+     393,
+     384,
+     375,
+     366,
+     357
+    ],
+    "east": [
+     537,
+     546,
+     555,
+     564,
+     573
+    ],
+    "pages": 200,
+    "rect": {
+     "name": "band r2g3",
+     "x": 357,
+     "y": 1162,
+     "w": 225,
+     "h": 8,
+     "note": ""
+    }
+   }
+  },
+  {
+   "group": "r3g0",
+   "anchor": [
+    178,
+    665
+   ],
+   "slot_pages": 136,
+   "band_pages": 209,
+   "nr": 132,
+   "positions": 45540,
+   "max_hops": 239,
+   "band": {
+    "group": "r3g0",
+    "region": 3,
+    "kv_group": 0,
+    "y0": 587,
+    "Gy": 11,
+    "strip0": 179,
+    "x0": [
+     17,
+     26,
+     35,
+     44,
+     53,
+     62,
+     71,
+     80,
+     89,
+     98,
+     107,
+     116,
+     125,
+     134,
+     143,
+     152,
+     161,
+     170,
+     179
+    ],
+    "west": [
+     170,
+     161,
+     152,
+     143,
+     134,
+     125,
+     116,
+     107,
+     98,
+     89,
+     80,
+     71,
+     62,
+     53,
+     44,
+     35,
+     26,
+     17
+    ],
+    "east": [],
+    "pages": 209,
+    "rect": {
+     "name": "band r3g0",
+     "x": 17,
+     "y": 587,
+     "w": 171,
+     "h": 11,
+     "note": ""
+    }
+   }
+  },
+  {
+   "group": "r3g1",
+   "anchor": [
+    178,
+    801
+   ],
+   "slot_pages": 136,
+   "band_pages": 209,
+   "nr": 132,
+   "positions": 45540,
+   "max_hops": 364,
+   "band": {
+    "group": "r3g1",
+    "region": 3,
+    "kv_group": 1,
+    "y0": 598,
+    "Gy": 11,
+    "strip0": 179,
+    "x0": [
+     17,
+     26,
+     35,
+     44,
+     53,
+     62,
+     71,
+     80,
+     89,
+     98,
+     107,
+     116,
+     125,
+     134,
+     143,
+     152,
+     161,
+     170,
+     179
+    ],
+    "west": [
+     170,
+     161,
+     152,
+     143,
+     134,
+     125,
+     116,
+     107,
+     98,
+     89,
+     80,
+     71,
+     62,
+     53,
+     44,
+     35,
+     26,
+     17
+    ],
+    "east": [],
+    "pages": 209,
+    "rect": {
+     "name": "band r3g1",
+     "x": 17,
+     "y": 598,
+     "w": 171,
+     "h": 11,
+     "note": ""
+    }
+   }
+  },
+  {
+   "group": "r3g2",
+   "anchor": [
+    178,
+    938
+   ],
+   "slot_pages": 136,
+   "band_pages": 200,
+   "nr": 132,
+   "positions": 44352,
+   "max_hops": 393,
+   "band": {
+    "group": "r3g2",
+    "region": 3,
+    "kv_group": 2,
+    "y0": 1154,
+    "Gy": 8,
+    "strip0": 179,
+    "x0": [
+     8,
+     17,
+     26,
+     35,
+     44,
+     53,
+     62,
+     71,
+     80,
+     89,
+     98,
+     107,
+     116,
+     125,
+     134,
+     143,
+     152,
+     161,
+     170,
+     179,
+     188,
+     197,
+     206,
+     215,
+     224
+    ],
+    "west": [
+     170,
+     161,
+     152,
+     143,
+     134,
+     125,
+     116,
+     107,
+     98,
+     89,
+     80,
+     71,
+     62,
+     53,
+     44,
+     35,
+     26,
+     17,
+     8
+    ],
+    "east": [
+     188,
+     197,
+     206,
+     215,
+     224
+    ],
+    "pages": 200,
+    "rect": {
+     "name": "band r3g2",
+     "x": 8,
+     "y": 1154,
+     "w": 225,
+     "h": 8,
+     "note": ""
+    }
+   }
+  },
+  {
+   "group": "r3g3",
+   "anchor": [
+    178,
+    1074
+   ],
+   "slot_pages": 136,
+   "band_pages": 200,
+   "nr": 132,
+   "positions": 44352,
+   "max_hops": 265,
+   "band": {
+    "group": "r3g3",
+    "region": 3,
+    "kv_group": 3,
+    "y0": 1162,
+    "Gy": 8,
+    "strip0": 179,
+    "x0": [
+     8,
+     17,
+     26,
+     35,
+     44,
+     53,
+     62,
+     71,
+     80,
+     89,
+     98,
+     107,
+     116,
+     125,
+     134,
+     143,
+     152,
+     161,
+     170,
+     179,
+     188,
+     197,
+     206,
+     215,
+     224
+    ],
+    "west": [
+     170,
+     161,
+     152,
+     143,
+     134,
+     125,
+     116,
+     107,
+     98,
+     89,
+     80,
+     71,
+     62,
+     53,
+     44,
+     35,
+     26,
+     17,
+     8
+    ],
+    "east": [
+     188,
+     197,
+     206,
+     215,
+     224
+    ],
+    "pages": 200,
+    "rect": {
+     "name": "band r3g3",
+     "x": 8,
+     "y": 1162,
+     "w": 225,
+     "h": 8,
+     "note": ""
+    }
+   }
+  }
+ ]
+}

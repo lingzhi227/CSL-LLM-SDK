@@ -196,9 +196,11 @@ class PageFill:
 
     NONE = 0xFFFFFFFF
 
-    def __init__(self, NP: int, NR: int, N0: int, d0: int):
+    def __init__(self, NP: int, NR: int, N0: int, d0: int, window: bool = False):
         assert 0 < N0 <= NP and d0 >= 1
         self.NP, self.NR, self.N0, self.NF = NP, NR, N0, NP - N0
+        self.window = window          # one segment that wraps: the last NP NR positions (csl/attn/kv_fill.csl WINDOW)
+        assert not window or N0 == NP, "a window: one sub-pool, plain breadth-first"
         self.d0 = min(d0, NR) if self.NF else NR
         self.A, self.B = self.d0 * N0, self.d0 * NP
 
@@ -210,6 +212,8 @@ class PageFill:
 
     def fill(self, t: int) -> List[int]:
         """Filled slots of every page after position t was appended."""
+        if self.window and t >= self.NP * self.NR:
+            return [self.NR] * self.NP
         out = []
         for b in range(self.NP):
             n = 0
@@ -223,6 +227,8 @@ class PageFill:
 
     def where(self, t: int) -> Tuple[int, int]:
         """(page, slot) of position t."""
+        if self.window:
+            return t % self.NP, (t // self.NP) % self.NR
         assert 0 <= t < self.NP * self.NR
         if t < self.A:
             return t % self.N0, t // self.N0
@@ -242,6 +248,21 @@ class PageFill:
     def positions(self) -> List[List[int]]:
         """[page][slot] position held by every page's slots (NP x NR)."""
         return [self.positions_of(b) for b in range(self.NP)]
+
+    def positions_at(self, t: int) -> List[List[int]]:
+        """[page][slot] position each slot holds after position t (a window: the latest one <= t of that slot;
+        a slot not yet written: its first position, > t)."""
+        cw = self.NP * self.NR
+        out = []
+        for b in range(self.NP):
+            row = []
+            for j in range(self.NR):
+                p = self.pos(b, j)
+                if self.window and t >= p:
+                    p += (t - p) // cw * cw
+                row.append(p)
+            out.append(row)
+        return out
 
 
 class SubPool:
@@ -350,7 +371,8 @@ class KVPool:
     def __init__(self, subs: Sequence[SubPool], NR: int, NL: int = 1, kv: str = "fp8", CH: int = 16,
                  steps: int = 4, T0: int = 0, x_in: Optional[int] = None, col_dims=None, mode: str = "launch",
                  oret: str = "o_ob", reserved: Sequence[int] = (), seg_acc="auto", seg_red="auto",
-                 pk: Optional[dict] = None, psteps: int = 2, depth0="auto", reserved_in=()):
+                 pk: Optional[dict] = None, psteps: int = 2, depth0="auto", reserved_in=(), smx_pipe: bool = False,
+                 qkt: bool = False, pg: int = 1, window: bool = False):
         assert kv in KV_FORMATS and mode in ("launch", "pass") and oret in ("ob", "o_ob")
         self.subs = list(subs)
         assert self.subs[0].parent is None and all(0 <= s.parent < i for i, s in enumerate(self.subs) if i)
@@ -373,15 +395,25 @@ class KVPool:
         self.pk = dict(pk or packet_layout(kv))
         self.QW = -(-self.pk["halves"] // 2)
         self.tag = "tag" in self.pk          # streamed verify: positions from the packet (csl/attn/cache_kv.csl TAG)
+        self.smx_pipe = smx_pipe             # softmax PE: rounding and p per chunk (csl/attn/softmax_kv.csl PIPE)
+        self.qkt = qkt                       # QK over a full chunk's slots (cache_kv.csl / softmax_kv.csl QKT)
+        self.pg = pg                         # P-groups: positions per pass, steps (layer, position inner); TAG only
+        self.stamps = True                   # cache PE per-step timestamps (False: --lean-cache, ~260 B of SRAM)
+        self.dbg = False                     # tests (--band-stress): run-time delay points in the cache and softmax
+                                             # PEs (cache_kv.csl / softmax_kv.csl DBG; pkts holds the delays)
+        assert pg == 1 or self.tag, "P-groups: positions from the packet's tag (with_tag)"
+        assert not qkt or (kv == "fp8" and self.CH == 16), "--qkt: FP8 KV, chunks of 16"  # noqa: E501
         self.capacity = self.NP * NR
-        assert T0 + -(-steps // NL) <= self.capacity, "cache capacity"
-        self.pf = PageFill(self.NP, NR, self.subs[0].pages, NR if depth0 == "auto" else int(depth0))
+        self.window = window          # the last NP NR positions (kv_fill.csl WINDOW): one sub-pool, no capacity limit
+        assert not window or (len(self.subs) == 1 and pg == 1), "a window: one sub-pool, P = 1"
+        assert window or T0 + -(-steps // NL) <= self.capacity, "cache capacity"
+        self.pf = PageFill(self.NP, NR, self.subs[0].pages, NR if depth0 == "auto" else int(depth0), window)
         self.reg = ColorRegistry(reserved=tuple(MEMCPY_COLORS) + tuple(reserved))
         for name, cols, scope in reserved_in:             # colors other routes use on some PEs only
             self.reg.hold(name, cols, scope)
         self._colors(seg_acc, seg_red)
         self._resources()
-        if depth0 == "auto":                                  # the step model's best depth (needs the routes)
+        if depth0 == "auto" and not window:                   # the step model's best depth (needs the routes)
             self.pf = PageFill(self.NP, NR, self.subs[0].pages, best_depth0(self))
 
     # ---------------------------------------------------------------- geometry
@@ -723,7 +755,9 @@ class KVPool:
                 f".accd = {csl_struct(accd_cfg)}", f".accd_res = {csl_struct(accd_res)}",
                 f".accu = {csl_struct(accu_cfg)}", f".accu_res = {csl_struct(dict(self.c_accu_res, iq_fwd=accd_res['iq_fwd']))}",
                 f".done_c = {self.c_done}", f".done_res = {csl_struct(self.c_done_res)}"] \
-            + ([".TAG = true", f".TAG_AT = {self.pk['tag']}"] if self.tag else [])
+            + ([".TAG = true", f".TAG_AT = {self.pk['tag']}"] if self.tag else []) + ([".QKT = true"] if self.qkt else []) + ([f".PG = {self.pg}"] if self.pg > 1 else []) \
+            + ([".WINDOW = true"] if self.window else []) \
+            + ([".DBG = true"] if self.dbg else []) + ([] if self.stamps else [".STAMPS = false"])
 
     def softmax_fields(self, i: int, k: int, r: int, run: str) -> List[str]:
         s = self.subs[i]
@@ -763,7 +797,10 @@ class KVPool:
                 f".bc = {csl_struct(self.bc[i].cfg((x, y)))}", f".bc_res = {csl_struct(self.s_bc_res)}",
                 f".mi = {csl_struct(mi_cfg)}", f".mi_res = {csl_struct(self.s_mi_res)}",
                 f".mo = {csl_struct(mo_cfg)}", f".mo_res = {csl_struct(self.s_mo_res)}"] \
-            + ([".TAG = true"] if self.tag else [])
+            + ([".TAG = true"] if self.tag else []) + ([".PIPE = true"] if self.smx_pipe else []) \
+            + ([".QKT = true"] if self.qkt else []) + ([f".PG = {self.pg}"] if self.pg > 1 else []) \
+            + ([".WINDOW = true"] if self.window else []) \
+            + ([".DBG = true"] if self.dbg else [])
 
     def tiles(self, prog_dir: str, run: str = ".regions = 1, .region = 0"):
         """(x, y, @set_tile_code line) of every cache and softmax PE of the pool."""
@@ -779,7 +816,8 @@ class KVPool:
     def ref_plan(self) -> dict:
         """Everything ref/kv_pages.engine_order needs: the page map and every reduction's order."""
         return dict(NP=self.NP, NR=self.NR, NL=self.NL, kv=self.kv, CH=self.CH, col_dims=self.col_dims, fill=self.fill,
-                    positions=self.pf.positions(), depth0=self.depth0, srow=self.srow, subs=[dict(Gx=s.Gx, Gy=s.Gy, base=self.base[i], red_col=self.red_col[i],
+                    positions=self.pf.positions(), depth0=self.depth0,
+                    **({"positions_at": self.pf.positions_at, "where": self.pf.where} if self.window else {}), srow=self.srow, subs=[dict(Gx=s.Gx, Gy=s.Gy, base=self.base[i], red_col=self.red_col[i],
                                                red_x=self.red_x[i], acc_col=self.acc_col[i], acc_x=self.acc_x[i],
                                                child=(self.children[i][0] if self.children[i] else None),
                                                first=self.first_pos(i), k0=s.k0, mid=s.mid)
@@ -787,6 +825,7 @@ class KVPool:
 
     def spec(self) -> dict:
         return dict(subs=[s.spec() for s in self.subs], NP=self.NP, NR=self.NR, NL=self.NL, kv=self.kv, CH=self.CH,
+                    **({"window": True} if self.window else {}),
                     depth0=self.depth0, steps=self.steps, T0=self.T0, mode=self.mode, oret=self.oret, psteps=self.psteps, x_in=self.x_in,
                     QW=self.QW, pk=self.pk, capacity=self.capacity, layer_words=layer_words(self.kv, self.NR),
                     bytes_per_slot=kv_bytes_per_slot(self.kv, self.NL), col_dims=self.col_dims,
@@ -802,7 +841,7 @@ class KVPool:
                 for s in spec["subs"]]
         return cls(subs, spec["NR"], spec["NL"], spec["kv"], spec["CH"], spec["steps"], spec["T0"], x_in=spec["x_in"],
                    oret=spec["oret"], psteps=spec["psteps"], mode=spec["mode"], pk=spec["pk"],
-                   depth0=spec.get("depth0", spec["NR"]))
+                   depth0=spec.get("depth0", spec["NR"]), window=bool(spec.get("window", False)))
 
 
 def _row_multicast(region: Region, color: int, n_words: int, root: int):
@@ -961,6 +1000,15 @@ def main():
                     "ones (auto: best_depth0; NR or more: near-first)")
     ap.add_argument("--tag", action="store_true", help="streamed verify: the packet carries the step's position "
                     "(with_tag; the feeders' packets from tests/test_kv_pages.py --schedule)")
+    ap.add_argument("--smx-pipe", action="store_true", help="softmax PE: rounding and p per chunk (docs/dataflow.md §6)")
+    ap.add_argument("--pg", type=int, default=1, help="P-groups: positions per pass (with --tag --passes; docs/dataflow.md §11)")
+    ap.add_argument("--qkt", action="store_true", help="QK over a full chunk's slots (FP8; docs/dataflow.md §6)")
+    ap.add_argument("--window", action="store_true", help="the pool holds the last NP NR positions (one sub-pool; "
+                    "csl/attn/kv_fill.csl WINDOW, docs/mtp.md §7.8)")
+    ap.add_argument("--lean-cache", action="store_true", help="cache PEs without per-step timestamps (~260 B of SRAM; "
+                    "the test's cycle breakdown is then not measured; docs/dataflow.md §11)")
+    ap.add_argument("--band-stress", action="store_true", help="tests (pass mode): run-time delay points in the cache and "
+                    "softmax PEs (tests/test_kv_pages.py --band-stress; docs/dataflow.md §11); off: programs unchanged")
     ap.add_argument("--out", required=True, help="build directory")
     a = ap.parse_args()
     subs = test_geometry(a.Gx, a.Gy, a.gap, a.sub2, a.sub2_Gx, a.sub2_gap, a.sub2_west)
@@ -971,16 +1019,21 @@ def main():
         extra = dict(pk=band_packet(a.kv), oret="ob")
     if a.tag:
         extra["pk"] = with_tag(extra.get("pk") or packet_layout(a.kv))
-    pool = KVPool(subs, a.NR, a.NL, a.kv, a.CH, a.NL if a.passes else a.steps, a.T0, x_in=subs[0].x0[0] - 1,
-                  psteps=a.psteps, mode=mode,
+    pool = KVPool(subs, a.NR, a.NL, a.kv, a.CH, a.NL * a.pg if a.passes else a.steps, a.T0, x_in=subs[0].x0[0] - 1,
+                  psteps=a.psteps, mode=mode, smx_pipe=a.smx_pipe, qkt=a.qkt, pg=a.pg, window=a.window,
                   depth0=a.depth0 if a.depth0 == "auto" else int(a.depth0), **extra)
+    if a.band_stress:
+        assert a.passes, "--band-stress: pass mode (delays written before every f_run)"
+        pool.dbg = True
+    if a.lean_cache:
+        pool.stamps = False
     W = max(s.x_end for s in subs) + 1
     H = max(s.y0 + s.Gy for s in subs)
     bdir = Path(a.out).resolve()
     bdir.mkdir(parents=True, exist_ok=True)
     prog_dir = os.path.relpath(ROOT / "csl" / "attn", bdir)
     (bdir / "layout.csl").write_text(emit_test_layout(pool, prog_dir, W, H, max(a.passes, 1)))
-    spec = dict(pool.spec(), W=W, H=H, fabric_dims=[W + 7, H + 2], passes=a.passes,
+    spec = dict(pool.spec(), W=W, H=H, fabric_dims=[W + 7, H + 2], passes=a.passes, **({"pg": a.pg} if a.pg > 1 else {}), **({"band_stress": True} if a.band_stress else {}), **({"lean_cache": True} if a.lean_cache else {}),
                 model_sim={t: round(step_model(pool, t)["total"]) for t in (0, pool.NP, 4 * pool.NP, pool.capacity - 1)})
     (bdir / "spec.json").write_text(json.dumps(spec, indent=1, default=list) + "\n")
     print(json.dumps(dict(build=str(bdir), fabric_dims=spec["fabric_dims"], capacity=pool.capacity, depth0=pool.depth0,

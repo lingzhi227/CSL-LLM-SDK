@@ -6,6 +6,12 @@
 //   (norm.reduce, its own partial empty), computes r = rsqrt(total / D + eps) and
 //   multicasts it (csl/lib/headnorm.csl): exact RMSNorm back along the head row
 //   (norm.bcast), folded RMSNorm down the row-end column to the row ends (norm.r).
+// Tags (gen/mlp.py --loop-tag, the closed loop's MTP verify; docs/pipeline.md §7.2): each group's tag (its first
+//   position) arrives on LT_C (from the vocabulary head's corner for region 0, else from the previous region's
+//   root), leaves on norm.lt_c to the tag relay and the bands (gen/ptag.py src_root) and, with LT_F, on to the
+//   next region's root; one at a time (the receive is armed again once the word has left both ways). The tags
+//   come in group order and the bands take one per pass, so nothing is matched or counted here; early tags wait
+//   in the queues and routers (never rebound; at most the corner's window of groups is in flight).
 // Colors and queues: norm.reduce / factor multicast cfg and res structs from gen/mlp.py.
 // Dataflow order and completion: one normalization per job, L * P jobs, then unblock the
 // cmd stream. A next job's partial that arrives early waits in this PE's queue.
@@ -19,27 +25,92 @@ param n_rd_res;
 param n_mc;
 param n_mc_res;
 param norm;            // .D, .EPS, .RSQRT_MAGIC, .NEWTON, .is_root (true), .fold, .ready (task ID)
+param LT_C: u16 = 0;      // --loop-tag: the group tags' color in (gen/wafer.py)
+param LT_F: u16 = 0;      // --loop-tag: their color on to the next region's root (0: the last region)
+param CR_C: u16 = 0;      // ROWS with the folded norm: the per-row credit's color to the corner (gen/handoff.py)
+param CR_OQ: u16 = 0;     // and its output queue
+param ROWS: u16 = 0;      // P-groups in the closed loop (region 0): the rows' allreduces before the pass's jobs
+                          // (csl/mlp/head.csl ROWS): L * P + ROWS normalizations per pass
+param KVO: bool = false;  // the MTP region's root in the closed loop (gen/mtp.py --loop; docs/mtp.md §7.6): a tag with
+                          // bit 31 (a KV-only step) makes the pass's last factor negative, so its heads send no y
 param PROF_B0: u16 = 0;   // block profile (csl/lib/prof.csl, gen/mlp.py --profile): blocks
 param PROF_NB: u16 = 0;   // PROF_B0 .. + PROF_NB - 1 (0 = off: production)
 
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const tsc = @import_module("<time>");
+// Rows with the folded norm (ROWS > 0, norm.fold; docs/pipeline.md §7.1): the heads' r never comes back to them,
+// so a row's zero allreduce proves "every head has taken the row" only here, when every partial is in. Those
+// ROWS reductions per pass are counted without a factor (headnorm ack: the row ends never see them), and this
+// root sends the corner the per-row credit itself (CR_C); the exact path keeps the credit head.
+const ROW_CR: bool = ROWS > 0 and norm.fold;
 const nm = @import_module("../lib/headnorm.csl", .{ .rd = n_rd, .rd_res = n_rd_res, .mc = n_mc,
   .mc_res = n_mc_res, .K = 0, .D = norm.D, .EPS = norm.EPS, .RSQRT_MAGIC = norm.RSQRT_MAGIC,
-  .NEWTON = norm.NEWTON, .is_root = norm.is_root, .fold = norm.fold, .ready_task = norm.ready });
+  .NEWTON = norm.NEWTON, .is_root = norm.is_root, .fold = norm.fold, .ready_task = norm.ready, .ack = ROW_CR,
+  .neg = KVO });
+// KVO: the tags' KV-only bits in arrival order (bit k mod 16 of kv_mask for the k-th tag) and the passes done; a
+// pass's tag is always in before its block-1 factor (its row ends need the tag for the fc that feeds the heads)
+var kv_mask: u16 = 0;
+var n_tag: u16 = 0;
+var n_pass: u16 = 0;
 
 var x = @zeros([1]f32); var y = @zeros([1]f32); var weights = @zeros([1]u16);
-// profile stamp of block b (P = 1): stats[8 + b - PROF_B0] = the factor computed and its multicast issued
+// profile stamp of block b (P = 1, ROWS = 0): stats[8 + b - PROF_B0] = the factor computed and its multicast issued
 var scales = @zeros([1]f32); var stats = @zeros([8 + PROF_NB]u32);
 const pf = @import_module("../lib/prof.csl", .{ .B0 = PROF_B0, .NB = PROF_NB, .K = 1, .AT = 8, .stats = &stats });
 var x_ptr: [*]f32 = &x; var y_ptr: [*]f32 = &y; var w_ptr: [*]u16 = &weights;
 var s_ptr: [*]f32 = &scales; var st_ptr: [*]u32 = &stats;
 var block: u16 = 0;
+const LT: bool = @has_field(norm, "lt_iq");
+var lt_buf = @zeros([1]u32);
+fn lt_arm() void {
+  if (LT) {
+    @mov32(@get_dsd(mem1d_dsd, .{ .base_address = &lt_buf, .extent = 1 }),
+           @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(if (LT) norm.lt_iq else 2) }),
+           .{ .async = true, .ut_id = @get_ut_id(if (LT) norm.lt_ut else 2),
+              .activate = @get_local_task_id(if (LT) norm.lt_in else 8) });
+  }
+}
+task lt_got() void {                 // a group's tag: on to the relay
+  if (KVO) {
+    const hw = @ptrcast([*]u16, &lt_buf);
+    const bit: u16 = @as(u16, 1) << (n_tag & 15);
+    if ((hw[1] >> 15) != 0) { kv_mask |= bit; } else { kv_mask &= ~bit; }
+    n_tag += 1;
+  }
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(if (LT) norm.lt_oq else 2) }),
+         @get_dsd(mem1d_dsd, .{ .base_address = &lt_buf, .extent = 1 }),
+         .{ .async = true, .ut_id = @get_ut_id(if (LT) norm.lt_ut else 2),
+            .activate = @get_local_task_id(if (LT) norm.lt_out else 8) });
+}
+var lt_fwded: bool = false;
+task lt_sent() void {                // to the relay done: on to the next root, then the next tag
+  if (LT_F != 0 and !lt_fwded) {
+    lt_fwded = true;
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(if (LT) norm.lt_foq else 2) }),
+           @get_dsd(mem1d_dsd, .{ .base_address = &lt_buf, .extent = 1 }),
+           .{ .async = true, .ut_id = @get_ut_id(if (LT) norm.lt_ut else 2),
+              .activate = @get_local_task_id(if (LT) norm.lt_out else 8) });
+    return;
+  }
+  lt_fwded = false;
+  lt_arm();
+}
 
 task factor_sent() void {
+  if (ROW_CR and block < ROWS) {     // a row is in at every head: the corner may send the next token
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(if (ROW_CR) CR_OQ else 2) }),
+           @as(u32, 1));
+  }
   pf.at(block, 0);
   block += 1;
-  if (block < L * P) { nm.start(&x, 0); } else { finish(); }
+  if (block < L * P + ROWS) {
+    if (ROW_CR and block < ROWS) { nm.skip_next = true; }
+    if (KVO and block == L * P + ROWS - 1) { nm.neg_next = ((kv_mask >> (n_pass & 15)) & 1) != 0; }
+    nm.start(&x, 0);
+  } else {
+    if (KVO) { n_pass += 1; }
+    finish();
+  }
 }
 
 
@@ -54,19 +125,20 @@ fn finish() void {
 }
 fn arm_all() void {
   block = 0;
+  if (ROW_CR) { nm.skip_next = true; }
   nm.start(&x, 0);       // K = 0: no values of its own (x is only a placeholder pointer)
 }
 
 fn f_init() void {
   if (PROF_NB > 0) { tsc.enable_tsc(); }   // profile stamps on this PE's TSC from f_init, as every other PE
-  if (!armed) { arm_all(); }
+  if (!armed) { arm_all(); lt_arm(); }
   armed = true;
   sys_mod.unblock_cmd_stream();
 }
 
 fn f_run() void {
   if (!rc.mine()) { sys_mod.unblock_cmd_stream(); return; }
-  if (!armed) { arm_all(); }
+  if (!armed) { arm_all(); lt_arm(); }
   armed = true;
   if (rc.run()) { sys_mod.unblock_cmd_stream(); }
 }
@@ -74,6 +146,18 @@ fn f_run() void {
 comptime {
   @comptime_assert(norm.is_root);
   @bind_local_task(factor_sent, @get_local_task_id(norm.ready));
+  if (ROW_CR) {
+    @comptime_assert(CR_C != 0 and CR_OQ >= 2);
+    @initialize_queue(@get_output_queue(CR_OQ), .{ .color = @get_color(CR_C) });
+  }
+  if (LT) {
+    @comptime_assert(LT_C != 0);
+    @bind_local_task(lt_got, @get_local_task_id(norm.lt_in));
+    @bind_local_task(lt_sent, @get_local_task_id(norm.lt_out));
+    @initialize_queue(@get_input_queue(norm.lt_iq), .{ .color = @get_color(LT_C) });
+    @initialize_queue(@get_output_queue(norm.lt_oq), .{ .color = @get_color(norm.lt_c) });
+    if (LT_F != 0) { @initialize_queue(@get_output_queue(norm.lt_foq), .{ .color = @get_color(LT_F) }); }
+  }
   @export_symbol(x_ptr, "x"); @export_symbol(y_ptr, "y"); @export_symbol(w_ptr, "weights");
   @export_symbol(s_ptr, "scales"); @export_symbol(st_ptr, "stats"); @export_symbol(f_init); @export_symbol(f_run);
 }

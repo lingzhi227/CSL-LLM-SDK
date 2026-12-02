@@ -82,7 +82,7 @@ comptime {
     @initialize_queue(@get_input_queue(res.iq_acc), .{ .color = @get_color(cfg.c_acc) });
     @bind_local_task(step_task, @get_local_task_id(res.step));
   }
-  if (has_fwd) {
+  if (has_fwd and !(@has_field(cfg, "bind_fwd") and !cfg.bind_fwd)) {   // (bind_fwd false: the caller binds it)
     @initialize_queue(@get_input_queue(res.iq_fwd), .{ .color = @get_color(cfg.c_fwd) });
   }
   if (has_out) {

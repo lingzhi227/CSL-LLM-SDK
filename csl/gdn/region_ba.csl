@@ -30,6 +30,7 @@
 //   reduce total in, scalars sent.
 param memcpy_params;
 param T: u16;
+param PG: u16 = 1;       // P-groups (streamed-verify band, gen/mlp.py --positions with --mtp-k): step k is layer k / PG
 param NR: u16;         // regions in the program; R = this PE's (csl/lib/runctl.csl)
 param R: u16;
 param N_FTS: u16;
@@ -46,6 +47,12 @@ param red;
 param red_res;
 param scal;
 param scal_res;
+param DBG: bool = false;  // gen/mlp.py --band-stress (tests only; docs/dataflow.md §11): run-time delays in
+                          // 16-cycle units, field i = half i % 2 of the host symbol pkts[i / 2] (a dummy
+                          // here; 4 words in DBG builds), low half first, spun at:
+                          //   0: the step start (its sums are in)
+                          //   1: before the band scalars are sent (band.scal)
+                          //   2: after the scalars are sent, before the next step's go receive is armed
 
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const tsc = @import_module("<time>");
@@ -78,7 +85,7 @@ var dbg = @zeros([T * spk.n]f32);
 var gobuf = @zeros([1]u32);
 // symbols of the other programs (uniform host API)
 var S = @zeros([1]f32); var wgt = @zeros([1]f32); var o = @zeros([1]f32); var on = @zeros([1]f32);
-var ts = @zeros([1]u32); var pkts = @zeros([1]u32); var cw = @zeros([1]f32); var hist = @zeros([1]f32);
+var ts = @zeros([1]u32); var pkts = @zeros([NPKTS]u32); var cw = @zeros([1]f32); var hist = @zeros([1]f32);
 var tab = @zeros([1]u16); var gtab = @zeros([1]f32); var q16 = @zeros([1]u16); var scl = @zeros([1]f32);
 
 var S_ptr: [*]f32 = &S; var wgt_ptr: [*]f32 = &wgt; var o_ptr: [*]f32 = &o; var on_ptr: [*]f32 = &on;
@@ -88,6 +95,7 @@ var gtab_ptr: [*]f32 = &gtab; var par_ptr: [*]f32 = &par; var q16_ptr: [*]u16 = 
 var dbg_ptr: [*]f32 = &dbg;
 
 var step: u16 = 0;
+fn layer_of() u16 { return if (PG > 1) step / PG else step; }   // the step's GDN layer
 var left: u16 = 0;
 var t_buf = @zeros([tsc.tsc_size_words]u16);
 fn now() u32 {
@@ -101,9 +109,16 @@ fn wait(cycles: u32) void {
   const t0 = now();
   while (now() - t0 < cycles) {}
 }
+const NPKTS: u16 = if (DBG) 4 else 1;   // pkts: a dummy, or DBG's delay fields
+// DBG: spin delay field i (see the DBG param); the call sites are `if (DBG)`, so production builds are unchanged
+fn dly(comptime i: u16) void {
+  const w = pkts[i / 2];
+  wait((if (i % 2 == 0) (w & 0xFFFF) else (w >> 16)) << 4);
+}
 
 task go_done() void {
   wait(START);
+  if (DBG) { dly(0); }
   stamp(BS_START);
   left = 2;
   part[F_K2] = 0.0; part[F_Q2] = 0.0; part[F_KQ] = 0.0;
@@ -112,8 +127,8 @@ task go_done() void {
     const b = sc.round_bf16(sums[step * NIN + h]);
     const a = sc.round_bf16(sums[step * NIN + NH + h]);
     spkb[spk.beta + h] = sc.round_bf16(gt.sigmoid_f(b));
-    const sp = gt.softplus_f(a + par[step * 2 * NH + NH + h]);
-    const g = neg_a[step * NH + h] * sp;                   // <= 0
+    const sp = gt.softplus_f(a + par[layer_of() * 2 * NH + NH + h]);
+    const g = neg_a[layer_of() * NH + h] * sp;             // <= 0
     spkb[spk.decay + h] = gt.exp_neg(g);
   }
   stamp(BS_GATES);
@@ -135,6 +150,7 @@ task red_done() void {
 fn part_done() void {
   left -= 1;
   if (left == 0) {
+    if (DBG) { dly(1); }
     scm.send(@ptrcast([*]u32, &spkb));
     stamp(BS_SENT);
     for (@range(u16, spk.n)) |f| { dbg[step * spk.n + f] = spkb[f]; }
@@ -144,6 +160,7 @@ fn part_done() void {
 task scal_sent() void {
   step += 1;
   if (step < T) {
+    if (DBG) { dly(2); }
     gom.arm(@ptrcast([*]u32, &sums[step * NIN]));
   } else {
     finish();

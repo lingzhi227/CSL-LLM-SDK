@@ -1,0 +1,294 @@
+// cell.csl — a compute cell of the MTP layer's region (gen/mtp.py; WSE-3, SDK 2.10.1).
+//
+// What the PE does
+//   Cell (i, j) holds its row's tiles of the whole MTP layer for the 16 hidden values of head j
+//   (gen/mtp.py Row: the index maps; host/mtp_uploads.py packs them) and runs the three blocks of a step:
+//     block 0 (fc, B side): acc[16] = sum over its nf fc inputs c of w[c][0..16] * x[c] in f32, in order
+//       (BF16 weights widened to f32 eight inputs at a time; x = the row end's bf16 [e | g] slice; the
+//       products of bf16 values are exact, so this is the exact f32 GEMV). Block 0's A packet (zeros) is dropped.
+//     A side of blocks 1, 2 (x packet [s_x, 16 f16 codes] from head j): chunks of 64 outputs = two pieces of
+//       32 rows (one 128-row block each); per piece: decode 512 E4M3 codes (two codes per word), 16 @fmachs
+//       (one per input, in input order), * f32(f32(s_x * s_w) * 2^16); each chunk goes out as one A.reduce of 64
+//       along the row (two buffers: the next chunk is computed while one is reduced).
+//     B side of blocks 1, 2 (packet [s per segment | f16 codes] from the row end): per segment of 32 inputs:
+//       decode, 32 @fmachs (input order) into seg[16], seg *= f32(f32(s * s_w) * 2^16), acc += seg; then
+//       one B.reduce of acc[16] along the column to head j. A row without a block's packet (F rows in block 1)
+//       sends zeros.
+//   Weights (u16 words, row.AT_*): fc bf16 [c][o] | A1 pieces | B1 segments | A2 pieces | B2 segments | BF16
+//   block scales (one per piece / segment, row.AT_SA*, AT_SB*). A piece is [input c][row r] (16 x 32) and a
+//   segment [input c][output o] (32 x 16), packed by gen/weights.pack_tile (two codes per word).
+//
+// Memcpy-free (docs/context-max.md §6.1): no <memcpy/memcpy>; the layout passes colors 21 / 22 / 23 through
+//   (21 and 23 in teardown mode); this PE leaves teardown at start and in task 29; every fabric op is async.
+//   Weights arrive once from the row's loader (csl/mtp/loader.csl) on color LOAD: the router's counter filter
+//   delivers every W-th word (gen/mtp.py), one async receive of WTOT / 2 words.
+//
+// Colors, queues, microthreads, tasks: a_mc / a_rd / b_mc / b_rd (csl/lib/collectives.csl cfg structs, from
+//   gen/collectives.py) and res (their res structs, load .iq .ut .done, tasks .start .chunk) from gen/mtp.py.
+//
+// Dataflow order and completion: each side cycles through blocks 0, 1, 2, 0, ... on its own stream (FIFO),
+//   re-arming its receive at the end of a block, so the cell runs pass after pass without launches.
+param a_mc;
+param a_rd;
+param b_mc;
+param b_rd;
+param res;
+param LOAD: color;
+param row;           // .ATT .M .NF .WTOT .AT_FC .AT_A1 .AT_B1 .AT_A2 .AT_B2 .AT_SC .AT_SA1 .AT_SB1 .AT_SA2 .AT_SB2
+                     // .PB0 .PB1 .PB2 (B packet words per block) .PMAX
+
+const tile_config = @import_module("<tile_config>");
+const amc = @import_module("../lib/collectives.csl", .{ .cfg = a_mc, .res = res.a_mc });
+const ard = @import_module("../lib/collectives.csl", .{ .cfg = a_rd, .res = res.a_rd });
+const bmc = @import_module("../lib/collectives.csl", .{ .cfg = b_mc, .res = res.b_mc });
+const brd = @import_module("../lib/collectives.csl", .{ .cfg = b_rd, .res = res.b_rd });
+
+const IN_A: u16 = 16;
+const PIECE: u16 = 32;              // rows of an A piece
+const CHUNK: u16 = 2 * PIECE;       // A reduce length
+const SEG: u16 = 32;                // inputs of a B segment
+const OUT_B: u16 = 16;
+const FCK: u16 = 8;                 // fc inputs per widening step
+const TILE_WORDS: u16 = 256;        // words of a piece / segment
+const WTOT: u16 = row.WTOT;
+const PMAX: u16 = row.PMAX;         // the longest B packet (>= 1)
+comptime { @comptime_assert(WTOT % 2 == 0 and row.NF % FCK == 0); }
+
+fn a_chunks(b: u16) u16 { return if (b == 1) (if (row.ATT) 7 else 0) else if (b == 2) 4 * row.M else 0; }
+fn a_at(b: u16) u16 { return if (b == 1) row.AT_A1 else row.AT_A2; }
+fn sa_at(b: u16) u16 { return if (b == 1) row.AT_SA1 else row.AT_SA2; }
+fn b_segs(b: u16) u16 { return if (b == 1) (if (row.ATT) 6 else 0) else 4 * row.M; }
+fn b_at(b: u16) u16 { return if (b == 1) row.AT_B1 else row.AT_B2; }
+fn sb_at(b: u16) u16 { return if (b == 1) row.AT_SB1 else row.AT_SB2; }
+fn b_words(b: u16) u16 { return if (b == 0) row.PB0 else if (b == 1) row.PB1 else row.PB2; }
+
+var weights = @zeros([WTOT]u16);
+var x_packet = @zeros([1 + IN_A / 2]u32);
+var p_packet = @zeros([PMAX]u32);
+var dec = @zeros([2 * TILE_WORDS]u16);      // a decoded piece / segment (512 f16), or 8 fc inputs widened (128 f32)
+var acc_a = @zeros([2 * CHUNK]f32);         // A chunks in flight (buffer k % 2)
+var acc_b = @zeros([OUT_B]f32);
+var seg = @zeros([OUT_B]f32);
+
+// BF16 bits -> f32 through the high half of a word (no 32-bit shift helper)
+var cvt = @zeros([1]u32);
+fn bf16_value(bits: u16) f32 {
+  const halves = @ptrcast([*]u16, &cvt);
+  halves[1] = bits;
+  return @bitcast(f32, cvt[0]);
+}
+fn scale_of(i: u16) f32 { return bf16_value(weights[i]); }     // i: absolute word offset (row.AT_SA* / AT_SB* + k)
+
+fn d16(p: [*]u16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn d32(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+
+// 256 packed words at weights[off ..] -> 512 f16 operands in dec, in tile order (two 128-word chunks):
+// even slot = w & 0xBF80, odd slot = ((w << 7) & 0x3F80) | ((w << 1) & 0x8000) (the odd sign parked in the
+// even slot first), 6 ops per chunk on explicit DSRs (as csl/mlp/cell.csl decode_tile).
+// Every kernel below loads all of its DSRs itself: no compiler-placed DSD op runs between a DSR's load and
+// its last use (a compiler op may take the same DSR).
+const dec_even = @get_dsr(dsr_dest, 1);
+const dec_odd = @get_dsr(dsr_dest, 2);
+const dec_w = @get_dsr(dsr_src0, 1);
+const dec_even_in = @get_dsr(dsr_src0, 2);
+const dec_odd_in = @get_dsr(dsr_src0, 3);
+const dec_sign_in = @get_dsr(dsr_src1, 1);
+noinline fn decode(off: u16) void {
+  for (@range(u16, 2)) |k| {
+    const even = d16(@ptrcast([*]u16, &dec[256 * k]), 128);
+    const odd = d16(@ptrcast([*]u16, &dec[256 * k + 128]), 128);
+    @load_to_dsr(dec_w, d16(@ptrcast([*]u16, &weights[off + 128 * k]), 128), .{ .save_address = false });
+    @load_to_dsr(dec_even, even, .{ .save_address = false });
+    @load_to_dsr(dec_even_in, even, .{ .save_address = false });
+    @load_to_dsr(dec_sign_in, even, .{ .save_address = false });
+    @load_to_dsr(dec_odd, odd, .{ .save_address = false });
+    @load_to_dsr(dec_odd_in, odd, .{ .save_address = false });
+    @sll16(dec_even, dec_w, @as(u16, 1)); @and16(dec_even, dec_even_in, @as(u16, 0x8000));
+    @sll16(dec_odd, dec_w, @as(u16, 7)); @and16(dec_odd, dec_odd_in, @as(u16, 0x3F80));
+    @or16(dec_odd, dec_odd_in, dec_sign_in);
+    @and16(dec_even, dec_w, @as(u16, 0xBF80));
+  }
+}
+
+// acc[0:n] = sum over the 16 (or 32) columns c of dec column c * xs[c], one @fmachs per column, the column
+// DSR walking on (as csl/mlp/cell.csl gemv); then acc *= factor on DSRs of its own (an f32 scalar operand needs
+// an even destination DSR)
+const acc_dst = @get_dsr(dsr_dest, 1);
+const acc_src = @get_dsr(dsr_src0, 1);
+const col_src = @get_dsr(dsr_src1, 1);
+const sc_dst = @get_dsr(dsr_dest, 2);
+const sc_src = @get_dsr(dsr_src0, 2);
+fn gemv_start(acc: [*]f32, n: u16) void {
+  const out = d32(acc, n);
+  @fmovs(out, 0.0);
+  @load_to_dsr(acc_dst, out, .{ .save_address = false });
+  @load_to_dsr(acc_src, out, .{ .save_address = false });
+  @load_to_dsr(col_src, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &dec), .extent = n }), .{ .save_address = true });
+}
+fn scale(acc: [*]f32, n: u16, factor: f32) void {
+  const v = d32(acc, n);
+  @load_to_dsr(sc_dst, v, .{ .save_address = false });
+  @load_to_dsr(sc_src, v, .{ .save_address = false });
+  @fmuls(sc_dst, sc_src, factor);
+}
+
+// ---------------------------------------------------------------- A side
+var ba: u16 = 0;        // block of the A stream
+var nch: u16 = 0;       // chunks of the block
+var ck: u16 = 0;        // chunks computed
+var ra: u16 = 0;        // A reduces started
+var fa: u16 = 0;        // A reduces done
+var a_wait: bool = false;
+const t_x = @get_local_task_id(res.a_mc.done);
+const t_a_done = @get_local_task_id(res.a_rd.done);
+const t_chunk = @get_local_task_id(res.tasks.chunk);
+
+fn a_block_end() void {
+  ba += 1;
+  if (ba == 3) { ba = 0; }
+  amc.arm(&x_packet);
+}
+
+task got_x() void {
+  nch = a_chunks(ba);
+  ck = 0; ra = 0; fa = 0; a_wait = false;
+  if (nch == 0) { a_block_end(); } else { @activate(t_chunk); }
+}
+
+task chunk() void {
+  const xs = @ptrcast([*]f16, &x_packet[1]);
+  const sx = @bitcast(f32, x_packet[0]);
+  const acc = @ptrcast([*]f32, &acc_a[(ck & 1) * CHUNK]);
+  for (@range(u16, 2)) |h| {
+    const piece = 2 * ck + h;
+    decode(a_at(ba) + TILE_WORDS * piece);
+    gemv_start(@ptrcast([*]f32, &acc[PIECE * h]), PIECE);
+    for (@range(u16, 16)) |c| { @fmachs(acc_dst, acc_src, col_src, xs[c]); }
+    scale(@ptrcast([*]f32, &acc[PIECE * h]), PIECE, (sx * scale_of(sa_at(ba) + piece)) * 65536.0);
+  }
+  ck += 1;
+  try_reduce_a();
+  if (ck < nch) {
+    if (ck - fa < 2) { @activate(t_chunk); } else { a_wait = true; }
+  }
+}
+
+fn try_reduce_a() void {
+  if (ra == fa and ra < ck) {
+    ard.start(@ptrcast([*]f32, &acc_a[(ra & 1) * CHUNK]));
+    ra += 1;
+  }
+}
+
+task a_done() void {
+  fa += 1;
+  try_reduce_a();
+  if (a_wait) { a_wait = false; @activate(t_chunk); }
+  if (fa == nch) { a_block_end(); }
+}
+
+// ---------------------------------------------------------------- B side
+var bb: u16 = 0;        // block of the B stream
+const t_p = @get_local_task_id(res.b_mc.done);
+const t_col_done = @get_local_task_id(res.b_rd.done);
+const fc_dst = @get_dsr(dsr_dest, 2);       // even: the scalar operand is 32-bit
+const fc_src = @get_dsr(dsr_src0, 2);
+const fc_col = @get_dsr(dsr_src1, 2);
+
+// BF16 [c][o] of 8 inputs -> f32 (bits into the high halves) at dec
+fn widen(off: u16) void {
+  const n: u16 = FCK * OUT_B;
+  @mov16(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &dec), .extent = n, .stride = 2 }), @as(u16, 0));
+  @mov16(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &dec[1]), .extent = n, .stride = 2 }),
+         d16(@ptrcast([*]u16, &weights[off]), n));
+}
+
+fn fc_block() void {
+  const xin = @ptrcast([*]u16, &p_packet);
+  const out = d32(&acc_b, OUT_B);
+  @fmovs(out, 0.0);
+  var k: u16 = 0;
+  while (k < row.NF) : (k += FCK) {
+    widen(row.AT_FC + OUT_B * k);
+    @load_to_dsr(fc_dst, out, .{ .save_address = false });
+    @load_to_dsr(fc_src, out, .{ .save_address = false });
+    @load_to_dsr(fc_col, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &dec), .extent = OUT_B }), .{ .save_address = true });
+    for (@range(u16, FCK)) |c| { @fmacs(fc_dst, fc_src, fc_col, bf16_value(xin[k + c])); }
+  }
+}
+
+fn seg_block(b: u16) void {
+  const n = b_segs(b);
+  const ps = @ptrcast([*]f32, &p_packet);
+  const ops = @ptrcast([*]f16, &p_packet[n]);
+  const tot = d32(&acc_b, OUT_B);
+  const sv = d32(&seg, OUT_B);
+  @fmovs(tot, 0.0);
+  var s: u16 = 0;
+  while (s < n) : (s += 1) {
+    decode(b_at(b) + TILE_WORDS * s);
+    gemv_start(&seg, OUT_B);
+    const base = SEG * s;
+    for (@range(u16, 32)) |c| { @fmachs(acc_dst, acc_src, col_src, ops[base + c]); }
+    scale(&seg, OUT_B, (ps[s] * scale_of(sb_at(b) + s)) * 65536.0);
+    @fadds(tot, tot, sv);
+  }
+}
+
+task got_p() void {
+  if (bb == 0) { fc_block(); } else { seg_block(bb); }
+  brd.start(&acc_b);
+}
+
+// the next block's packet, or zeros at once for a row without one
+fn arm_b() void {
+  const n = b_words(bb);
+  if (n > 0) {
+    bmc.arm_n(&p_packet, n);
+  } else {
+    @fmovs(d32(&acc_b, OUT_B), 0.0);
+    brd.start(&acc_b);
+  }
+}
+
+task col_done() void {
+  bb += 1;
+  if (bb == 3) { bb = 0; }
+  arm_b();
+}
+
+// ---------------------------------------------------------------- start, load, teardown (memcpy-free)
+const H2D_DATA: color = @get_color(23);
+const D2H_DATA: color = @get_color(21);
+fn td_h2d() void { tile_config.teardown.exit(H2D_DATA); }
+fn td_d2h() void { tile_config.teardown.exit(D2H_DATA); }
+const t_start = @get_local_task_id(res.tasks.start);
+const t_loaded = @get_local_task_id(res.load.done);
+const load_in = @get_dsd(fabin_dsd, .{ .extent = WTOT / 2, .input_queue = @get_input_queue(res.load.iq) });
+
+task start() void {
+  td_h2d();
+  td_d2h();
+  @mov32(d32(@ptrcast([*]f32, &weights), WTOT / 2), load_in, .{ .async = true, .ut_id = @get_ut_id(res.load.ut), .activate = t_loaded });
+}
+
+task loaded() void {
+  ba = 0; bb = 0;
+  amc.arm(&x_packet);
+  arm_b();
+}
+
+comptime {
+  @bind_local_task(start, t_start);
+  @bind_local_task(loaded, t_loaded);
+  @bind_local_task(got_x, t_x);
+  @bind_local_task(chunk, t_chunk);
+  @bind_local_task(a_done, t_a_done);
+  @bind_local_task(got_p, t_p);
+  @bind_local_task(col_done, t_col_done);
+  @initialize_queue(@get_input_queue(res.load.iq), .{ .color = LOAD });
+  @unblock(tile_config.teardown.get_task_id());
+  @set_teardown_handler(td_h2d, H2D_DATA);
+  @set_teardown_handler(td_d2h, D2H_DATA);
+  @activate(t_start);
+}

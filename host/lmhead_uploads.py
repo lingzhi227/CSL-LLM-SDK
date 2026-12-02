@@ -3,7 +3,9 @@ coordinates (a wafer program adds the head's origin, as for the regions in host/
 
 Before f_init (once):
     cells     wt    the f16 tiles as u32 pairs (gen.weights.lmhead_tiles), in chunks of row ends
-    heads     wt    [1 + w of model.norm (K, f32 bits) | words to forward on a hand-off receive]
+    heads     wt    [1 + w of model.norm (K, f32 bits) | words to forward on a hand-off receive]; two gains:
+                    [1 + w | 1 + w of mtp.norm | count | select], two sources (MTP): + the y lane's forward count,
+                    the g chain's forward count (gen/handoff.py plan_json head counts2 / gcounts)
     row ends  wt    [first vocabulary index of the row end] as f32 bits
 Per pass (standalone program only; in the wafer program the hand-off brings h):
     heads     x     h of the position (K f32, bf16 values; zero past D)
@@ -31,22 +33,39 @@ def y_runs(g):
     return [(0, g.YH, 0), (g.YH + 1, g.R - g.YH, g.YH)]
 
 
-def head_words(g, norm_bits, counts=None) -> np.ndarray:
-    """(C, K + 1) u32: every head's wt (its chunk of 1 + w, then its hand-off forward count)."""
+def head_words(g, norm_bits, counts=None, norm2_bits=None, select=0, counts2=None, gcounts=None) -> np.ndarray:
+    """(C, K + 1) u32: every head's wt (its chunk of 1 + w, then its hand-off forward count). norm2_bits (a head
+    with gains = 2, gen/lmhead.py --gains 2): (C, 2K + 2) = [1 + w | 1 + w of norm2 | count | select]. counts2,
+    gcounts (two sources, the MTP's y lane and g chain: csl/lmhead/head.csl WT_CNT2, WT_GCNT): (C, 2K + 4)."""
     from ref.lmhead import head_inputs
-    _, w1 = head_inputs(g, np.zeros((1, g.D), np.uint16), norm_bits)
-    out = np.zeros((g.C, g.K + 1), np.uint32)
-    out[:, :g.K] = w1.reshape(g.C, g.K).view(np.uint32)
+    gains = 1 if norm2_bits is None else 2
+    two = counts2 is not None
+    assert not two or (gains == 2 and gcounts is not None), "two sources: two gains, the y and g counts"
+    out = np.zeros((g.C, gains * g.K + gains + (2 if two else 0)), np.uint32)
+    for i, nb in enumerate([norm_bits] + ([] if norm2_bits is None else [norm2_bits])):
+        _, w1 = head_inputs(g, np.zeros((1, g.D), np.uint16), nb)
+        out[:, i * g.K:(i + 1) * g.K] = w1.reshape(g.C, g.K).view(np.uint32)
     if counts is not None:
-        out[:, g.K] = np.asarray(counts, np.uint32)
+        out[:, gains * g.K] = np.asarray(counts, np.uint32)
+    if gains == 2:
+        out[:, 2 * g.K + 1] = select
+    if two:
+        out[:, 2 * g.K + 2] = np.asarray(counts2, np.uint32)
+        out[:, 2 * g.K + 3] = np.asarray(gcounts, np.uint32)
     return out
 
 
-def small_uploads(g, norm_bits, counts=None) -> List[Upload]:
+def head_uploads(g, norm_bits, counts=None, norm2_bits=None, select=0, counts2=None, gcounts=None) -> List[Upload]:
+    """The heads' wt (head_words): with two gains, uploaded again before a pass to set its gain (select)."""
+    hw = head_words(g, norm_bits, counts, norm2_bits, select, counts2, gcounts)
+    return [Upload("wt", hw[c0:c0 + n][None], x0, g.YH, n, 1, hw.shape[1]) for x0, n, c0 in x_runs(g)]
+
+
+def small_uploads(g, norm_bits, counts=None, norm2_bits=None, select=0, counts2=None, gcounts=None) -> List[Upload]:
     """Heads' and row ends' wt (a few KB). counts: words each head forwards on a hand-off receive
-    (head order; gen/handoff.py plan_json head counts), None in the standalone program."""
-    hw = head_words(g, norm_bits, counts)
-    out = [Upload("wt", hw[c0:c0 + n][None], x0, g.YH, n, 1, hw.shape[1]) for x0, n, c0 in x_runs(g)]
+    (head order; gen/handoff.py plan_json head counts), None in the standalone program. norm2_bits, select: the
+    second gain (mtp.norm) and the gain of the next pass (gen/lmhead.py --gains 2)."""
+    out = head_uploads(g, norm_bits, counts, norm2_bits, select, counts2, gcounts)
     base = (np.arange(g.R, dtype=F32) * F32(g.M)).view(np.uint32)
     out += [Upload("wt", base[r0:r0 + n].reshape(n, 1, 1), g.XR, y0, 1, n, 1) for y0, n, r0 in y_runs(g)]
     return out

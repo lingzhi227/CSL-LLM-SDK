@@ -1,5 +1,7 @@
 # Speculative decoding with the checkpoint's MTP layer (design note)
 
+> **rc3.** This note was written for the previous release, rc2: where it says "the release", it means rc2, which did not have speculative decoding. rc3 builds it with 3 drafts per pass and the MTP region in the middle strip: see [architecture](architecture.md#11-the-mtp-region-and-its-lanes).
+
 **Status.** Speculative decoding is not part of the rc2 release. Its code (the MTP region program, the versioned
 GDN state, the head's verdict, the drafting loop on the host and the acceptance tools) is in the development tree,
 not in this release; [future work](future-work.md#speculative-decoding-with-the-mtp-layer) summarizes where it

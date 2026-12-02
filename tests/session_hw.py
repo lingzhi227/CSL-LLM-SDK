@@ -10,8 +10,13 @@ inputs per position and the judged [position, token] of every generated token).
         --idle-after 2 --idle-s 1800 --stop 4:32 --replay 3 \\
         --fresh evidence/hwafer4l-rc2-sunny-hw-001/result-hwafer4l-rc2-sunny.json \\
         --out tests/result-session-hw.json --mode hw --artifact A
+    # --single W (repeatable): after the replay, each single-prompt workload W (prompt_ids, max_new_tokens) as its own
+    # new conversation; its record keeps the turn and its conversation, also written as OUT-<name>-conv.json
+    # (tests/long_oracle.py --run)
     # --long host/workloads/long_mlp_py.json: then a new conversation of that prompt run to the KV limit
-    # (finish "context"), a turn that must raise ContextFull, a new conversation and a short turn again
+    # (finish "context"), a turn that must raise ContextFull, a new conversation and a short turn again; the long
+    # conversation is also written as OUT-long-conv.json (tests/long_oracle.py --run) and its record has
+    # by_position (cycles per 1,024 positions, prompt and reply alike)
 """
 import argparse
 import json
@@ -72,6 +77,9 @@ def main():
     p.add_argument("--stop", default="4:32", help="T:N: stop_turn in turn T after N tokens ('' for none)")
     p.add_argument("--replay", type=int, default=3, help="after new_conversation, the first K turns again")
     p.add_argument("--fresh", type=Path, help="a fresh-load closed-loop result of turn 1's prompt (generate)")
+    p.add_argument("--single", type=Path, action="append", default=[],
+                   help="a single-prompt workload (prompt_ids, max_new_tokens) run as its own new conversation after "
+                        "the replay (repeatable)")
     p.add_argument("--long", type=Path, help="a workload run as a new conversation to the KV limit (prompt_ids)")
     p.add_argument("--long-ignore-eos", action="store_true",
                    help="the long turn runs past the model's EOS (no EOS ids), so it reaches the KV limit")
@@ -115,6 +123,16 @@ def main():
             out["replay"] = again
             out["checks"]["replay_equals_first"] = all(
                 x["generated"] == y["generated"] for x, y in zip(again, turns) if x["turn"] != stop_t)
+        if a.single:                       # single-prompt workloads, one new conversation each
+            out["singles"] = {}
+            for wp in a.single:
+                sw = json.loads(wp.read_text())
+                s.new_conversation(allow_reload=s.info["reset"] == "reload")
+                rec = run_turn(s, sw["name"], dict(user=sw["name"], ids=sw["prompt_ids"], max_new=sw["max_new_tokens"]))
+                conv = conversation([rec])
+                out["singles"][sw["name"]] = dict(rec, conversation=conv)
+                a.out.with_name(f"{a.out.stem}-{sw['name']}-conv.json").write_text(
+                    json.dumps(dict(workload=sw["name"], conversation=conv)) + "\n")
         if a.long:                         # a conversation to the KV limit, then ContextFull, then a new one
             from host.session import ContextFull
             lw = json.loads(a.long.read_text())
@@ -123,6 +141,12 @@ def main():
                            eos_ids=() if a.long_ignore_eos else None)
             out["long"] = rec
             out["checks"]["long_to_the_limit"] = rec["finish"] == "context" and s.position == s.capacity
+            # the long conversation for the oracle (tests/long_oracle.py --run), and its prompt rate
+            a.out.with_name(a.out.stem + "-long-conv.json").write_text(
+                json.dumps(dict(workload=lw["name"], conversation=conversation([rec]))) + "\n")
+            pre_s = rec["prefill_cycles"] / 749e6
+            log(f"long prompt: {len(rec['fed'])} positions in {pre_s:.1f} s on the wafer "
+                f"({len(rec['fed']) / pre_s if pre_s else 0:.0f} positions/s)")
             try:
                 run_turn(s, "after", dict(user="one more", ids=[198], max_new=8))
                 out["checks"]["context_full_raised"] = False

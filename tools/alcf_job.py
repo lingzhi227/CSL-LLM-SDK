@@ -1,19 +1,19 @@
 """Run one spatial experiment on ALCF CS-3: compile on the cluster, then run the test.
 
-    python3 tools/alcf_job.py submit rc2-sunny-001 \
-        --layout debug/real/hwafer4l-rc2/layout.csl \
+    python3 tools/alcf_job.py submit rc3-sunny-001 \
+        --layout debug/ib/wafer/layout.csl \
         --flags=--params=MEMCPYH2D_DATA_1_ID:10 --compile-mem 48 \
         --test "-m host.generate --model $QWEN38_MODEL --workload host/workloads/sunny_morning.json \
-                --device wafer --plan debug/real/hwafer4l-rc2/plan.json --out tests/result-sunny.json"
-    python3 tools/alcf_job.py status rc2-sunny-001
-    python3 tools/alcf_job.py rerun  rc2-sunny-001 --test "..."   # same artifact, run again
-    python3 tools/alcf_job.py fetch  rc2-sunny-001      # -> runs/<name>/
-    python3 tools/alcf_job.py register rc2-old-001      # put a run compiled before keys into the cache
+                --device wafer --plan debug/ib/wafer/plan.json --out tests/result-sunny.json"
+    python3 tools/alcf_job.py status rc3-sunny-001
+    python3 tools/alcf_job.py rerun  rc3-sunny-001 --test "..."   # same artifact, run again
+    python3 tools/alcf_job.py fetch  rc3-sunny-001      # -> runs/<name>/
+    python3 tools/alcf_job.py register rc3-old-001      # put a run compiled before keys into the cache
 
 (--flags takes its value after "=", since the value itself starts with "--".)
 
 Compiles are the bottleneck (a full-wafer build is 80-150 min of cluster compile plus a ~20 min load), so:
-  * every submit computes a compile key: a hash of what cslc reads (every .csl file shipped, the layout,
+  * every submit computes a compile key: a hash of what cslc reads (the layout and the .csl files it reaches,
     the flags, the SDK). When an artifact with that key exists in ARTIFACT_CACHE, the run reuses it and
     does not compile; a submit whose key is being compiled by another run waits for that build.
     A host-side or test-only change therefore costs no compile: submit it under a new name (the new tree's
@@ -52,6 +52,18 @@ users): runs are niced, and keep --threads modest (<= 8) and at most a few runs 
     python3 tools/alcf_job.py status NAME; python3 tools/alcf_job.py fetch NAME
 
 (DIR: a layout generated locally, e.g. by gen/mlp.py; FW, FH: its program size plus 7 columns and 2 rows.)
+
+A sim job stops itself on a simulator FATAL (`FATAL:` or `Stopping due to fatal` in a sim.log of its run dir, checked
+every 30 s): job.out gets `FAIL sim FATAL <line>` and the job's process group is killed, as at the deadline.
+
+Waiting: one call, not a hand-written loop:
+
+    python3 tools/alcf_job.py wait NAME [NAME ...] --timeout 14400 [--quiet-max 30]
+
+returns as soon as one of the jobs ends (DONE / FAIL in job.out), shows a failure signature (a FATAL in sim.log;
+`stalled`, `RuntimeError` or `Traceback` in run.log), or the timeout passes; with --quiet-max M also when a running
+CS-3 job's run.log has not grown for M minutes (not for sims: their f_init is silent for hours). It prints each job's
+state and its last relevant lines and exits 0 only if every job is DONE. One ssh per node per minute.
 
 `--node auto` (the default) sends a sim run to the least-loaded node (load per core; the shared ALCF user
 nodes count 1.5x): alcf = cer-usn-01 and alcf2 = cer-usn-02 (CS-3 jobs are always submitted from
@@ -158,24 +170,93 @@ print("ARTIFACT", art)
 '''
 
 # The compile key: everything cslc reads. CSL programs import only .csl files and SDK modules (<memcpy/...>,
-# <layout>, ...), and parameters come from the flags, so the key hashes every .csl file of the run directory
-# (path and bytes; the compile's own output directory out/ excluded), the layout path, the flags (whitespace
-# normalized) and the SDK. A change to tests, host code, docs or data files keeps the key; any .csl change,
-# even in a module this layout does not import, makes a new one (safe side).
-KEY_FN = r"""import hashlib, os, sys
+# <layout>, ...), and parameters come from the flags, so the key hashes the layout and the .csl files it reaches
+# (its @set_tile_code programs and, recursively, their @import_module files, resolved like cslc: relative to the
+# importing file, the shipped tree as root; path and bytes), the layout path, the flags (whitespace normalized) and
+# the SDK. Adding or changing a .csl file the layout does not reach (e.g. a flag-gated program) keeps the key; any
+# change to a reached file makes a new one. If the scan cannot resolve the imports (a computed path, a file outside
+# the tree), the key hashes every shipped .csl file as before ("keyall", printed on stderr). Keys of this scheme
+# ("closure") differ from the earlier ones once: `register NAME` re-keys an older run into the cache.
+KEY_FN = r"""import hashlib, os, re, sys
 from pathlib import Path
 SDK = "cs_sdk-2.10 SdkCompiler (venv-2.10.1)"
+_STR = re.compile(r'"([^"\n]*)"')
+_COMMENT = re.compile(r'//[^\n]*')
+
+
+def _refs(text, call):
+    # string literals of the first argument of every `call(` ... (an `if (c) "a" else "b"` gives both); None if one
+    # is not a literal (a computed path)
+    out, i = [], 0
+    while True:
+        i = text.find(call + "(", i)
+        if i < 0:
+            return out
+        j, depth, k = i + len(call) + 1, 1, i + len(call) + 1
+        while k < len(text) and depth > 0:
+            depth += {"(": 1, ")": -1}.get(text[k], 0)
+            k += 1
+        arg = text[j:k - 1]
+        if call == "@set_tile_code":                     # (x, y, "prog", ...): the third argument
+            lits = _STR.findall(arg)
+            if not lits:
+                return None
+            out.append(lits[0])
+        else:
+            head = arg.split(",")[0] if not arg.lstrip().startswith("if") else arg.split(" else ")[0] + " else " \
+                + arg.split(" else ")[1].split(",")[0]
+            lits = _STR.findall(head)
+            if not lits:
+                return None
+            out += lits
+        i = k
+
+
+def closure(root, layout):
+    # the .csl files (relative to root) the layout reaches, or None if a reference cannot be resolved
+    root = os.path.realpath(root)
+    todo, seen = [os.path.normpath(layout)], set()
+    while todo:
+        f = todo.pop()
+        if f in seen:
+            continue
+        seen.add(f)
+        text = _COMMENT.sub("", Path(root, f).read_text())
+        for call in ("@import_module", "@set_tile_code"):
+            refs = _refs(text, call)
+            if refs is None:
+                return None
+            for r in refs:
+                if r.startswith("<"):                    # an SDK module (the SDK is in the key)
+                    continue
+                g = os.path.normpath(os.path.join(os.path.dirname(f), r))
+                if g.startswith("..") or not os.path.isfile(os.path.join(root, g)):
+                    return None
+                todo.append(g)
+    return sorted(seen)
 
 
 def key(root, layout, flags):
+    files = None
+    try:
+        files = closure(root, layout)
+    except (OSError, UnicodeDecodeError, IndexError):
+        files = None
+    scheme = "closure"
+    if files is None:                                    # the earlier scheme: every shipped .csl file
+        scheme = "keyall"
+        print("compile key: the import scan did not resolve, hashing every .csl file", file=sys.stderr)
+        files = []
+        for d, dirs, names in os.walk(root):
+            rel = os.path.relpath(d, root)
+            if rel == ".":
+                dirs[:] = [x for x in dirs if x != "out" and not x.startswith("wio_flows_tmpdir")]
+            files += [os.path.normpath(os.path.join(rel, n)) for n in names if n.endswith(".csl") and not n.startswith("._")]
+        files.sort()
     h = hashlib.sha256(f"{SDK}\nlayout {layout}\nflags {' '.join(flags.split())}\n".encode())
-    files = []
-    for d, dirs, names in os.walk(root):
-        rel = os.path.relpath(d, root)
-        if rel == ".":
-            dirs[:] = [x for x in dirs if x != "out" and not x.startswith("wio_flows_tmpdir")]
-        files += [os.path.normpath(os.path.join(rel, n)) for n in names if n.endswith(".csl") and not n.startswith("._")]
-    for f in sorted(files):
+    if scheme == "closure":
+        h.update(b"scheme closure\n")
+    for f in files:
         data = Path(root, f).read_bytes()
         h.update(f"{f}\0{len(data)}\0".encode())
         h.update(data)
@@ -484,8 +565,26 @@ export PATH={sdk}:$PATH
 echo "sim start $(date -u +%FT%TZ) on $(hostname)"
 nice -n {nice} timeout -k {kill_after} {deadline} sh -c {cmd} > run.log 2>&1 &
 T=$!
+# a simulator FATAL stops the job (cs_python may keep running after the simulator died): every 30 s, the end of
+# each sim.log of this run (written since the start) is searched for the FATAL signatures
+(
+  while kill -0 $T 2>/dev/null; do
+    sleep 30
+    F=$(find . -maxdepth 4 -name sim.log -newer .started 2>/dev/null | while read -r L; do
+          tail -c 2000000 "$L" | grep -m 1 -E "FATAL:|Stopping due to fatal"; done | head -n 1)
+    if [ -n "$F" ]; then
+      echo "FAIL sim FATAL $F"
+      kill -TERM -$T 2>/dev/null
+      sleep 5
+      kill -9 -$T 2>/dev/null
+      break
+    fi
+  done
+) &
+W=$!
 wait $T
 rc=$?
+kill $W 2>/dev/null
 # timeout leads its own process group (pgid = its PID): KILL whatever is left in it, also after a normal exit
 kill -9 -$T 2>/dev/null     # dash: no -- before a negative pgid
 case $rc in 124|137) echo "DEADLINE {deadline} s reached (rc $rc: 124 stopped by TERM, 137 KILLed {kill_after} s later)";; esac
@@ -508,6 +607,97 @@ def sim(a):
     remote(f"cd {shlex.quote(dest)} && setsid -f sh job.sh > job.out 2>&1 < /dev/null", session=sess)
     remember_node(a.name, a.node)
     print(remote(f"sleep 3; cat {dest}/job.out", session=sess))
+
+# ---------------------------------------------------------------- wait
+WAIT_SH = r"""for n in {names}; do
+  d={root}/$n
+  echo "@@JOB $n"
+  if [ ! -d "$d" ]; then echo "@@MISSING"; continue; fi
+  grep -E '^(DONE|FAIL)' "$d/job.out" 2>/dev/null | tail -n 3 | sed 's/^/@@END /'
+  find "$d" -maxdepth 4 -name sim.log 2>/dev/null | while read -r L; do
+    tail -c 2000000 "$L" | grep -m 2 -E 'FATAL:|Stopping due to fatal'; done | head -n 2 | sed 's/^/@@FATAL /'
+  tail -c 300000 "$d/run.log" 2>/dev/null | grep -E 'stalled|RuntimeError|Traceback' | tail -n 2 | sed 's/^/@@SIG /'
+  if [ -f "$d/run.log" ]; then echo "@@AGE $(( $(date +%s) - $(stat -c %Y "$d/run.log") ))"; fi
+  tail -n 3 "$d/run.log" 2>/dev/null | cut -c1-200 | sed 's/^/@@LAST /'
+done"""
+
+
+def _wait_poll(node, names):
+    """{name: dict(state, lines, age)} of jobs on one node, from one ssh."""
+    out = remote(WAIT_SH.format(names=" ".join(shlex.quote(n) for n in names), root=NODES[node]["root"]),
+                 timeout=120, session=NODES[node]["session"])
+    res, cur = {}, None
+    for line in out.splitlines():
+        if line.startswith("@@JOB "):
+            cur = res.setdefault(line[6:], dict(end=[], fatal=[], sig=[], last=[], age=None, missing=False))
+        elif cur is None:
+            continue
+        elif line == "@@MISSING":
+            cur["missing"] = True
+        elif line.startswith("@@AGE "):
+            cur["age"] = int(line[6:])
+        else:
+            for tag, key in (("@@END ", "end"), ("@@FATAL ", "fatal"), ("@@SIG ", "sig"), ("@@LAST ", "last")):
+                if line.startswith(tag):
+                    cur[key].append(line[len(tag):])
+    return res
+
+
+def _wait_state(r, hw, quiet_max):
+    """DONE / FAIL / FATAL / SIGNATURE / QUIET / RUNNING / MISSING of one polled job."""
+    if r["missing"]:
+        return "MISSING"
+    fails = [l for l in r["end"] if "FAIL" in l]
+    done = [l for l in r["end"] if l.startswith("DONE")]
+    if fails:
+        return "FAIL"
+    if done:
+        m = re.search(r"rc=(\d+)", done[-1])
+        return "DONE" if m is None or m.group(1) == "0" else "FAIL"
+    if r["fatal"]:
+        return "FATAL"
+    if r["sig"]:
+        return "SIGNATURE"
+    if hw and quiet_max and r["age"] is not None and r["age"] > 60 * quiet_max:
+        return "QUIET"
+    return "RUNNING"
+
+
+def wait(a):
+    """Wait for runs (sims on any node, CS-3 runs) until one ends or shows a failure signature, or the timeout."""
+    import time
+    reg = json.loads(REGISTRY.read_text()) if REGISTRY.exists() else {}
+    where = {n: (a.node or reg.get(n, "alcf")) for n in a.names}
+    hw = {n: a.node is None and n not in reg for n in a.names}          # CS-3 runs: not sent by `sim`
+    t_end = time.monotonic() + a.timeout
+    while True:
+        states, info = {}, {}
+        for node in sorted(set(where.values())):
+            names = [n for n in a.names if where[n] == node]
+            try:
+                polled = _wait_poll(node, names)
+            except (SystemExit, subprocess.TimeoutExpired) as e:  # a node not reachable: try again next minute
+                polled = {n: None for n in names}
+                print(f"wait: {node} not reachable ({str(e)[:120]})", file=sys.stderr)
+            for n in names:
+                r = polled.get(n)
+                info[n] = r
+                states[n] = "UNREACHABLE" if r is None else _wait_state(r, hw[n], a.quiet_max)
+        finished = [n for n, st in states.items() if st not in ("RUNNING", "UNREACHABLE")]
+        if finished or time.monotonic() >= t_end:
+            break
+        time.sleep(60)
+    for n in a.names:
+        r, st = info[n], states[n]
+        if st == "RUNNING" and time.monotonic() >= t_end:
+            st = "TIMEOUT"
+        print(f"{n} ({where[n]}{', CS-3' if hw[n] else ''}): {st}")
+        if r:
+            for key in ("end", "fatal", "sig", "last"):
+                for line in r[key]:
+                    print(f"  {key}: {line}")
+    sys.exit(0 if all(st == "DONE" for st in states.values()) else 1)
+
 
 def requeue(a):
     """Stop a run that waits for the hardware lock under an older job script (no cluster job held yet)
@@ -604,12 +794,17 @@ def main():
     for c in ("status", "fetch"):
         q = sub.add_parser(c); q.add_argument("name")
         q.add_argument("--node", choices=sorted(NODES), default=None, help="where the run lives (default: where sim sent it, else alcf)")
+    w = sub.add_parser("wait", help="wait until a run ends or shows a failure signature (FATAL, stalled, Traceback)")
+    w.add_argument("names", nargs="+")
+    w.add_argument("--timeout", type=int, required=True, help="seconds")
+    w.add_argument("--quiet-max", type=int, default=0, help="CS-3 runs: return if run.log has not grown for M minutes")
+    w.add_argument("--node", choices=sorted(NODES), default=None, help="where the runs live (default: where sim sent them, else alcf)")
     g = sub.add_parser("register", help="add an already compiled run to the artifact cache"); g.add_argument("name")
     sub.add_parser("pack", help="internal: submit's packing step, run on the host that holds the tree")
     a = p.parse_args()
     require_site(a.cmd)
     {"submit": submit, "rerun": rerun, "sim": sim, "requeue": requeue, "status": status, "fetch": fetch, "pack": pack_cmd,
-     "register": register}[a.cmd](a)
+     "register": register, "wait": wait}[a.cmd](a)
 
 
 if __name__ == "__main__":

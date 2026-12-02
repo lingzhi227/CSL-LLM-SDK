@@ -30,11 +30,11 @@ every position of the context, so the context is the smallest group's positions.
 Consumers
   gen/wafer.py --floorplan NAME   regions at the floorplan's origins, idle PEs on the rest of the extent,
                                   the floorplan and its pool summary in plan.json (`wafer.floorplan`)
-  gen/wafer.py --embed            Rect and free_rects: the idle PEs around the closed-loop program's regions,
-                                  vocabulary head and embedding table (the release program uses only these)
+  gen/wafer.py --embed            Rect and free_rects: the idle PEs around the regions, the vocabulary head and
+                                  the strip embedding table of the earlier program (rc2, 18,496 positions)
 
-The floorplans and placements below are the larger-context designs (far KV pools beside the regions, about
-44K positions; docs/future-work.md). The release program (18,496 positions) does not use them.
+The release program (rc3) uses the placement v3p-final-b16-trim: far KV pools beside the regions (44,352
+positions) and the MTP region in the middle strip (tools/build_rc3.sh).
 
     python3 gen/floorplan.py --name v3 [--nr 136] [--nr-mtp 208] [--max-hops H] [--json OUT]
     python3 gen/floorplan.py --placement v3p-final-b16 [--bands-json tools/data/v3p-final-b16-bands.json] [--json OUT]
@@ -318,6 +318,7 @@ def summary(fp: Floorplan, nr: int, nr_mtp: int, max_hops: Optional[int] = None,
 # ------------------------------------------------------------------------------------------------
 
 HEAD = Rect("lm_head", 697, 0, 58, 1167, "final norm + lm_head + argmax, K = 90 x M = 213 (docs/lmhead.md): built")
+HEAD_YH, HEAD_XR = 583, 28  # the head row and row-end column of HEAD (gen/lmhead.Geometry(**PROD).YH, .XR)
 HEAD12 = Rect("lm_head", 697, 0, 58, 876, "the same head with 12-bit lossless tiles (M = 284 rows per cell, "
                                           "875 row ends): not built")
 
@@ -677,6 +678,127 @@ def _today_balanced(fp: Floorplan, keep: Dict[str, int]) -> Placement:
             "heads: ~860 hops, +1.4k cycles per lookup"),))
 
 
+def _mtp_as_embedding(final: Placement, mtp_holders: bool = True) -> Placement:
+    """An option of the production placement for builds without the MTP region (the b16 milestone, 2026-12-01): the
+    MTP rectangle holds embedding records (whole PEs, csl/mlp/idle_holder.csl), and the bands with pages beyond the
+    binding groups' (the bottom bands, 296 far pages, and the west-column middle bands, 220) keep only as many strips
+    as the binding top bands' 200 far pages need (25 and 19), their freed strip PEs holding records too. So the cell
+    holders can give room to their run-time route code (docs/embedding.md §10.7) at the same context. Every other
+    rectangle as in `final`; the MTP's planned routes are left out. Track A2 takes the rectangle back."""
+    fp = final.fp
+    RW = fp.geom.RW
+    T, M, B = fp.strips
+    need = min(b.pages for b in final.bands)                      # the binding groups' far pages
+    bands = []
+    for b in final.bands:
+        lo, hi = (0, RW - 1) if fp.origins[b.region][0] == 0 else (RW + 1, 2 * RW)
+        in_m = b.y0 in range(M.y, M.y + M.h)
+        if in_m:
+            if lo == 0:
+                hi = MTP_RECT.x - 1
+            else:
+                lo = MTP_RECT.x + MTP_RECT.w
+        side = "west" if b.y0 in range(T.y, T.y + T.h) else "both"
+        keep = -(-need // b.Gy) if b.pages > need and -(-need // b.Gy) * b.Gy < b.pages else 99
+        bands.append(_band(fp, b.region, b.kv_group, b.y0, lo, hi, max_strips=keep, side=side, Gy=b.Gy))
+    emb = Rect("embedding MTP", MTP_RECT.x, MTP_RECT.y, MTP_RECT.w, MTP_RECT.h,
+               "option: the MTP rectangle as embedding holders until the MTP region is built (rows above y 605 extend "
+               "the top regions' south-arm columns; the rows below it, the bottom regions' north arms)")
+    reserved = tuple(emb if r.name == "mtp" and mtp_holders else r for r in final.reserved)
+    W2 = 2 * RW + 1
+    freed = []
+    for st in (M, B):                                             # the strip PEs no band, rectangle or region takes
+        occ = [b.rect() for b in bands] + list(reserved) + fp.regions() + [
+            Rect("outside", 0, 0, W2, st.y), Rect("outside", 0, st.y + st.h, W2, PROGRAM[1] - st.y - st.h),
+            Rect("gap column", RW, 0, 1, PROGRAM[1])]
+        freed += [Rect(f"embedding {st.name.split()[0]} {f.x}..{f.x + f.w - 1}", f.x, f.y, f.w, f.h,
+                       "option: strip PEs of the trimmed bands") for f in free_rects(W2, PROGRAM[1], occ)]
+    if not mtp_holders:                           # the trims alone (the MTP region stays): durable-room analyses
+        return Placement(final.name + "-trim", final.doc + "; option: the trimmed bands' strips hold embedding records",
+                         fp, reserved + tuple(freed), tuple(bands), final.embed_need, final.routes)
+    routes = tuple(r for r in final.routes if r.color is not None)
+    return Placement(final.name + "-mtpemb", final.doc + "; option: the MTP rectangle and the trimmed bands' strips "
+                     "hold embedding records", fp, reserved + tuple(freed), tuple(bands), final.embed_need, routes)
+
+
+# The MTP region's lanes on the integrated placement (docs/integrated-build.md §4), planned: one color and one route per
+# lane (a chain: a head row with two alternating colors), which the placeholders of tools/ci_integrated.py hold until
+# the real roles replace them; reserved in the placement, so the embedding plan and the far pools keep them free.
+# (name, color, rect) in wafer coordinates.
+# * e: region 0's head-row chain, then a lane to the MTP e port (the row-end column's top, taken from the EAST). No
+#   one color is free from region 0's east end across region 1's row-end column, so the lane changes color at a relay
+#   PE, the gap column's foot (MTP_E_RELAY; reserved: not an embedding holder).
+# * y: the MTP heads' chain from the highest head to the lowest (the vocabulary columns get their values ascending:
+#   docs/integrated-build.md §4.3), then from its west end north to y 563, east along it to the vocabulary head's east
+#   column and south into the head row's highest column from the NORTH (the first row near the MTP with a color free
+#   end to end).
+# * g: the vocabulary head row's chain, then a lane to the MTP g port (the row-end column's bottom, from the EAST).
+# * tag: the corner to the MTP norm root (the row-end column's top, from the EAST).
+# The arrival report (deciding head -> corner) is inside the vocabulary head: gen/lmhead.plan(two=True) colors it.
+MTP_LANE_COLORS = dict(e_chain=(11, 14), e_in=17, e=9, y_chain=(7, 11), y=9, g_chain=(2, 3), g=6, tag=15)
+MTP_E_RELAY = (348, 564)
+MTP_Y_ROW = 563             # the y lane's row: the first one near the MTP with a color free end to end
+MTP_TAG_ROW = 598           # the tag's row (likewise)
+
+
+def mtp_lanes(fp: Floorplan) -> List[Tuple[str, int, Rect]]:
+    g, M, C = fp.geom, fp.strips[1], MTP_LANE_COLORS
+    ox0, oy0 = fp.origins[0]
+    yh, last = oy0 + g.YH, M.y - 1                       # region 0's head row; the top regions' last row
+    xg = ox0 + g.RW                                      # the gap column
+    assert MTP_E_RELAY == (xg, last)
+    xm, ym = MTP_RECT.x, MTP_RECT.y
+    xe, ybot = xm + 321, ym + MTP_RECT.h - 1             # the MTP row-end column (gen/mtp.py x 321) and its last row
+    hx, hy, hw, hxr = HEAD.x, HEAD_YH, HEAD.w, HEAD_XR    # the vocabulary head: x 0, head row, width, corner column
+    tag_row, y_row = MTP_TAG_ROW, MTP_Y_ROW
+    return [("e chain: region 0 head row W -> E", c, Rect("e-chain", ox0, yh, g.RW - 1, 1)) for c in C["e_chain"]] + [
+        ("e lane: region 0 east end -> the relay", C["e_in"], Rect("e-exit", xg - 1, yh, 2, 1)),
+        ("e lane: down the gap column to the relay", C["e_in"], Rect("e-gap", xg, yh + 1, 1, last - yh)),
+        ("e lane: the relay -> east along the top regions' last row", C["e"], Rect("e-row", xg, last, xe + 2 - xg, 1)),
+        ("e lane: into the MTP e port from the east", C["e"], Rect("e-in", xe + 1, ym, 1, 1))] + [
+        ("y chain: MTP head row", c, Rect("y-chain", xm + 1, ym, 320, 1)) for c in C["y_chain"]] + [
+        ("y lane: from the lowest MTP head north", C["y"], Rect("y-up", xm + 1, y_row, 1, ym - y_row + 1)),
+        ("y lane: east to the vocabulary head's east column", C["y"], Rect("y-row", xm + 2, y_row, hx + hw - xm - 2, 1)),
+        ("y lane: south into the head row's highest column", C["y"], Rect("y-down", hx + hw - 1, y_row + 1, 1,
+                                                                            hy - y_row - 1))] + [
+        ("g chain: vocabulary head row", c, Rect("g-chain", hx, hy, hw, 1)) for c in C["g_chain"]] + [
+        ("g lane: vocabulary head -> MTP g port", C["g"], Rect("g-col", hx, hy + 1, 1, ybot - hy)),
+        ("g lane: into the MTP g port from the east", C["g"], Rect("g-row", xe + 1, ybot, hx - xe - 1, 1)),
+        ("tag: corner -> south along the corner column", C["tag"], Rect("t-col", hx + hxr, hy + 1, 1, tag_row - hy)),
+        ("tag: west along y 598", C["tag"], Rect("t-row", xe + 1, tag_row, hx + hxr - xe - 1, 1)),
+        ("tag: north along x 510, into the MTP norm root from the east", C["tag"], Rect("t-up", xe + 1, ym, 1,
+                                                                                         tag_row - ym))]
+
+
+def mtp_paths(fp: Floorplan) -> Dict[str, Tuple[Tuple[int, int], ...]]:
+    """The lanes' travel routes as gen/handoff.MtpTarget.paths: per travel, the corner points after its source (wafer
+    coordinates; the planner starts each at the source: the chain's exit head, the corner or the relay), the last one
+    its sink, or the port's east neighbour (e, g: the MTP region routes the port itself). The same routes mtp_lanes
+    reserves."""
+    g, M = fp.geom, fp.strips[1]
+    ox0, oy0 = fp.origins[0]
+    yh, last, xg = oy0 + g.YH, M.y - 1, ox0 + g.RW
+    xm, ym = MTP_RECT.x, MTP_RECT.y
+    xe, ybot = xm + 321, ym + MTP_RECT.h - 1
+    hx, hy, hw, hxr = HEAD.x, HEAD_YH, HEAD.w, HEAD_XR
+    return dict(
+        y=((xm + 1, MTP_Y_ROW), (hx + hw - 1, MTP_Y_ROW), (hx + hw - 1, hy)),     # lowest MTP head -> highest column
+        tag=((hx + hxr, MTP_TAG_ROW), (xe + 1, MTP_TAG_ROW), (xe + 1, ym), (xe, ym)),   # corner -> MTP norm root
+        g=((hx, ybot), (xe + 1, ybot)),                                          # lowest column -> the g port's east
+        e_in=((xg, yh), MTP_E_RELAY),                                            # region 0's east head -> the relay
+        e=((xe + 1, last), (xe + 1, ym)))                                        # the relay -> the e port's east
+
+
+def _with_mtp_lanes(p: Placement) -> Placement:
+    """The placement with the MTP lanes reserved (planned routes with colors: the embedding plan keeps them free) and
+    the e lane's relay PE (no embedding holder)."""
+    lanes = tuple(Route(f"{n} (planned)", r, c, False) for n, c, r in mtp_lanes(p.fp))
+    relay = Rect("e relay", MTP_E_RELAY[0], MTP_E_RELAY[1], 1, 1, "the e lane's relay (17 in from the north, 9 out "
+                 "to the east)")
+    return Placement(p.name, p.doc + "; the MTP lanes reserved (planned)", p.fp, p.reserved + (relay,), p.bands,
+                     p.embed_need, p.routes + lanes)
+
+
 def placements(geom: RegionGeometry = RegionGeometry()) -> Dict[str, Placement]:
     """The production placements of floorplan v3 (docs/context-max.md §11): the final one on v3-b16 (PRODUCTION)
     and on v3 (the option), and today's two on the production floorplan v3-b16."""
@@ -690,7 +812,8 @@ def placements(geom: RegionGeometry = RegionGeometry()) -> Dict[str, Placement]:
     fp16 = fps["v3-b16"]
     T, M, B = fp16.strips
     out = [final16, final, _today(fp16, final16),
-           _today_balanced(fp16, {T.name: 10, M.name: 9, B.name: 13})]
+           _today_balanced(fp16, {T.name: 10, M.name: 9, B.name: 13}), _mtp_as_embedding(final16),
+           _with_mtp_lanes(_mtp_as_embedding(final16, mtp_holders=False))]
     return {p.name: p for p in out}
 
 

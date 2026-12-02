@@ -1,5 +1,7 @@
 # Wafer floorplan (design note)
 
+> **rc3.** This note was written for the previous release, rc2: where it says "the release", it means rc2, which did not have floorplan v3 and the MTP layer. rc3 builds floorplan v3 with the MTP region: see [architecture](architecture.md#1-the-wafer-map).
+
 **Status.** The release uses the as-built floorplan: four regions in a 2 x 2 snake by columns, the vocabulary head
 east of them and the embedding table south ([architecture §1](architecture.md#1-the-wafer-map)); §1 summarizes it.
 The larger-context floorplan v3, with KV strips between the region rows, is an unreleased design

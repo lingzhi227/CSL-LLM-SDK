@@ -139,23 +139,29 @@ def cache_words(K, V, T, NP, NR, kv, col_dims, pos=None):
     return out.reshape(NP, KP.NC, -1)
 
 
-def step_positions(steps, t0, l0, NL, schedule=None):
+def step_positions(steps, t0, l0, NL, schedule=None, pg=1):
     """(position, layer) of every step: consecutive positions from (t0, l0), or `schedule` = the position of
-    every pass of NL steps from layer 0 (streamed verify: a rollback repeats positions)."""
+    every pass of NL steps from layer 0 (streamed verify: a rollback repeats positions). pg > 1 (P-groups,
+    docs/dataflow.md §11): a pass holds pg consecutive positions, its steps layer by layer, positions inner."""
+    if pg > 1:
+        sched = list(schedule) if schedule is not None else [t0 + i for i in range(steps // NL)]
+        assert l0 == 0 and steps == NL * len(sched) and len(sched) % pg == 0
+        assert all(sched[g + i] == sched[g] + i for g in range(0, len(sched), pg) for i in range(pg)), "groups"
+        return [(int(sched[g + i]), l) for g in range(0, len(sched), pg) for l in range(NL) for i in range(pg)]
     if schedule is None:
         return [(t0 + (l0 + s) // NL, (l0 + s) % NL) for s in range(steps)]
     assert l0 == 0 and steps == NL * len(schedule)
     return [(int(t), l) for t in schedule for l in range(NL)]
 
 
-def packets(q, K, V, steps, t0, l0, NL, kv, col_dims, pk, schedule=None, appended=None):
+def packets(q, K, V, steps, t0, l0, NL, kv, col_dims, pk, schedule=None, appended=None, pg=1):
     """Column packet of every step for every slice, (8, steps, QW) uint32 words (pk: gen.kv_pool.packet_layout,
     with_tag: the step's position in word `tag`). schedule: step_positions; appended (optional): the K, V rows
     each step appends, (steps, 256) each (default K[l][t], V[l][t])."""
     halves = pk["halves"]
     QW = -(-halves // 2)
     out = np.zeros((KP.NC, steps, 2 * QW), np.uint16)
-    tl = step_positions(steps, t0, l0, NL, schedule)
+    tl = step_positions(steps, t0, l0, NL, schedule, pg)
     for s in range(steps):
         t, l = tl[s]
         k_row, v_row = (K[l][t], V[l][t]) if appended is None else (appended[0][s], appended[1][s])
@@ -247,14 +253,19 @@ def pool_reduce(plan, per_page, op=None, kind="red", c=None, t=0):
     return total(0)
 
 
-def engine_order(inp, plan, steps, t0, l0=0, schedule=None, caches=None):
+def engine_order(inp, plan, steps, t0, l0=0, schedule=None, caches=None, pg=1, slots=None):
     """Every step's outputs: o, ob (steps, 6, 256), m, l total, r (steps, 6), and per page l_r (steps, NP, 6)
     and p16 (steps, NP, s, 6) as lists. inp: q (steps, 6, 256), K, V (NL, positions, 256) bf16 values
     (the prefill and every appended position). plan: gen.kv_pool.KVPool.ref_plan(). Streamed verify:
-    schedule (step_positions) and caches[step] = (K, V) as the step sees them (rollback_caches)."""
+    schedule (step_positions) and caches[step] = (K, V) as the step sees them (rollback_caches).
+    A window (plan["positions_at"]; docs/mtp.md §7.8): each slot holds the last position written to it, in the
+    order of the steps (after a rejection a slot may hold a rejected draft's later position); slots (NP, NR): that
+    map for a one-step call whose caller keeps it (ref/mtp_engine), else it starts from the prefill's."""
     NP, NL, kv, cd = plan["NP"], plan["NL"], plan["kv"], plan["col_dims"]
-    tl = step_positions(steps, t0, l0, NL, schedule)
+    tl = step_positions(steps, t0, l0, NL, schedule, pg)
     tn = max(t for t, _ in tl) + 1                                        # positions any step can see
+    if slots is not None:                  # a window's slots may hold a later position (a rejected draft's write)
+        tn = max(tn, int(np.asarray(slots).max()) + 1)
     if caches is None:
         Ks = to_f16(stored_values(np.asarray(inp["K"])[:, :tn], kv, cd))
         Vs = to_f16(stored_values(np.asarray(inp["V"])[:, :tn], kv, cd))
@@ -264,8 +275,18 @@ def engine_order(inp, plan, steps, t0, l0=0, schedule=None, caches=None):
     srow = plan["srow"]
     xs = KP.XS
     P = slot_positions(NP, plan["NR"], plan["positions"])                # the pool's page map
+    window = "positions_at" in plan
+    if window and slots is None:                                         # the prefill's slots, per layer
+        phys = [slot_positions(NP, plan["NR"], plan["positions_at"](t0 - 1)).copy() for _ in range(NL)]
     for st in range(steps):
         t, l = tl[st]
+        if window:                                                       # a window: the slots as written
+            if slots is None:
+                b, j = plan["where"](t)
+                phys[l][b, j] = t
+                P = phys[l]
+            else:
+                P = np.asarray(slots, np.int64)
         if caches is not None:
             Ks = to_f16(stored_values(np.asarray(caches[st][0])[:, :tn], kv, cd))
             Vs = to_f16(stored_values(np.asarray(caches[st][1])[:, :tn], kv, cd))
@@ -313,46 +334,51 @@ def engine_order(inp, plan, steps, t0, l0=0, schedule=None, caches=None):
     return out
 
 
-def transformers_f64(inp, plan, steps, t0, l0=0, schedule=None, caches=None):
+def transformers_f64(inp, plan, steps, t0, l0=0, schedule=None, caches=None, pg=1):
     """softmax(q K^T / 16) V over positions <= t in float64, on the stored cache values (the same FP8
     round trip as the device), per step (schedule, caches: as engine_order)."""
     NL, kv, cd = plan["NL"], plan["kv"], plan["col_dims"]
     Ks = stored_values(inp["K"], kv, cd).astype(np.float64)
     Vs = stored_values(inp["V"], kv, cd).astype(np.float64)
     o = np.zeros((steps, NH, HD))
-    tl = step_positions(steps, t0, l0, NL, schedule)
+    tl = step_positions(steps, t0, l0, NL, schedule, pg)
     for st in range(steps):
         t, l = tl[st]
         if caches is not None:
             Ks = stored_values(caches[st][0], kv, cd).astype(np.float64)
             Vs = stored_values(caches[st][1], kv, cd).astype(np.float64)
-        sc = np.asarray(inp["q"][st], np.float64) @ Ks[l][:t + 1].T * G.SCALE
+        lo = max(0, t + 1 - plan["NP"] * plan["NR"]) if "positions_at" in plan else 0    # a window: the last NP NR
+        sc = np.asarray(inp["q"][st], np.float64) @ Ks[l][lo:t + 1].T * G.SCALE
         sc -= sc.max(-1, keepdims=True)
         p = np.exp(sc)
         p /= p.sum(-1, keepdims=True)
-        o[st] = p @ Vs[l][:t + 1]
+        o[st] = p @ Vs[l][lo:t + 1]
     return o
 
 
-def rollback_inputs(inp, alt, T0, NL, schedule):
+def rollback_inputs(inp, alt, T0, NL, schedule, pg=1):
     """Streamed verify inputs of a position schedule (one pass of NL steps per entry, from layer 0): a pass
-    whose position comes again later is stale (a rejected draft's) and takes q, K, V from `alt`, the others
+    whose position or an earlier one comes again later is stale (a rejected draft's) and takes q, K, V from `alt`, the others
     (verified) from `inp` (inputs by position: q step (t - T0)·NL + l, K / V row t). Returns the steps' q
     (steps, 6, 256), the appended rows (K, V: (steps, 256) each), every step's cache as it sees it (the
     prefill < T0, then the appends in order), and which steps are verified."""
     sched = [int(t) for t in schedule]
-    stale = [any(sched[j] == t for j in range(i + 1, len(sched))) for i, t in enumerate(sched)]
+    # stale: a later pass rolls back to this position or before it (the positions after a rollback point were
+    # computed on the rejected drafts, whether or not the schedule reaches them again)
+    stale = [any(sched[j] <= t for j in range(i + 1, len(sched))) for i, t in enumerate(sched)]
     K, V = np.array(inp["K"], F32), np.array(inp["V"], F32)
     q, ka, va, caches, verified = [], [], [], [], []
-    for i, t in enumerate(sched):
+    order = [(i, l) for i in range(len(sched)) for l in range(NL)] if pg == 1 else \
+        [(g + j, l) for g in range(0, len(sched), pg) for l in range(NL) for j in range(pg)]   # the steps' order
+    for i, l in order:
+        t = sched[i]
         src = alt if stale[i] else inp
-        for l in range(NL):
-            q.append(np.asarray(src["q"][(t - T0) * NL + l], F32))
-            ka.append(np.asarray(src["K"][l][t], F32))
-            va.append(np.asarray(src["V"][l][t], F32))
-            K[l][t], V[l][t] = ka[-1], va[-1]
-            caches.append((K.copy(), V.copy()))
-            verified.append(not stale[i])
+        q.append(np.asarray(src["q"][(t - T0) * NL + l], F32))
+        ka.append(np.asarray(src["K"][l][t], F32))
+        va.append(np.asarray(src["V"][l][t], F32))
+        K[l][t], V[l][t] = ka[-1], va[-1]
+        caches.append((K.copy(), V.copy()))
+        verified.append(not stale[i])
     return dict(q=np.stack(q), appended=(np.stack(ka), np.stack(va)), caches=caches, verified=verified)
 
 

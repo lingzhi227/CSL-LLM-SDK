@@ -1,8 +1,8 @@
 """The two vocabulary-sized tables on the host (engine v0): token embedding and the head.
 
 Embedding: one bf16 row of `model.language_model.embed_tokens.weight` per token, sent to the wafer as
-bits by the host-driven loop (host/loop.py). The closed token loop has its own copy of the table on the
-wafer (host/embed_pack.py).
+bits by the host-driven loop (host/loop.py). The closed token loop keeps the table on the wafer, in the
+regions' cells (gen/embed_cells.py, host/embed_pack12.py).
 
 Head: final RMSNorm (`model.language_model.norm`, Qwen3_5RMSNorm: f32 math, scale
 1 + w, one bf16 rounding), then the BF16 `lm_head` (248,320 x 5120) as an f32
@@ -11,8 +11,8 @@ like the reference's `torch.argmax` over bf16 logits. The f32 accumulation order
 differs from torch's bf16 GEMM, so a logit within one bf16 step of the runner-up can
 round the other way; `Head.step` reports the top-2 gap so such near-ties are visible.
 
-`norm_bits` (logits / step): another RMSNorm gain instead of model.norm (the checkpoint's MTP layer has its
-own norm before the shared lm_head; speculative decoding is future work, docs/future-work.md).
+`norm_bits` (logits / step): another RMSNorm gain instead of model.norm, so the same head serves the
+MTP layer's drafts (lm_head(mtp.norm(y)), ref/mtp_engine.py), as the on-wafer head does (docs/mtp.md).
 
 Two orders (`Head(order=...)`):
   "host"    numpy's: the norm with np.mean, the GEMV as one f32 matrix product (default);
@@ -79,28 +79,34 @@ class Head:
     def normed(self, h_bits, norm_bits=None):
         """The head's normalized input (bf16 bits, hidden size): the vector the MTP layer takes as the main
         model's hidden state (model.norm(h)), in this head's order."""
-        w = self.norm_bits if norm_bits is None else norm_bits
         if self.order == "engine":
-            from ref.lmhead import engine_order
-            n = engine_order(self.plan, self.tiles, np.asarray(h_bits, np.uint16)[None], w)[2][0]
-            return f32_to_bf16(n[:self.table.shape[1]])
+            return self.logits_normed(h_bits, norm_bits)[1]
+        w = self.norm_bits if norm_bits is None else norm_bits
         return rms_norm(h_bits, (np.float32(1.0) + bf16_to_f32(w)).astype(np.float32), self.eps)
 
     def logits(self, h_bits, norm_bits=None):
         """bf16-rounded logits (as f32) for the hidden state after the last layer.
         norm_bits: the RMSNorm weight (bf16 bits) to use instead of model.norm (the MTP's mtp.norm)."""
+        return self.logits_normed(h_bits, norm_bits)[0]
+
+    def logits_normed(self, h_bits, norm_bits=None):
+        """(logits, normalized input bits) from one pass of the head: what the on-wafer head has after one
+        position (docs/mtp.md §4.6: a draft's token and its m_j for the next MTP depth come from one head
+        pass with mtp.norm as the gain)."""
+        w = self.norm_bits if norm_bits is None else norm_bits
         if self.order == "engine":
             from ref.lmhead import engine_order
-            w = self.norm_bits if norm_bits is None else norm_bits
-            return engine_order(self.plan, self.tiles, np.asarray(h_bits, np.uint16)[None], w)[0][0]
+            lg, _, n = engine_order(self.plan, self.tiles, np.asarray(h_bits, np.uint16)[None], w)
+            return lg[0], f32_to_bf16(n[0][:self.table.shape[1]])
         w1 = self.w_plus_one if norm_bits is None else (np.float32(1.0) + bf16_to_f32(norm_bits)).astype(np.float32)
-        n = bf16_to_f32(rms_norm(h_bits, w1, self.eps))
+        n_bits = rms_norm(h_bits, w1, self.eps)
+        n = bf16_to_f32(n_bits)
         if self.weight is not None:
-            return round_bf16(self.weight @ n)
+            return round_bf16(self.weight @ n), n_bits
         out = np.empty(self.table.shape[0], np.float32)
         for s in range(0, self.table.shape[0], self.tile_rows):
             out[s:s + self.tile_rows] = bf16_to_f32(self.table[s:s + self.tile_rows]) @ n
-        return round_bf16(out)
+        return round_bf16(out), n_bits
 
     def step(self, h_bits, forced=None, norm_bits=None):
         """Greedy next token plus the top-2 record.

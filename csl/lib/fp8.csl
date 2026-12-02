@@ -5,6 +5,10 @@
 //   scale_of(m)                     the group scale f32(max(m, 1e-10)) * f32(1/448)
 //   quantize_f16(x, n, s, out)      out[i] = kernel f16 operand of E4M3FN(f32(x[i] / s))
 //   quantize_group_f16(x, n, out)   absmax + scale_of + quantize_f16 in one pass; returns s
+//   quantize_f16_dsr(x, n, s, out)  quantize_f16 for a scale from x's own 128-group (no saturation clamp), with
+//                                   every operand view in an explicit DSR loaded once (DSRs 6..15 of each file):
+//                                   the compiler otherwise reloads every operand of every op (~4 stores each),
+//                                   which is most of the call's ~600 cycles at n = 16 / 32. Same results.
 //   codes_from_f16(h, n, codes)     u8 E4M3 codes (one per u16 word) from the f16 operands
 //   unpack6(even, odd, words, tmp)  repacked weight words -> two f16 operands per word
 // Every function is synchronous: it returns when its outputs are in memory.
@@ -212,6 +216,86 @@ fn quantize_from_abs(comptime clamp: bool, x: [*]f32, n: u16, scale: f32, out_f1
   @and16(B, B, @as(u16, 0x80));
   @add16(A, A, B);                           // -(T or U), sign bit still set
   @and16(OUT, OUT, A);                       // apply the sign of x
+}
+
+// ------------------------------------------------- quantize, explicit DSRs
+// The ops of quantize_from_abs(false, ...) in the same order on the same values (bit-identical results); each
+// operand view sits in its own DSR from its first to its last use, loaded once (save_address = false).
+const qd_xs = @get_dsr(dsr_dest, 8);   const qs_xs = @get_dsr(dsr_src0, 8);
+const qd_out = @get_dsr(dsr_dest, 9);  const qs_out = @get_dsr(dsr_src0, 9);
+const qd_xshi = @get_dsr(dsr_dest, 10); const qs_xshi = @get_dsr(dsr_src0, 10);
+const qd_ah = @get_dsr(dsr_dest, 11);  const qs_ah = @get_dsr(dsr_src0, 11);
+const qd_a = @get_dsr(dsr_dest, 12);   const qs_a = @get_dsr(dsr_src0, 12);  const qt_a = @get_dsr(dsr_src1, 12);
+const qd_b = @get_dsr(dsr_dest, 13);   const qs_b = @get_dsr(dsr_src0, 13);  const qt_b = @get_dsr(dsr_src1, 13);
+const qd_bh = @get_dsr(dsr_dest, 14);  const qs_bh = @get_dsr(dsr_src0, 14); const qt_bh = @get_dsr(dsr_src1, 14);
+const qd_c = @get_dsr(dsr_dest, 15);   const qs_c = @get_dsr(dsr_src0, 15);
+const qt_ch = @get_dsr(dsr_src1, 7);
+const qs_x = @get_dsr(dsr_src0, 7);    const qs_xhi = @get_dsr(dsr_src0, 6);
+
+fn ld(comptime r: anytype, d: mem1d_dsd) void { @load_to_dsr(r, d, .{ .save_address = false }); }
+
+fn quantize_f16_dsr(x: [*]f32, n: u16, scale: f32, out_f16: [*]f16) void {
+  @assert(n <= max_n);
+  const sb: u32 = @bitcast(u32, scale);
+  const J: i16 = 131 - @as(i16, (sb >> 23) & 0xFF);
+  const f_hi: u16 = @as(u16, (sb >> 13) & 0x3FF);
+  const f_lo: u16 = @as(u16, sb & 0x1FFF);
+  const c1: f16 = @bitcast(f16, 0x4C00 | f_hi);
+  const s2: u16 = (f_lo + 2) >> 2;
+  const s3: i16 = @as(i16, f_lo) - 4 * @as(i16, s2);
+  const c2: f16 = @as(f16, s2) * @as(f16, 0.00000762939453125);
+  var c3_bits: u16 = 0;
+  if (s3 == 1) { c3_bits = 0x0020; }
+  if (s3 == -1) { c3_bits = 0x8020; }
+  if (s3 == -2) { c3_bits = 0x8040; }
+  const c3: f16 = @bitcast(f16, c3_bits);
+  const two_k1: u16 = 17 + 2 * (f_hi >> 7);
+  const thr: f16 = @bitcast(f16, two_k1);
+  const rq: f16 = @bitcast(f16, rq_table[f_hi >> 4]);
+
+  const XS = d32(&xs, n);
+  const XSHI = hi16(&xs, n);
+  const A = d16(&ha, n);  const AH = dh(&ha, n);
+  const B = d16(&hb, n);  const BH = dh(&hb, n);
+  const C = d16(&hc, n);  const CH = dh(&hc, n);
+  const OUT = d16(@ptrcast([*]u16, out_f16), n);
+  ld(qd_xs, XS); ld(qs_xs, XS); ld(qs_x, d32(x, n)); ld(qs_xhi, hi16(x, n));
+  ld(qd_out, OUT); ld(qs_out, OUT); ld(qd_xshi, XSHI); ld(qs_xshi, XSHI);
+  ld(qd_ah, AH); ld(qs_ah, AH); ld(qd_a, A); ld(qs_a, A); ld(qt_a, A);
+  ld(qd_b, B); ld(qs_b, B); ld(qt_b, B); ld(qd_bh, BH); ld(qs_bh, BH); ld(qt_bh, BH);
+  ld(qd_c, C); ld(qs_c, C); ld(qt_ch, CH);
+
+  @fabss(qd_xs, qs_x);                                   // xs = |x|
+  @or16(qd_out, qs_xhi, @as(u16, 0x7FFF));              // sign mask of x
+  if (J >= 0) {
+    @add16(qd_xshi, qs_xshi, @as(u16, J) * 128 + 0x8000);
+  } else {
+    @fmuls(qd_xs, qs_xs, -@bitcast(f32, @as(u32, 127 + J) << 23));
+  }
+  @fs2h(qd_ah, qs_xs);
+  @fmulh(qd_ah, qs_ah, rq);
+  @and16(qd_a, qs_a, @as(u16, 0xFF80));                 // A = -T
+  @or16(qd_b, qs_a, @as(u16, 0x40));                    // B = -M
+  @fmulh(qd_bh, qs_bh, @as(f16, -256.0));               // B = +M
+  @fmachs(qd_xs, qs_xs, qt_bh, c1);
+  @fmachs(qd_xs, qs_xs, qt_bh, c2);
+  @sll16(qd_c, qs_a, @as(u16, 8));
+  @xor16(qd_c, qs_c, qt_b);
+  @and16(qd_c, qs_c, @as(u16, 0xFC00));
+  if (s3 == 0) {
+    @fmachs(qd_xs, qs_xs, qt_ch, thr);
+  } else {
+    var thr_c3: u16 = 0x3800 | ((two_k1 - 16) << 6);
+    if (s3 == -1) { thr_c3 = thr_c3 | 0x8000; }
+    if (s3 == -2) { thr_c3 = (thr_c3 - 0x0400) | 0x8000; }
+    ld(qd_bh, CH);                                      // an FMA needs its destination DSR id = its first source id
+    @fmach(qd_bh, qs_bh, qt_ch, @bitcast(f16, thr_c3));
+    @fmachs(qd_xs, qs_xs, qt_ch, c3);
+  }
+  @slr16(qd_b, qs_xshi, @as(u16, 8));
+  @and16(qd_b, qs_b, @as(u16, 0x80));
+  @add16(qd_a, qs_a, qt_b);
+  @and16(qd_out, qs_out, qt_a);
 }
 
 // ------------------------------------------------------------- u8 codes

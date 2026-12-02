@@ -19,6 +19,14 @@ Checks:
   launcher            python -m serve.server --device stub as a process: 503 while loading, ready, the client
                       script, SIGTERM during a reply and while idle (clean close), --max-hold, --idle-release, and
                       a turn longer than the idle release (in use: the CS-3 is kept, released after it)
+  conversation_reset  POST /v1/conversation/reset: the key, position 0 and a fresh prefill after it, queued behind a
+                      running reply (which finishes), the service stays ready
+  chat_end            the client clears the conversation at its start and its end; Ctrl-C at the prompt, Ctrl-D,
+                      /quit and a script's end all end the chat the same way
+  chat_ctrl_c         Ctrl-C during a streamed reply (the reply ends, then the reset), and a second Ctrl-C while the
+                      end waits (exit 130 at once; the next chat clears at its start)
+  released_message    "The service was released after 30 min without use. ..." from the client and the Mac helper;
+                      loading / ready / stopped told apart
 """
 import argparse
 import json
@@ -337,8 +345,9 @@ def launcher(fmt, a):
                             "--script", str(script), "--transcript", str(tmp / "t.md"), "--no-color"],
                            capture_output=True, text=True, timeout=60)
         assert r.returncode == 0, r.stdout + r.stderr
-        lines = [l for l in r.stdout.splitlines() if l.startswith("[wafer")]
-        assert len(lines) == 3 and "resident" in lines[1] and "resident" not in lines[2], r.stdout
+        lines = [l for l in r.stdout.splitlines() if l.startswith("Tokens ")]         # the tables' token rows
+        assert len(lines) == 3 and "cached)" in lines[1] and "cached" not in lines[2], r.stdout
+        assert r.stdout.count("Inference time (s) ") == 3 and r.stdout.count("Round trip time: ") == 3, r.stdout
         out["client_lines"] = lines
         time.sleep(2.5)                                   # idle: heartbeats, nothing kills it
         assert proc.poll() is None
@@ -366,9 +375,14 @@ def launcher(fmt, a):
                 out["in_use_reply_tokens"] = body["usage"]["completion_tokens"]
             if action == "reply":
                 long_msg = "many words " * 600
-                t = threading.Thread(target=lambda: http(base, "/v1/chat/completions",
-                                                         dict(messages=user(long_msg), max_tokens=2000), key=key, timeout=60),
-                                     daemon=True)
+
+                def reply_cut_by_sigterm():         # its answer is a 500 or a cut connection, by timing: either is fine
+                    try:
+                        http(base, "/v1/chat/completions", dict(messages=user(long_msg), max_tokens=2000), key=key,
+                             timeout=60)
+                    except Exception:
+                        pass
+                t = threading.Thread(target=reply_cut_by_sigterm, daemon=True)
                 t.start()
                 time.sleep(1.5)
                 proc.send_signal(signal.SIGTERM)
@@ -383,6 +397,259 @@ def launcher(fmt, a):
                 proc.kill()
     assert "maximum hold" in out["max_hold"] and "idle-release" in out["idle_release"], out
     assert "idle-release" in out["in_use_longer_than_idle"], out
+    return out
+
+
+# ---- ending a chat: POST /v1/conversation/reset and the client's Ctrl-C / quit / Ctrl-D ------------------------
+
+GREEK = "alpha beta gamma delta epsilon zeta eta theta iota kappa " * 60       # a ~1 s reply at the rc1 pace
+
+
+def chat_client(base, key, compact=True):
+    """serve/client.py's Chat on an in-memory output (the interactive path reads serve.client.input)."""
+    import io
+    from serve.client import Chat, Client, Style
+    out = io.StringIO()
+    args = argparse.Namespace(model="x", system=None, max_tokens=None, think=False, script=None, transcript=None,
+                              compact=compact, verbose=False)
+    return Chat(Client(base, key), args, Style(False), out=out), out
+
+
+class Typed:
+    """serve.client's input() for an interactive run: each item is a line, or an exception to raise."""
+
+    def __init__(self, *items):
+        self.items, self.calls = list(items), 0
+
+    def __enter__(self):
+        import serve.client
+        serve.client.input = self
+        return self
+
+    def __exit__(self, *exc):
+        import serve.client
+        del serve.client.input
+
+    def __call__(self, prompt=""):
+        self.calls += 1
+        item = self.items.pop(0) if self.items else EOFError()
+        if callable(item):                            # a step to take at that moment (it may raise)
+            item = item()
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+def ctrl_c_later(cond, timeout=20.0):
+    """A real SIGINT to the main thread (as the terminal sends Ctrl-C) once cond() holds."""
+    main = threading.main_thread().ident
+
+    def go():
+        end = time.monotonic() + timeout
+        while time.monotonic() < end and not cond():
+            time.sleep(0.01)
+        signal.pthread_kill(main, signal.SIGINT)
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    return t
+
+
+ENDED = "[conversation cleared; the service keeps running \u2014 qwen38-stop releases the CS-3]"
+ENDING = "[ending the chat: the reply finishes, then the conversation is cleared]"
+
+
+@check
+def conversation_reset(fmt, a):
+    """POST /v1/conversation/reset: the API key; position 0 afterwards and the next request prefills from 0; an
+    empty session is not reset again; a reset behind a running reply waits for it, and the reply is complete; the
+    service stays ready."""
+    key = "reset-key"
+    rig = Rig(fmt, http=True, api_key=key, reply=list(fmt.encode(GREEK)), speed=1.0)
+    out = {}
+    try:
+        status, err = http(rig.base, "/v1/conversation/reset", {})
+        assert status == 401 and err["error"]["code"] == "invalid_api_key", (status, err)
+        status, body = http(rig.base, "/v1/chat/completions", dict(messages=user("Letters."), max_tokens=20), key=key)
+        assert status == 200 and rig.session.position > 0
+        status, r = http(rig.base, "/v1/conversation/reset", {}, key=key)
+        assert status == 200 and r["status"] == "cleared" and r["context"]["used"] == 0, (status, r)
+        assert rig.session.position == 0 and rig.session.pending_token is None
+        assert rig.device.counters["resets"] == 1 and rig.sched.snapshot()["resets"] == 1
+        status, r2 = http(rig.base, "/v1/conversation/reset", {}, key=key)      # nothing on the chip: no new reset
+        assert status == 200 and rig.device.counters["resets"] == 1, r2
+        status, body = http(rig.base, "/v1/chat/completions", dict(messages=user("Letters."), max_tokens=20), key=key)
+        assert body["usage"]["prompt_tokens_details"]["cached_tokens"] == 0, body["usage"]
+        # behind a running reply: it finishes (all of it), then the reset. The order is read on the device side:
+        # what the session device saw when the reset reached it (its main thread runs turns and resets in order)
+        got, at_reset = {}, []
+        reset_on_device = rig.device._reset
+
+        def spy(done):
+            at_reset.append(dict(turns=rig.device.counters["turns"], position=rig.session.position,
+                                 running=rig.device._running.is_set()))
+            reset_on_device(done)
+        rig.device._reset = spy
+        turns_before = rig.device.counters["turns"]
+
+        def stream():
+            events, _ = sse(rig.base, "/v1/chat/completions", dict(messages=user("All the letters."), stream=True,
+                                                                   max_tokens=2000), key, timeout=60)
+            got["events"] = events
+        t = threading.Thread(target=stream, daemon=True)
+        t.start()
+        end = time.monotonic() + 20
+        while not rig.device._running.is_set() and time.monotonic() < end:     # the reply is on the wafer
+            time.sleep(0.005)
+        status, r3 = http(rig.base, "/v1/conversation/reset", {}, key=key, timeout=60)
+        t.join(timeout=30)
+        chunks = [e for _, e in got["events"] if e != "[DONE]"]
+        text = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"])
+        finish = [c["choices"][0]["finish_reason"] for c in chunks if c["choices"] and c["choices"][0]["finish_reason"]]
+        # the reset waited, and reached the device after the reply's turn had ended, with that conversation on the chip
+        assert status == 200 and r3["waited_s"] > 0, r3
+        assert len(at_reset) == 1 and at_reset[0]["turns"] == turns_before + 1 and not at_reset[0]["running"] \
+            and at_reset[0]["position"] > 0, (at_reset, turns_before)
+        assert finish == ["stop"] and text.strip() == GREEK.strip(), (finish, len(text))
+        assert rig.session.position == 0 and rig.device.counters["resets"] == 3
+        status, h = http(rig.base, "/health", key=key)
+        assert status == 200 and h["status"] == "ok", h
+        out.update(reset=r, reset_behind_reply=dict(waited_s=r3["waited_s"], reply_chars=len(text),
+                                                    device_at_reset=at_reset[0]))
+        return out
+    finally:
+        rig.close()
+
+
+@check
+def chat_end(fmt, a):
+    """serve/client.py: a chat clears the conversation at its start (one left by a client that died) and at its end;
+    Ctrl-C at the prompt, Ctrl-D, /quit and the end of a script end it the same way; the service stays ready."""
+    key = "chat-key"
+    rig = Rig(fmt, http=True, api_key=key)
+    out = {}
+    try:
+        # a conversation left on the chip (a client that died): the next chat starts from position 0
+        collect(rig.sched.submit(fmt.prompt_ids(user("Left behind by a dead client.")), max_tokens=16))
+        assert rig.session.position > 0
+        for name, typed in (("ctrl_c_at_prompt", ["First message.", KeyboardInterrupt()]),
+                            ("ctrl_d", ["First message.", EOFError()]),
+                            ("quit", ["First message.", "/quit"])):
+            resets = rig.device.counters["resets"]
+            chat, buf = chat_client(rig.base, key)
+            with Typed(*typed) as inp:
+                chat.run()
+            text = buf.getvalue()
+            assert "First message." in text and "resident" not in text, text          # fresh: nothing cached
+            assert text.rstrip().endswith(ENDED) and ENDING not in text, text
+            assert rig.session.position == 0 and rig.device.counters["resets"] == resets + 1 + (name == "ctrl_c_at_prompt"), \
+                (name, rig.device.counters)
+            assert inp.calls == 2, inp.calls
+            out[name] = text.strip().splitlines()
+            # the next chat's first message starts a new conversation on the chip (cached 0)
+        chat, buf = chat_client(rig.base, key)
+        chat.run(["Scripted, then the script ends."])
+        assert buf.getvalue().rstrip().endswith(ENDED) and rig.session.position == 0, buf.getvalue()
+        status, h = http(rig.base, "/health", key=key)
+        assert h["status"] == "ok", h
+        return out
+    finally:
+        rig.close()
+
+
+@check
+def chat_ctrl_c(fmt, a):
+    """serve/client.py: Ctrl-C during a streamed reply ends the chat (the reply ends first, then the reset); a second
+    Ctrl-C while the end waits exits at once (130), and the next chat clears the conversation at its start; the
+    service stays ready."""
+    key = "ctrl-c-key"
+    rig = Rig(fmt, http=True, api_key=key, reply=list(fmt.encode(GREEK)), speed=1.0)
+    out = {}
+    try:
+        # 1. Ctrl-C during the stream (once the reply is on the screen)
+        chat, buf = chat_client(rig.base, key)
+        ctrl_c_later(lambda: "alpha beta gamma" in buf.getvalue())
+        with Typed("All the Greek letters, please.") as inp:
+            chat.run()
+        text = buf.getvalue()
+        lines = text.strip().splitlines()
+        assert inp.calls == 1 and lines[-2:] == [ENDING, ENDED], lines[-4:]
+        assert rig.session.position == 0 and rig.sched.snapshot()["active"] == 0
+        assert rig.device.counters["turns"] == 1 and len(text) < len(GREEK), "the reply ended early (the stream closed)"
+        out["during_stream"] = lines[-3:]
+        # 2. a second Ctrl-C while the end waits (behind another client's long reply): exit 130 at once
+        held = {}
+
+        def first_ctrl_c():                           # at the prompt: another client's reply starts, then Ctrl-C
+            held["other"] = rig.sched.submit(fmt.prompt_ids(user("Another client's long reply.")), max_tokens=2000)
+            assert held["other"].next_event(timeout=20) is not None       # it is on the wafer
+            held["t0"] = time.monotonic()
+            ctrl_c_later(lambda: time.monotonic() - held["t0"] > 0.3)     # the second Ctrl-C, while the end waits
+            return KeyboardInterrupt()
+        chat, buf = chat_client(rig.base, key)
+        try:
+            with Typed(first_ctrl_c):
+                chat.run()
+            raise AssertionError("no exit")
+        except SystemExit as exc:
+            assert exc.code == 130, exc.code
+        other = held["other"]
+        waited = time.monotonic() - held["t0"]
+        text = buf.getvalue()
+        assert "[exited without waiting; the next chat clears the conversation when it starts]" in text, text
+        assert ENDED not in text and waited < 1.0 and not other.finished, (text, waited)
+        collect(other, timeout=60)                    # the other reply finishes; the queued reset then runs
+        end = time.monotonic() + 10
+        while rig.session.position != 0 and time.monotonic() < end:
+            time.sleep(0.01)
+        chat, buf = chat_client(rig.base, key)
+        chat.run(["Hi."])                              # the next chat: cleared at its start, a fresh conversation
+        assert "resident" not in buf.getvalue() and buf.getvalue().rstrip().endswith(ENDED), buf.getvalue()
+        out["double_ctrl_c"] = dict(exit=130, seconds=round(waited, 2), text=text.strip().splitlines())
+        status, h = http(rig.base, "/health", key=key)
+        assert h["status"] == "ok" and rig.session.position == 0, h
+        return out
+    finally:
+        rig.close()
+
+
+@check
+def released_message(fmt, a):
+    """A released service, said plainly: by the client (/health closing, a 503 closing answer) and by the Mac
+    scripts' status helper (exit 5); loading, ready and stopped are told apart."""
+    sys.path.insert(0, str(ROOT / "serve/mac"))
+    import qwen38_mac
+    plain = "The service was released after 30 min without use. Run qwen38-start to load it again."
+    key = "rel-key"
+    rig = Rig(fmt, http=True, api_key=key)
+    out = {}
+    try:
+        st = rig.service.state
+        st.idle_release_s, st.stop_reason = 1800.0, "not used for 30 min (--idle-release)"
+        st.phase = "closing"
+        chat, buf = chat_client(rig.base, key)
+        for call in (chat.wait_ready, chat.reset):
+            try:
+                call()
+                raise AssertionError(f"{call.__name__}: no exit")
+            except SystemExit as exc:
+                assert str(exc) == plain, str(exc)
+        out["client"] = plain
+    finally:
+        rig.close()
+    tail = ["[10:00:00] session idle 29 min", "[10:00:01] stopping: not used for 30 min (--idle-release)",
+            "[10:00:05] CS-3 released"]
+    cases = dict(released=(dict(running=False, log_tail=tail), 5, plain),
+                 stopped=(dict(running=False, log_tail=["[10:00:01] stopping: signal SIGTERM"]), 4, "not running"),
+                 loading=(dict(running=True, health=dict(status="loading", server=dict(message="loading", uptime_s=60))),
+                          3, "loading"),
+                 ready=(dict(running=True, health=dict(status="ok", server=dict(capacity=44032, uptime_s=900))), 0,
+                        "ready"),
+                 closing=(dict(running=True, health=dict(status="closing", server=dict(
+                     stop_reason="not used for 30 min (--idle-release)"))), 5, plain))
+    for name, (status, code, words) in cases.items():
+        got = qwen38_mac.phase(status)
+        assert got[0] == code and words in got[1], (name, got)
+        out[name] = list(got)
     return out
 
 

@@ -1,16 +1,30 @@
-// region_qk.csl — region version of csl/gdn/rowend_qk.csl (GDN band row role on the band column XB = XR + 1,
-// gen/mlp.py --gdn; csl/gdn so that its modules resolve). Differences from the band test program: the step's in-projection sums
-// arrive from the region row end one hop west (the go receive, n = the role's sum count, lands
-// in `sums`; no start delay); f_init (or f_run) arms the first step, f_init + host barrier + f_run.
-// Per-layer state: the host symbols cw / hist hold every GDN layer's conv weights and history
-// (T = GDN layers, P = 1); swap_layer moves them in and out of the working rows.
+// region_qk_ver.csl — region version of csl/gdn/rowend_qk.csl (GDN band row role on the band column XB = XR + 1,
+// gen/mlp.py --gdn; csl/gdn so that its modules resolve). Differences from the band test program: the step's
+// in-projection sums arrive from the region row end one hop west (the go receive lands the 32 sums in `sums`;
+// no start delay); the pass's position tag (csl/lib/postag.csl) arrives on its own route from the head row
+// (gen/ptag.py, `tag`: one word per pass); f_init (or f_run) arms the first step, f_init + host barrier + f_run.
+// Per-layer state: the host symbol cw holds every GDN layer's conv weights (swap_layer moves the next
+// layer's into the working rows); `cring` is the conv input ring of every layer (csl/gdn/conv_ring.csl, NC =
+// k + 3 positions, bf16 bits; streamed verify: docs/mtp.md §4.3), from which the window of position p is
+// loaded; `hist` is that window.
+//
+// P-groups (gen/mlp.py --positions P with --mtp-k, docs/dataflow.md §11): PG positions per pass. Step k of a
+// pass is GDN layer lay = k / PG at position p0 + gp, gp = k % PG (the row ends send their jobs in that
+// order): per-layer data (conv weights, rings, state versions, norm weights) by lay, records by step.
+// PG = 1 compiles to the program without P-groups (step = layer; every P-group line is under `if (PG > 1)`).
+//
+// Streamed-verify variant (gen/mlp.py --mtp-k K; ported from mtp-integrate 32e38be, docs/mtp.md §7.2-7.3): the
+// band takes the pass's position tag and keeps its state per position. Without --mtp-k the region uses
+// csl/gdn/region_qk.csl (per-layer state, host-reset between conversations), unchanged; this file
+// replaces it when the integrated build takes the tag (plain decode is k = 0 on this path).
 //
 // rowend_qk.csl — q/k row end i of a GDN key-head band (WSE-3, SDK 2.10.1).
 //
 // What the PE does (per token step, started by the band's go word)
 //   Holds the in-projection outputs of key channels [16 i, 16 i + 16) of k and q
 //   (host-loaded f32 sums in this test; layout [k 16, q 16]).
-//     1. x = bf16(sums); causal conv1d (kernel 4) of the 32 channels; bf16 SiLU (csl/gdn/conv.csl)
+//     1. x = bf16(sums); causal conv1d (kernel 4) of the 32 channels over the window of the message's
+//        position (conv_ring.csl); bf16 SiLU (csl/gdn/conv.csl)
 //     2. k first: send own k (16 words) on `out`, then forward the k segments of the row ends
 //        south of this one (qk i+1 .. 7) from `fin` to `out`; the stream that leaves qk 0 is
 //        k[0:128] then q[0:128] (gather chain, CE forwarding, one microthread)
@@ -36,6 +50,9 @@ param T: u16;
 param NR: u16;         // regions in the program; R = this PE's (csl/lib/runctl.csl)
 param R: u16;
 param N_FTS: u16;
+param NC: u16;           // conv input ring rows per layer (k + 3; csl/gdn/conv_ring.csl)
+param PG: u16 = 1;       // positions per pass (P-groups; T = GDN layers x PG steps)
+param tag;               // the position tag: .c (color), .iq, .ut, .t (gen/ptag.py, gen/region_band.py)
 param i_seg: u16;        // this row end's index i (0 = next to the feeders)
 param NSEG: u16;         // q/k row ends in the band (8)
 param START: u32;        // cycles from the go to the start (hop-skew equalization)
@@ -47,6 +64,14 @@ param fin_c: u16;
 param fin_iq: u16;
 param red;
 param red_res;
+param DBG: bool = false;  // gen/mlp.py --band-stress (tests only; docs/dataflow.md §11): run-time delays in
+                          // 16-cycle units, field i = half i % 2 of the host symbol pkts[i / 2] (a dummy
+                          // here; 4 words in DBG builds), low half first, spun at:
+                          //   0: the step start (its sums are in)
+                          //   1: before the q segments go out (band.kq: q after k)
+                          //   2: at the step end, before the next step's go receive is armed
+                          //   3: when the pass's tag is in, before the first step's go receive is armed
+                          //   4: at the pass end, before the next pass's tag receive is armed
 
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const tsc = @import_module("<time>");
@@ -73,27 +98,48 @@ comptime {
 }
 
 // ---------------------------------------------------------------- memory
-var sums = @zeros([T * NCH]f32);     // host: in-projection f32 sums per step, [k 16, q 16]
-var cw = @zeros([KW * NCH]f32);      // host: conv weights [tap][channel] (bf16 values)
-var cwl = @zeros([T * KW * NCH]f32);   // host: conv weights of GDN layer t (step t)
-var hist = @zeros([KW * NCH]f32);    // host: last 3 bf16 inputs (rows 0..2); row 3 = this token
-var histl = @zeros([T * KW * NCH]f32); // host: conv history of GDN layer t (rows 0..2)
+var sums = @zeros([NCH]f32);         // the step's in-projection f32 sums, [k 16, q 16]
+var cw = @zeros([KW * NCH]f32);      // conv weights [tap][channel] (bf16 values) of this step's layer
+const TL: u16 = T / PG;              // GDN layers
+var cwl = @zeros([TL * KW * NCH]f32);  // host: conv weights of GDN layer t
+var hist = @zeros([KW * NCH]f32);    // conv window: inputs of p-3 .. p-1 (rows 0..2, from the ring); row 3 = p
+const cr = @import_module("conv_ring.csl", .{ .NCH = NCH, .NC = NC, .T = TL, .hist = &hist });
+const pt = @import_module("../lib/postag.csl");
+var cur_p: u32 = 0;                  // position of the current step
+var p0: u32 = 0;                     // the pass's first position (its tag)
+var lay: u16 = 0;                    // the step's GDN layer and its position in the group (P-groups)
+var gp: u16 = 0;
+var have_p: bool = false;
+var tagbuf = @zeros([1]u32);         // the pass's tag (one word per pass on tag.c)
+const tag_iq = @get_input_queue(tag.iq);
+const t_tag = @get_local_task_id(tag.t);
+fn arm_tag() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = &tagbuf, .extent = 1 }),
+         @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = tag_iq }), .{ .async = true, .ut_id = @get_ut_id(tag.ut), .activate = t_tag });
+}
+// the pass's tag is in: its position; then the first step's sums may land (they wait in the link until then)
+task tag_done() void {
+  if (DBG) { dly(3); }
+  if (PG > 1) { p0 = pt.pos(tagbuf[0]); cur_p = p0; } else { cur_p = pt.pos(tagbuf[0]); }
+  gom.arm(@ptrcast([*]u32, &sums));
+}
 var tab = @zeros([2 * (vm.SILU_HI - vm.SILU_LO_WIDE)]u16);   // host: the wide bf16 SiLU table (ref/silu_table.py LO_WIDE)
 var ks = @zeros([SEG]f32);
 var qs = @zeros([SEG]f32);
 var pp = @zeros([3 * SEG]f32);       // products [c][k^2, q^2, k*q]
 var part = @zeros([3]f32);
-var fts = @zeros([T * N_FTS]u32);
-var dbg = @zeros([T * N_DBG]f32);
+// records (fts, dbg) per step, or with P-groups per GDN layer (its group's last position); TL = T at PG = 1
+var fts = @zeros([TL * N_FTS]u32);
+var dbg = @zeros([TL * N_DBG]f32);
 var gobuf = @zeros([1]u32);
 // symbols of the other programs (uniform host API)
 var S = @zeros([1]f32); var wgt = @zeros([1]f32); var o = @zeros([1]f32); var on = @zeros([1]f32);
-var ts = @zeros([1]u32); var pkts = @zeros([1]u32); var gtab = @zeros([1]f32); var par = @zeros([1]f32);
+var ts = @zeros([1]u32); var pkts = @zeros([NPKTS]u32); var gtab = @zeros([1]f32); var par = @zeros([1]f32);
 var q16 = @zeros([1]u16); var scl = @zeros([1]f32);
 
 var S_ptr: [*]f32 = &S; var wgt_ptr: [*]f32 = &wgt; var o_ptr: [*]f32 = &o; var on_ptr: [*]f32 = &on;
 var ts_ptr: [*]u32 = &ts; var pkts_ptr: [*]u32 = &pkts; var fts_ptr: [*]u32 = &fts;
-var sums_ptr: [*]f32 = &sums; var cw_ptr: [*]f32 = &cwl; var hist_ptr: [*]f32 = &histl; var tab_ptr: [*]u16 = &tab;
+var sums_ptr: [*]f32 = &sums; var cw_ptr: [*]f32 = &cwl; var hist_ptr: [*]f32 = &hist; var cring_ptr: [*]u16 = &cr.ring; var tab_ptr: [*]u16 = &tab;
 var gtab_ptr: [*]f32 = &gtab; var par_ptr: [*]f32 = &par; var q16_ptr: [*]u16 = &q16; var scl_ptr: [*]f32 = &scl;
 var dbg_ptr: [*]f32 = &dbg;
 
@@ -130,11 +176,17 @@ fn now() u32 {
   return @as(u32, t_buf[0]) | (@as(u32, t_buf[1]) << 16);
 }
 fn stamp(comptime slot: u16) void {
-  fts[step * N_FTS + slot] = now();
+  fts[(if (PG > 1) lay else step) * N_FTS + slot] = now();
 }
 fn wait(cycles: u32) void {
   const t0 = now();
   while (now() - t0 < cycles) {}
+}
+const NPKTS: u16 = if (DBG) 4 else 1;   // pkts: a dummy, or DBG's delay fields
+// DBG: spin delay field i (see the DBG param); the call sites are `if (DBG)`, so production builds are unchanged
+fn dly(comptime i: u16) void {
+  const w = pkts[i / 2];
+  wait((if (i % 2 == 0) (w & 0xFFFF) else (w >> 16)) << 4);
 }
 
 // forward n words from the south row end to `out` (async on the out microthread)
@@ -148,13 +200,16 @@ fn forward(comptime n: u16, comptime done: local_task_id) void {
 
 task go_done() void {
   wait(START);
+  if (DBG) { dly(0); }
   stamp(RS_START);
   left = 2;                                    // q segments out, reduce part done
   q_ready = false;
   k_forwarded = LAST;
-  // 1. bf16 inputs, conv, k SiLU
-  if (step == 0) { load_hist(0); }        // layer 0's history (see swap_layer)
-  @fmovs(cur, @increment_dsd_offset(sums0, @as(i16, step * NCH), f32));
+  // 1. the window of this position (preloaded unless the position is not the expected one), bf16 inputs,
+  //    conv, k SiLU
+  have_p = true;
+  if (PG > 1) { cur_p = p0 + @as(u32, gp); cr.load(lay, cur_p); } else { cr.load(step, cur_p); }
+  @fmovs(cur, sums0);
   vm.round_bf16(&hist, 3 * NCH, NCH);
   conv.conv(&hist, &cw);
   conv.silu(&tab, &ks, 0, SEG);
@@ -175,6 +230,7 @@ task fwdk_done() void {
 
 // own q, the southern q segments, then 4. the partial sums and the 3-field reduce
 fn send_q() void {
+  if (DBG) { dly(1); }
   @mov32(out_seg, qs_all);
   stamp(RS_QSENT);
   if (LAST) {
@@ -203,15 +259,30 @@ fn finish_part() void {
   left -= 1;
   if (left == 0) {
     stamp(RS_DONE);
-    const d = @increment_dsd_offset(dbg0, @as(i16, step * N_DBG), f32);
+    const d = @increment_dsd_offset(dbg0, @as(i16, (if (PG > 1) lay else step) * N_DBG), f32);
     @fmovs(d, ks_all);
     @fmovs(@increment_dsd_offset(d, SEG_I, f32), qs_all);
-    @fmovs(@increment_dsd_offset(dbg3, @as(i16, step * N_DBG + 2 * SEG), f32), part_all);
-    conv.shift(&hist);
-    swap_layer(step, step + 1);
-    step += 1;
+    @fmovs(@increment_dsd_offset(dbg3, @as(i16, (if (PG > 1) lay else step) * N_DBG + 2 * SEG), f32), part_all);
+    if (PG > 1) {
+      cr.store(lay, cur_p);
+      step += 1;
+      gp += 1;
+      if (gp == PG) {                          // the layer's last position: the next layer, from the first
+        gp = 0;
+        lay += 1;
+        swap_layer(lay);
+      }
+    } else {                                   // step = layer
+      cr.store(step, cur_p);
+      swap_layer(step + 1);
+      step += 1;
+    }
     if (step < T) {
-      gom.arm(@ptrcast([*]u32, &sums[step * NCH]));
+      // the next step's window, off the path: the group's next position or its first at the next layer
+      // (P-groups), else the next layer's at the same position
+      if (PG > 1) { cr.load(lay, p0 + @as(u32, gp)); } else { cr.load(step, cur_p); }
+      if (DBG) { dly(2); }
+      gom.arm(@ptrcast([*]u32, &sums));
     } else {
       finish();
     }
@@ -220,33 +291,24 @@ fn finish_part() void {
 
 // f_init: arm the first go and unblock (host barrier follows); f_run: nothing, the ticker drives
 // the steps and the PE unblocks after the last one.
-// per-layer conv state: step t uses GDN layer t's weights and history (P = 1); the working
-// rows cw / hist are swapped at the step boundary, off the step's path
-// Layer 0's history comes in at the pass's first go (go_done: load_hist), not at the pass end with the rest: between
-// turns the host may rewrite the store (a new conversation: "hist" zeroed, host/session.py), and the
-// pass must see that.
+// per-layer conv weights: step t uses GDN layer t's (P = 1), copied into the working rows cw at the
+// step boundary, off the step's path (the inputs come from conv_ring.csl)
 const CWN: u16 = KW * NCH;
-fn load_hist(next: u16) void {
-  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |c|{CWN} -> hist[c] }),
-         @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |c|{CWN} -> histl[c] }),
-                               @as(i16, next * CWN), f32));
-}
-fn swap_layer(done: u16, next: u16) void {
-  const w = @get_dsd(mem1d_dsd, .{ .tensor_access = |c|{CWN} -> hist[c] });
-  if (done < T) { @fmovs(@increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |c|{CWN} -> histl[c] }),
-                                               @as(i16, done * CWN), f32), w); }
-  if (next < T) {
-    if (next > 0) { load_hist(next); }       // layer 0: at the pass's first go
+fn swap_layer(next: u16) void {
+  if (next < TL) {
     @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |c|{CWN} -> cw[c] }),
            @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |c|{CWN} -> cwl[c] }),
                                  @as(i16, next * CWN), f32));
   }
 }
 
+// the next pass: layer 0, its window preloaded for the next position (a rollback reloads it at the go)
 fn arm_pass() void {
   step = 0;
-  swap_layer(T, 0);
-  gom.arm(@ptrcast([*]u32, &sums[step * NCH]));
+  if (PG > 1) { lay = 0; gp = 0; }
+  swap_layer(0);
+  if (have_p) { cr.load(0, cur_p + 1); }
+  arm_tag();                                 // the pass starts with its position tag
 }
 fn arm_first() void {
   tsc.enable_tsc();
@@ -261,6 +323,7 @@ fn arm_first() void {
 const rc = @import_module("../lib/runctl.csl", .{ .NR = NR, .R = R });
 var armed: bool = false;
 fn finish() void {
+  if (DBG) { dly(4); }
   arm_pass();
   if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); }
 }
@@ -283,6 +346,8 @@ comptime {
   if (!LAST) {
     @initialize_queue(@get_input_queue(fin_iq), .{ .color = @get_color(fin_c) });
   }
+  @initialize_queue(tag_iq, .{ .color = @get_color(tag.c) });
+  @bind_local_task(tag_done, t_tag);
   @bind_local_task(go_done, @get_local_task_id(go_res.done));
   @bind_local_task(fwdk_done, t_fwdk);
   @bind_local_task(fwdq_done, t_fwdq);
@@ -290,7 +355,7 @@ comptime {
   @export_symbol(S_ptr, "S"); @export_symbol(wgt_ptr, "wgt"); @export_symbol(o_ptr, "o");
   @export_symbol(on_ptr, "on"); @export_symbol(ts_ptr, "ts"); @export_symbol(pkts_ptr, "pkts");
   @export_symbol(fts_ptr, "fts"); @export_symbol(sums_ptr, "sums"); @export_symbol(cw_ptr, "cw");
-  @export_symbol(hist_ptr, "hist"); @export_symbol(tab_ptr, "tab"); @export_symbol(gtab_ptr, "gtab");
+  @export_symbol(hist_ptr, "hist"); @export_symbol(cring_ptr, "cring"); @export_symbol(tab_ptr, "tab"); @export_symbol(gtab_ptr, "gtab");
   @export_symbol(par_ptr, "par"); @export_symbol(q16_ptr, "q16"); @export_symbol(scl_ptr, "scl");
   @export_symbol(dbg_ptr, "dbg");
   @export_symbol(f_init);

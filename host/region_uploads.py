@@ -9,7 +9,11 @@ gen/weights.region_arrays, so the same code loads real weights and test data).
             gdn_ba_par (NK, NG, 6)           b/a band row: [A_log 3, dt_bias 3]
             gdn_w_in (NK, 24, C, NG)         state PEs: gated-norm weights
             optional gdn_vz_hist, gdn_qk_hist (conv history, shapes as the taps), gdn_S
-            (NK, 24, C, NG, 128): the conversation state; zero (an empty conversation) if absent
+            (NK, 24, C, NG, 128): the conversation state; zero (an empty conversation) if absent; streamed
+            verify (plan.mtp_k, gen/mlp.py --mtp-k): the band keeps it as state versions and conv input rings
+            (docs/mtp.md §4.3), uploaded in that layout at the first pass's position (optional gdn_t0, default
+            attn_t0, else 0: ref.gdn.state_ring, conv_ring_rows; the rings as bf16 bits, symbol cring), and the
+            tag source head gets ctl = that position
             attn_w1 (NA, 112, 32), attn_inv (NA, 112, 16)   attention band rows: 1 + w of the q/k
                                              norms per attention layer, RoPE inverse frequencies
             optional attn_K, attn_V (NA, NKV, T, 256) bf16 values of a cached prefix and attn_t0 (its
@@ -46,7 +50,9 @@ def runs(plan):
     return x_runs, y_runs
 
 
-def region_uploads(plan, arrays: Dict[str, np.ndarray], mode: str = "hw") -> List[Upload]:
+def region_uploads(plan, arrays: Dict[str, np.ndarray], mode: str = "hw",
+                   holder: Optional[np.ndarray] = None) -> List[Upload]:
+    """Every upload of one region's weights; holder: the cells' embedding tabs (cell_streams)."""
     from ref.silu_table import LO_WIDE, build_table
 
     H, L = plan.H, plan.L
@@ -57,7 +63,7 @@ def region_uploads(plan, arrays: Dict[str, np.ndarray], mode: str = "hw") -> Lis
     chunk = H if mode == "sim" else max(1, H // 16)
     silu_end = build_table(LO_WIDE)                     # csl/mlp/rowend.csl: the wide table
     if plan.mcfree:
-        out += cell_streams(plan, cells)
+        out += cell_streams(plan, cells, holder=holder)
     for y0, ny, i0 in y_runs:
         for c0 in range(0, ny, chunk) if not plan.mcfree else ():
             c1 = min(ny, c0 + chunk)
@@ -71,16 +77,23 @@ def region_uploads(plan, arrays: Dict[str, np.ndarray], mode: str = "hw") -> Lis
     out += gdn_uploads(plan, arrays)
     if plan.attn is not None:
         out += attention_uploads(plan, arrays)
-    if getattr(plan, "ptag", None) is not None:        # the tag's source (gen/ptag.py): the first pass's position
-        t0 = int(arrays.get("attn_t0", 0))
+    if getattr(plan, "ptag", None) is not None and not getattr(plan, "loop_tag", False):   # the tag's source
+        t0 = first_position(arrays)                      # (gen/ptag.py): the first pass's position (--loop-tag: the
+                                                         # corner sends every group's tag)
         out.append(Upload("ctl", np.full((1, 1, 1), t0, np.uint32), plan.ptag.x_src, plan.ptag.y_src, 1, 1, 1))
     return out
+
+
+def first_position(arrays: Dict[str, np.ndarray]) -> int:
+    """The first pass's position (its tag): gdn_t0, else attn_t0 (a cached prefix), else 0."""
+    return int(arrays.get("gdn_t0", arrays.get("attn_t0", 0)))
 
 
 def cell_streams(plan, cells: np.ndarray, max_words: int = MAX_STREAM_WORDS,
                  holder: Optional[np.ndarray] = None) -> List[Upload]:
     """Memcpy-free cells: their words (H, W, NW16) u16 [weights | BF16 scales] (then, with the embedding role,
-    `holder` (H, W, plan.embed_cells) u32 tab words, zeros by default) as streaming H2D uploads to
+    `holder` (H, W, plan.embed_cells + the route table's nrt) u32 tab words, zeros by default) as streaming H2D
+    uploads to
     their column heads (gen/mcfree.py). A column's stream carries the u16 words in pairs (32-bit word k =
     u16 words 2k, 2k+1, low half first; padded to NW32 = ceil(NW16 / 2)), interleaved over the column's H
     cells: stream word w * H + i is word w of cell i (row block i), which cell i's router filter passes.
@@ -93,7 +106,8 @@ def cell_streams(plan, cells: np.ndarray, max_words: int = MAX_STREAM_WORDS,
         c16 = np.concatenate([c16, np.zeros((H, W, 1), np.uint16)], axis=2)
     c32 = np.ascontiguousarray(c16).view(np.uint32)                   # (H, W, NW32)
     hw = getattr(plan, "embed_cells", 0)
-    if hw:            # the cells' embedding tabs: hw more rounds after the weights (csl/mlp/cell.csl embed)
+    if hw:            # the cells' embedding tabs: hw more rounds after the weights (csl/mlp/cell.csl embed),
+        hw += plan.cell_res["embed"].get("nrt", 0)     # then the route table's
         h32 = np.zeros((H, W, hw), np.uint32) if holder is None else np.asarray(holder, np.uint32)
         assert h32.shape == (H, W, hw), (h32.shape, (H, W, hw))
         c32 = np.concatenate([c32, h32], axis=2)
@@ -128,7 +142,33 @@ def gdn_uploads(plan, arrays: Dict[str, np.ndarray]) -> List[Upload]:
                 Upload("tab", np.tile(silu_qk, (NSEG, 1)), XB, yb + NVZ, 1, NSEG, silu_qk.size, 16),
                 Upload("par", arrays["gdn_ba_par"][kb], XB, yb + NVZ + NSEG, 1, 1, ng * 2 * NH),
                 Upload("wgt", arrays["gdn_w_in"][kb], XB + 1, yb, C, NVZ, ng)]
+    if band.ver:                                       # streamed verify: versions and rings at the first position
+        return out + gdn_ring_uploads(plan, ng, first_position(arrays), arrays.get("gdn_vz_hist"),
+                                      arrays.get("gdn_qk_hist"), arrays.get("gdn_S"))
     return out + gdn_state_uploads(plan, ng, arrays.get("gdn_vz_hist"), arrays.get("gdn_qk_hist"), arrays.get("gdn_S"))
+
+
+def gdn_ring_uploads(plan, ng: int, t0: int, vz_hist=None, qk_hist=None, S=None) -> List[Upload]:
+    """The streamed-verify band's conversation state (csl/gdn/region_*_ver.csl, docs/mtp.md §4.3): S as NV = k + 1
+    versions per layer with the given state in the slot of t0 - 1, the conv history as rings of NC = k + 3 rows
+    (bf16 bits, symbol cring) with the inputs of t0 - 3 .. t0 - 1 in their slots; zero if absent (a pass at
+    p = 0 zeroes them itself: a new conversation needs no upload)."""
+    from ref.gdn import NH, NSEG, conv_ring_rows, state_ring
+    band = plan.band
+    XB, NVZ, C, NV, NC = band.XB, NH * 8, band.blocks[0].C, band.NV, band.NC
+    bits = lambda v: (np.ascontiguousarray(v, np.float32).view(np.uint32) >> 16).astype(np.uint32)   # noqa: E731
+    vz_hist = np.zeros((band.NB, NVZ, ng, 4, 16), np.float32) if vz_hist is None else vz_hist
+    qk_hist = np.zeros((band.NB, NSEG, ng, 4, 32), np.float32) if qk_hist is None else qk_hist
+    S = np.zeros((band.NB, NVZ, C, ng, 128), np.float32) if S is None else S
+    vz_ring = bits(conv_ring_rows(np.asarray(vz_hist)[..., :3, :], t0, NC))   # (NK, 24, NG, NC, 16)
+    qk_ring = bits(conv_ring_rows(np.asarray(qk_hist)[..., :3, :], t0, NC))   # (NK, 8, NG, NC, 32)
+    Sv = state_ring(S, t0, NV)                                               # (NK, 24, C, NG, NV, 128)
+    out: List[Upload] = []
+    for kb, yb in enumerate(band.ys):
+        out += [Upload("cring", vz_ring[kb], XB, yb, 1, NVZ, ng * NC * 16, 16),
+                Upload("cring", qk_ring[kb], XB, yb + NVZ, 1, NSEG, ng * NC * 32, 16),
+                Upload("S", Sv[kb], XB + 1, yb, C, NVZ, ng * NV * 128)]
+    return out
 
 
 def gdn_state_uploads(plan, ng: int, vz_hist=None, qk_hist=None, S=None) -> List[Upload]:
@@ -160,10 +200,14 @@ def conversation_reset_uploads(plan, arrays: Optional[Dict[str, np.ndarray]] = N
     assert plan.attn is None or getattr(plan, "ptag", None) is not None, \
         "attention without the position tag: a new conversation needs a reload"
     a = arrays or {}
-    out = (gdn_state_uploads(plan, plan.band.steps, a.get("gdn_vz_hist"), a.get("gdn_qk_hist"), a.get("gdn_S"))
-           if plan.band is not None else [])
-    if getattr(plan, "ptag", None) is not None:
-        t0 = int(a.get("attn_t0", 0))
+    if plan.band is not None and plan.band.ver:        # streamed verify: the pass at p = 0 zeroes the state itself
+        out = (gdn_ring_uploads(plan, plan.band.steps, first_position(a), a.get("gdn_vz_hist"), a.get("gdn_qk_hist"),
+                                a.get("gdn_S")) if arrays is not None else [])
+    else:
+        out = (gdn_state_uploads(plan, plan.band.steps, a.get("gdn_vz_hist"), a.get("gdn_qk_hist"), a.get("gdn_S"))
+               if plan.band is not None else [])
+    if getattr(plan, "ptag", None) is not None and not getattr(plan, "loop_tag", False):
+        t0 = first_position(a)
         out.append(Upload("ctl", np.full((1, 1, 1), t0, np.uint32), plan.ptag.x_src, plan.ptag.y_src, 1, 1, 1))
     return out
 
@@ -199,9 +243,17 @@ def attention_uploads(plan, arrays: Dict[str, np.ndarray]) -> List[Upload]:
         out += [Upload("ctl", page_ctl(b0, gy), x0, y0, WB, gy, CTL_WORDS) for x0, y0, gy, b0 in far]
         if "attn_K" in arrays and t0 > 0:
             kv = ar.cache_words(arrays["attn_K"][:, gq], arrays["attn_V"][:, gq], t0, gq)   # (pages, 8, words)
+            # pages up to the last one holding a cached position (a short prefix fills a few pages; the rest stay as
+            # loaded, and a slot is read only once it is filled: uploading them cost the simulator hours of f_init)
+            used = np.flatnonzero(kv.reshape(kv.shape[0], -1).any(1))
+            n_used = int(used[-1]) + 1 if used.size else 0
             for x0, offs in ar.cache_halves():
                 cols = [o if o < WB // 2 else o - 1 for o in offs]                            # slice of each column
-                out.append(Upload("kv", kv[:R, cols], x0, ya, len(cols), R, kv.shape[2]))  # the slot: page = row
+                r = min(R, n_used)
+                if r:
+                    out.append(Upload("kv", kv[:r, cols], x0, ya, len(cols), r, kv.shape[2]))  # the slot: page = row
                 for xs, y0, gy, b0 in far:
-                    out.append(Upload("kv", kv[b0:b0 + gy, cols], xs + x0 - (XA + 1), y0, len(cols), gy, kv.shape[2]))
+                    g = min(gy, max(0, n_used - b0))
+                    if g:
+                        out.append(Upload("kv", kv[b0:b0 + g, cols], xs + x0 - (XA + 1), y0, len(cols), g, kv.shape[2]))
     return out

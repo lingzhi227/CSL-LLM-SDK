@@ -5,7 +5,9 @@ caller's.
     s = open_session("wafer", plan=PLAN, artifact=ARTIFACT, model=MODEL_DIR, log=print)   # or "stub"
     for tok in s.turn(ids, max_new=512):         # ids: this turn's new tokens only
         tok.id, tok.index, tok.position, tok.tsc, tok.cycles
-    s.last_turn                                   # n_prompt, n_generated, prefill / decode cycles, finish ...
+    s.last_turn                                   # n_prompt, n_generated, prefill / decode cycles, finish,
+                                                  # by_position (every pass's cycles, per 1,024 positions) ...
+    s.turn(ids, max_new, record=True)             # last_turn also has every pass's token and TSC (prompt too)
     s.new_conversation()                          # rc1: ResetUnsupported (reload with allow_reload=True)
     s.close()
 
@@ -27,6 +29,16 @@ close() also runs at exit.
 Backends: WaferSession (CS-3: host/wafer_device.open_wafer + the closed loop of host/closed_loop.py) and
 StubSession (host/corner_model.CornerModel: the same corner protocol and the rc1 wafer's timing, with a
 scripted reply; no SDK, no torch).
+
+Region pipelining (a program built with gen/wafer.py --pipeline, docs/pipeline.md): the prompt's passes run up
+to info["window"] at a time (None: an unpipelined program), so prefill_cycles is ~4x shorter; decode is as
+before. Nothing else changes for the caller: the passes are logged in order.
+
+MTP verify (a program built with --verify K, docs/pipeline.md §7): the same Tokens; last_turn also has the record
+tools/mtp_draft_check.py reads: first_position, n_prompt, prompt_ids, the raw corner log `entries`, `emitted` (the
+corner's emitted count; the ids in `emitted_ids`), `mtp_passes` (host/mtp_log.turn_acceptance's per-pass list) and
+`acceptance` (its hist, tokens_per_pass, E). The host's own replay (host/closed_loop.VerifyReplay) must agree with
+turn_acceptance on the emitted ids and every pass, or the turn raises AssertionError (after last_turn is set).
 """
 from __future__ import annotations
 
@@ -38,10 +50,68 @@ import time
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator, List, Optional, Sequence, Union
+from typing import Callable, Iterator, List, Optional, Sequence, Tuple, Union
+
+from host import mtp_log
 
 CLOCK_HZ = 749e6                 # the WSE-3 clock the corner's TSC counts
 PROGRESS_EVERY = 1024            # prompt positions per progress Token
+
+
+def verify_acceptance(rec: dict, p0: int, n_prompt: int, K: int) -> Tuple[Optional[dict], Optional[str]]:
+    """A verify turn's per-pass record from its corner log (host/mtp_log.turn_acceptance, the one derivation) and
+    where the host's replay (rec: host/closed_loop stream_verify's keep) disagrees with it (None: they agree on the
+    emitted ids and every pass's first position, certain token, drafts, accepted and emitted ids)."""
+    entries, emitted = rec.get("entries") or [], [int(t) for t in rec.get("emitted_ids") or []]
+    if not entries:
+        return None, None
+    try:
+        acc = mtp_log.turn_acceptance(entries, p0, n_prompt, len(emitted), K)
+    except Exception as e:                          # noqa: BLE001 (reported by the caller after last_turn is set)
+        return None, f"turn_acceptance: {type(e).__name__}: {e}"
+    if acc["emitted_ids"] != emitted:
+        return acc, f"emitted ids: replay {emitted} != turn_acceptance {acc['emitted_ids']}"
+
+    def key(r):
+        return (int(r["first_position"]), int(r["certain"]), [int(d) for d in r["drafts"]], int(r["accepted"]),
+                [int(t) for t in r["emitted"]])
+    mine, theirs = [key(r) for r in rec.get("passes") or []], [key(r) for r in acc["passes"]]
+    if mine != theirs:
+        i = next((i for i, (x, y) in enumerate(zip(mine, theirs)) if x != y), min(len(mine), len(theirs)))
+        return acc, (f"pass {i} of {len(mine)} / {len(theirs)}: replay {mine[i] if i < len(mine) else None} != "
+                     f"turn_acceptance {theirs[i] if i < len(theirs) else None}")
+    return acc, None
+
+
+def prompt_cycles(entries: Sequence[Sequence[int]], last_pp: int) -> int:
+    """A verify turn's prefill cycles: its log's TSC steps from the first prompt output to the prompt's last output
+    (the first generated token), as _turn_plain counts them."""
+    pre = 0
+    for a, b in zip(entries, entries[1:]):
+        tag = int(a[1])
+        if not tag & mtp_log.PROMPT_BIT or (tag & mtp_log.P_MASK) >= last_pp:
+            break
+        pre += (int(b[3]) - int(a[3])) % (1 << 32)
+    return pre
+
+
+def by_position(tscs: Sequence[int], p0: int, width: int = PROGRESS_EVERY) -> list:
+    """Per band of `width` positions of the conversation: the median and max cycles of its passes (a pass's
+    cycles = its corner TSC minus the previous pass's, 32-bit; prompt and generated positions alike: one
+    position per pass). The pass at position p0 has no predecessor in the turn and is left out."""
+    if len(tscs) < 2:
+        return []
+    d = [(b - a) % (1 << 32) for a, b in zip(tscs, tscs[1:])]          # d[i]: the pass at position p0 + 1 + i
+    out = []
+    first = p0 + 1
+    start = first - first % width                                    # bands aligned to the conversation
+    for b0 in range(start, first + len(d), width):
+        v = sorted(d[max(0, b0 - first):b0 + width - first])
+        if v:
+            out.append(dict(positions=[max(b0, first), min(b0 + width, first + len(d)) - 1],
+                            median=float(v[len(v) // 2] if len(v) % 2 else (v[len(v) // 2 - 1] + v[len(v) // 2]) / 2),
+                            max=int(v[-1])))
+    return out
 
 
 class SessionError(RuntimeError):
@@ -129,8 +199,10 @@ class Session:
         once the first token is out; the turn's generator then ends with finish "stopped"."""
         self._stop.set()
 
-    def turn(self, ids: Sequence[int], max_new: int, eos_ids: Optional[Sequence[int]] = None) -> Iterator[Token]:
-        """One turn (see the module docstring). Raises ContextFull / SessionClosed before it runs."""
+    def turn(self, ids: Sequence[int], max_new: int, eos_ids: Optional[Sequence[int]] = None,
+             record: bool = False) -> Iterator[Token]:
+        """One turn (see the module docstring). Raises ContextFull / SessionClosed before it runs. record: keep
+        every pass's token and TSC, prompt passes included, in last_turn["tokens_all"] / ["tsc_all"] (tests)."""
         with self._lock:
             self._usable()
             fed = ([self.pending_token] if self.pending_token is not None else []) + [int(t) for t in ids]
@@ -141,9 +213,76 @@ class Session:
             if len(fed) > self.context_left:
                 raise ContextFull(f"{len(fed)} positions > {self.context_left} left of {self.capacity}")
             n_new = min(max_new, self.context_left - len(fed) + 1)
-        return self._turn(fed, n_new, n_new < max_new, self.eos_ids if eos_ids is None else tuple(eos_ids))
+        return self._turn(fed, n_new, n_new < max_new, self.eos_ids if eos_ids is None else tuple(eos_ids), record)
 
-    def _turn(self, fed: List[int], n_new: int, clipped: bool, eos: Sequence[int]) -> Iterator[Token]:
+    def _verify(self) -> bool:
+        """A verify program (gen/wafer.py --verify; with --mtp the drafts come from the MTP region)."""
+        return bool((((getattr(self.dev, "head", None) or {}).get("loop")) or {}).get("verify"))
+
+    def _turn(self, fed: List[int], n_new: int, clipped: bool, eos: Sequence[int], record: bool = False
+              ) -> Iterator[Token]:
+        if self._verify():
+            return self._turn_verify(fed, n_new, clipped, eos)
+        return self._turn_plain(fed, n_new, clipped, eos, record)
+
+    def _turn_verify(self, fed: List[int], n_new: int, clipped: bool, eos: Sequence[int]) -> Iterator[Token]:
+        """One turn of MTP verify (host/closed_loop.stream_verify): the corner issues the certain token and the MTP's
+        drafts and keeps only what the main model verifies; the tokens come as the corner's log shows them. The turn
+        runs to its limit or an EOS (stop_turn has no effect: the corner takes the limit at the turn's start).
+        last_turn: the module docstring's MTP verify keys, and prefill / decode cycles as _turn_plain's."""
+        with self._lock:
+            self._usable()
+            self.state, self._stop = "running", threading.Event()
+            n_prompt, p0 = len(fed), self.position
+            rec: dict = {}
+            stream = self.dev.stream_verify(fed, p0, n_new, None, 0, eos, keep=rec)
+            prev, n_gen, last, closing, dec, problem = None, 0, None, False, 0, None
+            try:
+                for pos, tok, ts in stream:
+                    cyc = None if prev is None else (ts - prev) % (1 << 32)
+                    prev, last = ts, tok
+                    out = Token(tok, n_gen, pos, pos - p0, ts, cyc)
+                    dec += cyc or 0                     # the first generated token's step is the prompt's
+                    n_gen += 1
+                    if closing:
+                        continue
+                    try:
+                        yield out
+                    except GeneratorExit:
+                        closing = True                  # the caller stopped listening: the turn drains
+            except BaseException as e:                  # the device's state is unknown: release it
+                self.last_error = f"{type(e).__name__}: {e}"
+                self.close()
+                raise
+            finally:
+                if last is not None:
+                    self.pending_token = int(last)
+                emitted = [int(t) for t in rec.get("emitted_ids", [])]
+                entries = rec.get("entries", [])
+                finish = ("error" if rec.get("error") else "eos" if emitted and emitted[-1] in set(eos)
+                          else "context" if clipped else "length")
+                acc, problem = verify_acceptance(rec, p0, n_prompt, int(self.dev.head["loop"]["verify"]))
+                self.last_turn = dict(n_prompt=n_prompt, n_generated=n_gen, prompt_ids=list(fed), first_position=p0,
+                                      position=self.position, finish=finish, host_s=rec.get("host_s"),
+                                      refills=rec.get("refills"), window=rec.get("window"), passes=len(entries),
+                                      prefill_cycles=prompt_cycles(entries, p0 + n_prompt - 1), decode_cycles=dec,
+                                      entries=entries, emitted=len(emitted), emitted_ids=emitted,
+                                      last_verified=rec.get("last_verified"),
+                                      mtp_passes=acc["passes"] if acc else [],
+                                      acceptance=None if acc is None else {
+                                          k: acc[k] for k in ("hist", "tokens_per_pass", "E")},
+                                      replay_mismatch=problem)
+                self.turns += 1
+                if self.state == "running":
+                    self.state = "idle"
+                self.t_idle = time.monotonic()
+                self.log(f"turn {self.turns} (verify): {n_prompt} fed, {n_gen} generated, "
+                         f"{len(self.last_turn['mtp_passes'])} passes, E {acc['E'] if acc else None}, "
+                         f"finish {finish}, position {self.position} / {self.capacity}")
+            assert problem is None, f"the verify replay and host/mtp_log.turn_acceptance disagree: {problem}"
+
+    def _turn_plain(self, fed: List[int], n_new: int, clipped: bool, eos: Sequence[int], record: bool = False
+                    ) -> Iterator[Token]:
         with self._lock:
             self._usable()
             self.state, self._stop = "running", threading.Event()
@@ -151,8 +290,13 @@ class Session:
             n_pass = n_prompt + n_new - 1
             stream = self.dev.stream_closed(fed, n_pass, eos, stop=self._stop.is_set)
             prev, pre, dec, n_gen, last, closing = None, 0, 0, 0, None, False
+            tscs: List[int] = []                        # every pass's corner TSC: speed against context
+            all_tok: List[int] = []                     # record: every pass's token
             try:
                 for q, tok, ts in stream:
+                    tscs.append(int(ts))
+                    if record:
+                        all_tok.append(int(tok))
                     cyc = None if prev is None else (ts - prev) % (1 << 32)
                     prev, last = ts, tok
                     if q >= n_prompt - 1:
@@ -187,7 +331,10 @@ class Session:
                 finish = {"eos": "eos", "stopped": "stopped"}.get(t.get("stop"), "context" if clipped else "length")
                 self.last_turn = dict(n_prompt=n_prompt, n_generated=n_gen, passes=passes, prefill_cycles=pre,
                                       decode_cycles=dec, host_s=t.get("host_s"), finish=finish,
-                                      position=self.position, first_position=p0, refills=t.get("refills"))
+                                      position=self.position, first_position=p0, refills=t.get("refills"),
+                                      by_position=by_position(tscs, p0), window=t.get("window"))
+                if record:
+                    self.last_turn.update(tokens_all=all_tok, tsc_all=list(tscs))
                 self.turns += 1
                 if self.state == "running":
                     self.state = "idle"
@@ -263,7 +410,7 @@ class WaferSession(Session):
         R, M, E = dev.loop_sizes()
         info = dict(backend="wafer", plan=str(plan), artifact=str(artifact),
                     reset="onchip" if dev.can_reset else "reload", prompt_ring=R,
-                    log_ring=M, eos_max=E, clock_hz=CLOCK_HZ)
+                    log_ring=M, eos_max=E, clock_hz=CLOCK_HZ, window=dev.loop_window())
         return cls(dev, release, info, cfg.eos_ids, log=log, max_hold_s=max_hold_s, reopen=load,
                    install_signals=install_signals)
 
@@ -282,12 +429,13 @@ class StubSession(Session):
     def open(cls, capacity: int = 18_496, eos_ids: Sequence[int] = (248046, 248044),
              reply: Union[None, Sequence[int], Callable[[List[int]], Sequence[int]]] = None,
              speed: float = 1.0, rate_tok_s: Optional[float] = None, load_s: float = 1.0, reload_s: float = 0.0,
-             rings: Sequence[int] = (2048, 2048), log=None, max_hold_s: Optional[float] = None,
-             install_signals: bool = False) -> "StubSession":
+             rings: Sequence[int] = (2048, 2048), window: Optional[int] = None, log=None,
+             max_hold_s: Optional[float] = None, install_signals: bool = False) -> "StubSession":
         """The session API without hardware: each turn's reply is `reply(conversation ids)` (or the fixed
         list; default: sunny_morning's reply), then eos_ids[0]; passes take the rc1 wafer's time at their
         position (scaled by speed; 0: instant) or 1 / rate_tok_s. reload_s > 0 makes new_conversation
-        behave as on rc1 (info reset "reload", allow_reload needed, that long)."""
+        behave as on rc1 (info reset "reload", allow_reload needed, that long). window: model a region-pipelined
+        program with that default window (None: unpipelined, as rc1 / rc2)."""
         from host.corner_model import CornerModel
         fixed = default_reply() if reply is None else reply
         script: dict = {}
@@ -305,13 +453,13 @@ class StubSession(Session):
             time.sleep(load_s if not script.get("loaded") else reload_s)
             script["loaded"] = True
             dev = CornerModel(next_token, capacity=capacity, rings=rings, speed=speed, rate_tok_s=rate_tok_s,
-                              clock_hz=CLOCK_HZ, log=log)
+                              clock_hz=CLOCK_HZ, window=window, log=log)
             return dev, (lambda: None)
 
         dev, release = load()
         R, M, E = dev.loop_sizes()
         info = dict(backend="stub", reset="reload" if reload_s > 0 else "onchip", prompt_ring=R, log_ring=M,
-                    eos_max=E, clock_hz=CLOCK_HZ)
+                    eos_max=E, clock_hz=CLOCK_HZ, window=dev.loop_window())
         return cls(dev, release, info, eos_ids, log=log, max_hold_s=max_hold_s, reopen=load,
                    install_signals=install_signals)
 

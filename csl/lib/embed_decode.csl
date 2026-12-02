@@ -1,0 +1,59 @@
+// embed_decode.csl — region 0's head side of the embedding lookup (WSE-3, SDK 2.10.1). Design:
+// docs/embedding.md §9; records: csl/lib/embed_holder.csl, host/embed_pack12.py.
+//
+// What the PE does
+//   arm(): one async receive of the slice's 8 words on lane_c (the lane from the embedding strip).
+//   When they are in, the host's task res.t_in runs and calls decode(dst): dst gets the 16 bf16 values
+//   as 8 words of bf16 pairs (value 2w in the low half of word w), the format a hand-off delivers
+//   (csl/lib/handoff.csl kbuf), so the head goes on exactly as after a hand-off receive.
+//     word 7 == 0xFFFFFFFF: a 12-bit record (words 0..5 codes, word 6 the base exponent):
+//       bf16 = (c & 0x800) << 4 | ((c & 0x7FF) + (base << 7)), c = low byte | high nibble << 8
+//     otherwise: a raw row, the 8 words are already bf16 pairs.
+//
+// Resources (the head program provides them): res.iq (one input queue), res.ut (a microthread),
+//   res.t_in (the host's local task). shared: the host uses the queue for other colors between
+//   lookups (region 0's heads: the norm-factor multicast's queue, as csl/lib/handoff.csl shares it),
+//   so arm() binds it to lane_c at run time instead of once at comptime.
+param lane_c: u16;
+param res;                // .iq .ut .t_in
+param shared: bool;
+
+const tile_config = @import_module("<tile_config>");
+
+const IQ = @get_input_queue(res.iq);
+var rbuf = @zeros([8]u32);
+
+fn arm() void {
+  if (shared) { tile_config.input_queue_config.encode_input_queue(res.iq, @as(i16, lane_c), false); }
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = &rbuf, .extent = 8 }),
+         @get_dsd(fabin_dsd, .{ .extent = 8, .input_queue = IQ }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut), .activate = @get_local_task_id(res.t_in) });
+}
+
+// One value, unrolled at compile time (constant offsets and shifts: ~15 instructions, no loop).
+fn dec1(comptime k: u16, r16: [*]u16, d16: [*]u16, b7: u16) void {
+  const w = r16[k >> 1];
+  const lo = if ((k & 1) != 0) (w >> 8) else (w & 0xFF);
+  const hi = (r16[8 + (k >> 2)] >> ((k & 3) << 2)) & 0xF;
+  const c = lo | (hi << 8);
+  d16[k] = ((c & 0x800) << 4) | ((c & 0x7FF) + b7);
+}
+
+fn decode(dst: [*]u32) void {
+  if (rbuf[7] != 0xFFFFFFFF) {
+    var i: u16 = 0;
+    while (i < 8) { dst[i] = rbuf[i]; i += 1; }
+    return;
+  }
+  const r16 = @ptrcast([*]u16, &rbuf);
+  const d16 = @ptrcast([*]u16, dst);
+  const b7 = r16[12] << 7;
+  dec1(0, r16, d16, b7);  dec1(1, r16, d16, b7);  dec1(2, r16, d16, b7);  dec1(3, r16, d16, b7);
+  dec1(4, r16, d16, b7);  dec1(5, r16, d16, b7);  dec1(6, r16, d16, b7);  dec1(7, r16, d16, b7);
+  dec1(8, r16, d16, b7);  dec1(9, r16, d16, b7);  dec1(10, r16, d16, b7); dec1(11, r16, d16, b7);
+  dec1(12, r16, d16, b7); dec1(13, r16, d16, b7); dec1(14, r16, d16, b7); dec1(15, r16, d16, b7);
+}
+
+comptime {
+  if (!shared) { @initialize_queue(IQ, .{ .color = @get_color(lane_c) }); }
+}

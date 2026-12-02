@@ -274,6 +274,34 @@ def split_args(s: str) -> list:
     return [x.strip() for x in out if x.strip()]
 
 
+def classes_fast(layout: Path) -> tuple:
+    """classes() with tools/elf_model.py's walker: classes by evaluated parameter values, each parameter text
+    evaluated once (a full wafer: minutes instead of most of an hour). Classes whose texts differ but whose values
+    are equal are one class, as they are one ELF to cslc."""
+    import elf_model as E
+    text = layout.read_text()
+    head, body = text.split("\nlayout {", 1)
+    header = Header(head)
+    canon = E.Canon(header)
+    header.env.update({k: v for k, v in canon.env.items() if callable(v)})
+    flat = strip_comments(body)
+    out: dict = {}
+
+    class Tiles(E.Walker):
+        def walk(self, nodes, env, subst):
+            for nd in nodes:
+                if nd[0] == "tile":
+                    _, _, _, prog, params, ids = nd
+                    if "[" in params or not ids.isdisjoint(subst):
+                        params = substitute(params, subst, self.h.arrays)
+                    out.setdefault((prog, self.canon.key(params)), params)
+                elif nd[0] != "color":
+                    super().walk([nd], env, subst)
+
+    Tiles(header, canon).walk(E.parse(flat, 0, flat.rindex("}")), dict(header.env), {})
+    return header, out, re.findall(r"@export_name\([^;]*\);", flat)
+
+
 def classes(layout: Path) -> tuple:
     text = layout.read_text()
     head, body = text.split("\nlayout {", 1)
@@ -286,8 +314,8 @@ def classes(layout: Path) -> tuple:
     return header, out, exports
 
 
-def link_layout(layout: Path, dst: Path) -> dict:
-    header, cls, exports = classes(layout)
+def link_layout(layout: Path, dst: Path, fast: bool = False) -> dict:
+    header, cls, exports = (classes_fast if fast else classes)(layout)
     reps = list(cls.items())
     rows = -(-len(reps) // ROW)
     W, H = min(len(reps), ROW) + 2, rows
@@ -317,11 +345,13 @@ def main():
     ap.add_argument("--min-stack", type=int, default=512)
     ap.add_argument("--json", help="write the per-program classes (tools/sram_classes.py format)")
     ap.add_argument("--keep", action="store_true", help="keep the link layout and its ELFs")
+    ap.add_argument("--fast", action="store_true", help="classes by evaluated parameter values (tools/elf_model.py's "
+                    "walker; for full wafers)")
     a = ap.parse_args()
     layout = Path(a.layout).resolve()
     dst = layout.with_name(layout.stem + "-link.csl")
     out = layout.with_name(layout.stem + "-link-out")
-    info = link_layout(layout, dst)
+    info = link_layout(layout, dst, a.fast)
     shutil.rmtree(out, ignore_errors=True)
     cmd = [CSLC, os.path.relpath(dst, ROOT), "--arch=wse3", f"--fabric-dims={FABRIC[0]},{FABRIC[1]}", "--fabric-offsets=4,1",
            "--memcpy", "--channels=1", "-o", os.path.relpath(out, ROOT)]

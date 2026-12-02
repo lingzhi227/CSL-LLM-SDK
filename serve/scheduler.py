@@ -29,6 +29,11 @@ Policy:
   the host finishes the request at once and sends STOP. Tokens the device emitted
   after that still count toward the resident history (they are in its cache).
 
+Reset (Scheduler.reset, the server's POST /v1/conversation/reset): a reset waits in the same FIFO as the
+requests, behind every request queued or running before it, then clears every slot's mirror and the device's
+conversations: a device with reset(done) (the session device) clears its conversation in its own thread and
+calls done; any other gets an ADMIT per slot.
+
 Events per request, in order: ("delta", text)... then exactly one ("done", info)
 with finish_reason (stop | length | cancelled | error), OpenAI-style usage
 (prompt_tokens_details.cached_tokens = the reused history), host timing and, from
@@ -99,6 +104,25 @@ class Slot:
         self.next_token = None       # the last emitted token (not in the cache): the next turn's first input
         self.request = None          # request bound to the slot until the device's final entry
         self.last_used = 0.0
+
+
+class Reset:
+    """A queued reset of the conversations (Scheduler.reset); wait() until the device's are cleared. Then
+    `result` is dict(context=dict(used, max, left)), or `error` says why it could not be done."""
+
+    def __init__(self):
+        self._event = threading.Event()
+        self.result = self.error = None
+        self.t_submit = time.monotonic()
+        self.t_start = None          # when it reached the device (after the replies before it)
+
+    def complete(self, result=None, error=None):
+        self.result, self.error = result, error
+        self._event.set()
+
+    def wait(self, timeout=None):
+        """True when done (result or error), False on timeout."""
+        return self._event.wait(timeout)
 
 
 class Request:
@@ -184,7 +208,7 @@ class Scheduler:
         self.log = log or (lambda msg: None)
         self.slots = [Slot(i) for i in range(device.slots)]
         self.counters = dict(requests=0, finished=0, evictions=0, prefill_tokens=0, cached_tokens=0,
-                             stray_entries=0, history_mismatch=0)
+                             stray_entries=0, history_mismatch=0, resets=0)
         self._inbox = queue.Queue()
         self._waiting = deque()
         self._cmds = []
@@ -215,6 +239,14 @@ class Scheduler:
         req = Request(self, prompt_ids, max_tokens, stop, self.new_detokenizer())
         self._inbox.put(("submit", req))
         return req
+
+    def reset(self):
+        """Queue a reset of every conversation (module docstring); returns its Reset."""
+        if self._failure:
+            raise RuntimeError(f"scheduler failed: {self._failure!r}")
+        r = Reset()
+        self._inbox.put(("reset", r))
+        return r
 
     def busy(self):
         """A request is queued, running, or not yet taken in by the driver (thread-safe enough: reads only)."""
@@ -251,7 +283,9 @@ class Scheduler:
             self._failure = exc
             print(f"[scheduler] failed: {exc!r}", file=sys.stderr, flush=True)
             for req in list(self._waiting) + [s.request for s in self.slots if s.request]:
-                if not req.finished:
+                if isinstance(req, Reset):
+                    req.complete(error=f"scheduler failed: {exc!r}")
+                elif not req.finished:
                     req.finish_reason = "error"
                     req.t_done = time.monotonic()
                     req.events.put(("done", dict(finish_reason="error", error=repr(exc), usage=req.usage())))
@@ -260,7 +294,9 @@ class Scheduler:
     def _abort(self, why):
         """Finish every queued or running request with an error (close)."""
         for req in list(self._waiting) + [s.request for s in self.slots if s.request is not None]:
-            if not req.finished:
+            if isinstance(req, Reset):
+                req.complete(error=why)
+            elif not req.finished:
                 req.error = why
                 self._finish(req, "error")
                 if req.done_pending:
@@ -279,6 +315,8 @@ class Scheduler:
             if item[0] == "submit":
                 self._waiting.append(item[1])
                 self.counters["requests"] += 1
+            elif item[0] == "reset":
+                self._waiting.append(item[1])
             elif item[0] == "cancel":
                 self._cancel(item[1])
             try:
@@ -312,6 +350,11 @@ class Scheduler:
 
     def _admit(self):
         while self._waiting:
+            if isinstance(self._waiting[0], Reset):
+                if any(s.request is not None for s in self.slots):
+                    return                              # behind the replies running now
+                self._reset(self._waiting.popleft())
+                continue
             slot, cached = self._choose_slot(self._waiting[0])
             if slot is None:
                 return
@@ -331,6 +374,23 @@ class Scheduler:
             req.t_admit = time.monotonic()
             self.counters["prefill_tokens"] += len(req.prompt_ids) - cached
             self.counters["cached_tokens"] += cached
+
+    def _reset(self, r):
+        """Clear every slot's mirror and the device's conversations (module docstring)."""
+        r.t_start = time.monotonic()
+        self.counters["resets"] += 1
+        for s in self.slots:
+            s.tokens, s.next_token = [], None
+        cap = self.max_context
+
+        def done(position=0, error=None):
+            r.complete(None if error else dict(context=dict(used=position, max=cap, left=cap - position)), error)
+        if hasattr(self.device, "reset"):
+            self.device.reset(done)
+        else:
+            for s in self.slots:
+                self._send(protocol.admit(s.index))
+            done(0)
 
     def _feed(self):
         for slot in self.slots:

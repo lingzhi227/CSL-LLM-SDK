@@ -37,6 +37,35 @@
 //     head's last norm factor, so the head calls it at its last norm).
 //   send(src, fwd): pack and send the own words, then forward `fwd` words (async; one
 //     microthread, in order). Activates res.t_sdone when done; src is free on return.
+//   MQ (region pipelining, role fields .mq_iq / .mq_c): a head with a hand-off queue of its own that also
+//     forwards a merge chain takes the merge input on its norm factor queue instead (idle between its last norm
+//     and its next pass; rebound to the merge-input color at prepare_send and back after the forwards), so its own
+//     queue stays bound to the arrival color for good: the next position's words may arrive during the pass and
+//     wait there, and nothing is ever rebound away from them (the R_C -> S_FC rebind at the last norm is what
+//     p2s-fix-sim-001 hit, docs/pipeline.md §2.3).
+//     Folded heads (gen/mlp.py --fold) have no norm factor queue. A folded head with a free input queue takes the
+//     merge input there (role .mq_own: the queue is bound to the merge-input color once, never rebound); else on
+//     its quantize-scale queue (role .mq_scale): idle from its pass's last scale to its next pass's first, which
+//     needs this head's own next max (sent only after the forwards), and the pass's last scale is in before any
+//     upstream merge word can be (those words follow the upstream heads' last B sums, which need this head's last
+//     A input): the head calls prepare_send after its last quantize, s_step rebinds it back after the forwards.
+//   credit(): region pipelining (gen/wafer.py --pipeline, docs/pipeline.md), the one head per region whose
+//     role has .cr: one word on its credit route (color role.cr_c, on the peel-forward output queue, which a
+//     head that never forwards leaves free): region 0's to the vocabulary head's corner (the next token may
+//     enter the embedding), region r's to the gate head of region r - 1 (csl/mlp/head.csl GATE). The head
+//     calls it when its first norm factor of a pass is in: every head of its region has then taken the pass's
+//     input and gone back to its norm queue. Roles without the .cr field (every program built without
+//     --pipeline) compile to nothing here.
+//   Rounds (P-groups in the closed loop, docs/pipeline.md §7; role fields .r_rounds / .s_rounds, absent or 1:
+//     none, every program without them unchanged):
+//     receive rounds R: the W8 words come as R rounds of W8 / R words (region 0's heads: one embedding row per
+//       round). Each round forwards the receive count, then keeps its share at kbuf[round * W8 / R], and ends by
+//       activating res.t_rdone; a shared queue goes back to the norm color after every round. The caller reads
+//       round_done() and starts the next round with next_round() (which binds the arrival color again), so the
+//       next row's words wait in the router until this head has handled the last one (one row per credit).
+//     send rounds S: the own words leave as S rounds of W8 / S words, each followed by the forward count (the last
+//       region's heads: the vocabulary head takes one position per pass). The merge input stays bound over all
+//       rounds and is rebound once, after the last.
 param role;
 param res;
 param W8: u16;       // packed words per head (8 * P)
@@ -52,9 +81,23 @@ const S_C: u16 = if (SEND) role.s_c else 0;
 const S_FWD: bool = if (SEND) role.s_fc != 0 else false;
 const S_FC: u16 = if (S_FWD) role.s_fc else 0;
 const PROBE: bool = if (RECV) role.probe else false;
-const USES_IQ: bool = RECV or S_FWD;
+const CREDIT: bool = @has_field(role, "cr") and role.cr;
+const CR_C: u16 = if (CREDIT) role.cr_c else 0;
+const MQ: bool = @has_field(role, "mq_iq") and role.mq_iq != 0;
+const MQ_IQ: u16 = if (MQ) role.mq_iq else 2;
+const MQ_C: u16 = if (MQ) role.mq_c else 0;
+const MQ_OWN: bool = MQ and @has_field(role, "mq_own") and role.mq_own != 0;        // folded heads (see the header)
+const MQ_SCALE: bool = MQ and @has_field(role, "mq_scale") and role.mq_scale != 0;
+const MQ_FOLD: bool = MQ_OWN or MQ_SCALE;               // the head does not call prepare_send at its last norm
+const USES_IQ: bool = RECV or (S_FWD and !MQ);
 const SHARED: bool = res.iq_shared;
 const IQ: u16 = if (USES_IQ) res.iq else 2;
+comptime { if (MQ) { @comptime_assert(S_FWD and !SHARED and MQ_C != 0 and MQ_IQ >= 2 and MQ_IQ != res.iq and !(MQ_OWN and MQ_SCALE)); } }
+const R_ROUNDS: u16 = if (RECV and @has_field(role, "r_rounds") and role.r_rounds > 1) role.r_rounds else 1;
+const S_ROUNDS: u16 = if (SEND and @has_field(role, "s_rounds") and role.s_rounds > 1) role.s_rounds else 1;
+const R_W: u16 = W8 / R_ROUNDS;      // words kept per receive round
+const S_W: u16 = W8 / S_ROUNDS;      // own words per send round
+comptime { @comptime_assert(R_W * R_ROUNDS == W8 and S_W * S_ROUNDS == W8); }
 const UT = @get_ut_id(res.ut);
 const t_rdone: local_task_id = @get_local_task_id(res.t_rdone);
 const t_sdone: local_task_id = @get_local_task_id(res.t_sdone);
@@ -70,6 +113,10 @@ var probe_pending: bool = false;
 var t_first: u32 = 0;           // probe: TSC when the stream's first word was here
 var s_left: u16 = 0;            // send: words still to forward
 var t_buf = @zeros([tsc.tsc_size_words]u16);
+var r_round: u16 = 0;           // receive rounds: the round in progress (or just done)
+var r_fwd: u16 = 0;             // receive rounds: words to forward per round
+var s_round: u16 = 0;           // send rounds: the round in progress
+var s_fwd: u16 = 0;             // send rounds: words to forward per round
 
 fn now() u32 {
   tsc.get_timestamp(&t_buf);
@@ -78,6 +125,12 @@ fn now() u32 {
 
 fn fin(n: u16) fabin_dsd {
   return @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(IQ) }), n);
+}
+fn fin_merge(n: u16) fabin_dsd {             // the merge input: the hand-off queue, or the norm queue (MQ)
+  if (MQ) {
+    return @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(MQ_IQ) }), n);
+  }
+  return fin(n);
 }
 fn fout(comptime oq: u16, n: u16) fabout_dsd {
   return @set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(oq) }), n);
@@ -91,12 +144,45 @@ fn bind(c: u16) void {
 // ---------------------------------------------------------------- receive (peel chain)
 fn arm_recv(fwd: u16) void {
   if (RECV) {
-    if (SHARED or S_FWD) { bind(R_C); }
+    if (SHARED or (S_FWD and !MQ)) { bind(R_C); }
     r_left = if (R_FWD) fwd else 0;
     k_got = 0;
     probe_pending = PROBE;
+    if (R_ROUNDS > 1) {
+      r_round = 0;
+      r_fwd = r_left;
+      recv_issue_rounds();
+      return;
+    }
     recv_issue();
   }
+}
+
+// receive rounds: the next round (after the caller has handled the last one)
+fn next_round() void {
+  if (R_ROUNDS > 1) {
+    if (SHARED) { bind(R_C); }
+    r_round += 1;
+    r_left = r_fwd;
+    recv_issue_rounds();
+  }
+}
+
+fn round_done() u16 { return r_round; }
+
+fn recv_issue_rounds() void {
+  if (R_FWD) {
+    if (r_left > 0) {
+      const n: u16 = if (probe_pending) 1 else r_left;
+      r_left -= n;
+      @mov32(fout(res.oq_r, n), fin(n), .{ .async = true, .ut_id = UT, .activate = t_r });
+      return;
+    }
+  }
+  const n: u16 = if (probe_pending) 1 else (r_round + 1) * R_W - k_got;
+  const dst = @ptrcast([*]u32, &kbuf[k_got]);
+  k_got += n;
+  @mov32(mem32(dst, n), fin(n), .{ .async = true, .ut_id = UT, .activate = t_r });
 }
 
 fn recv_issue() void {
@@ -116,6 +202,12 @@ fn recv_issue() void {
 
 task r_step() void {
   if (probe_pending) { probe_pending = false; t_first = now(); }
+  if (R_ROUNDS > 1) {
+    if (r_left > 0 or k_got < (r_round + 1) * R_W) { recv_issue_rounds(); return; }
+    if (SHARED) { bind(res.c_iq); }          // every round: the norm queue is the norm's again
+    @activate(t_rdone);
+    return;
+  }
   if (r_left > 0 or k_got < W8) { recv_issue(); return; }
   if (SHARED) { bind(res.c_iq); }
   @activate(t_rdone);
@@ -132,9 +224,17 @@ fn received(dst: [*]f32) void {
 
 fn first_word() u32 { return t_first; }
 
+// ---------------------------------------------------------------- credit (region 0 -> the corner)
+fn credit() void {
+  if (CREDIT) { @mov32(fout(res.oq_r, 1), @as(u32, 1)); }
+}
+
 // ---------------------------------------------------------------- send (merge chain)
 fn prepare_send() void {
-  if (S_FWD) { bind(S_FC); }
+  if (S_FWD) {
+    if (MQ) { if (!MQ_OWN) { tile_config.input_queue_config.encode_input_queue(MQ_IQ, @as(i16, S_FC), false); } }
+    else { bind(S_FC); }
+  }
 }
 
 fn send(src: [*]f32, fwd: u16) void {
@@ -144,23 +244,48 @@ fn send(src: [*]f32, fwd: u16) void {
     @mov16(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &obuf), .extent = n }),
            @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &s16[1]), .extent = n, .stride = 2 }));
     s_left = if (S_FWD) fwd else 0;
+    if (S_ROUNDS > 1) {
+      s_round = 0;
+      s_fwd = s_left;
+      @mov32(fout(res.oq_s, S_W), mem32(&obuf, S_W), .{ .async = true, .ut_id = UT, .activate = t_s });
+      return;
+    }
     @mov32(fout(res.oq_s, W8), mem32(&obuf, W8), .{ .async = true, .ut_id = UT, .activate = t_s });
   }
 }
 
 task s_step() void {
+  if (S_ROUNDS > 1) {
+    if (S_FWD and s_left > 0) {
+      const n = s_left;
+      s_left = 0;
+      @mov32(fout(res.oq_s, n), fin_merge(n), .{ .async = true, .ut_id = UT, .activate = t_s });
+      return;
+    }
+    s_round += 1;
+    if (s_round < S_ROUNDS) {                // the next position's own words, then its forwards
+      s_left = s_fwd;
+      @mov32(fout(res.oq_s, S_W), mem32(@ptrcast([*]u32, &obuf[s_round * S_W]), S_W),
+             .{ .async = true, .ut_id = UT, .activate = t_s });
+      return;
+    }
+  }
   if (S_FWD) {
     if (s_left > 0) {
       const n = s_left;
       s_left = 0;
-      @mov32(fout(res.oq_s, n), fin(n), .{ .async = true, .ut_id = UT, .activate = t_s });
+      @mov32(fout(res.oq_s, n), fin_merge(n), .{ .async = true, .ut_id = UT, .activate = t_s });
       return;
     }
     if (SHARED) { bind(res.c_iq); }
+    if (MQ) { if (!MQ_OWN) { tile_config.input_queue_config.encode_input_queue(MQ_IQ, @as(i16, MQ_C), false); } }
   }
   @activate(t_sdone);
 }
 
+comptime {   // folded MQ on a free queue: bound to the merge-input color once
+  if (MQ_OWN) { @initialize_queue(@get_input_queue(MQ_IQ), .{ .color = @get_color(S_FC) }); }
+}
 comptime {
   if (RECV) { @bind_local_task(r_step, @get_local_task_id(res.t_r)); }
   if (SEND) {
@@ -168,6 +293,10 @@ comptime {
     @initialize_queue(@get_output_queue(res.oq_s), .{ .color = @get_color(S_C) });
   }
   if (R_FWD) { @initialize_queue(@get_output_queue(res.oq_r), .{ .color = @get_color(role.r_fc) }); }
+  if (CREDIT) {                                 // the peel-forward queue is free: this head never forwards
+    @comptime_assert(!R_FWD and CR_C != 0);
+    @initialize_queue(@get_output_queue(res.oq_r), .{ .color = @get_color(CR_C) });
+  }
   if (USES_IQ and !SHARED) {
     @initialize_queue(@get_input_queue(IQ), .{ .color = @get_color(if (RECV) R_C else S_FC) });
   }

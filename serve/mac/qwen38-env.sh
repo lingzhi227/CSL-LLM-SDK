@@ -13,7 +13,7 @@ HELPER="python3 $HERE/qwen38_mac.py"
 need_session() {
     if [ -z "$QWEN38_REL" ]; then
         echo "Set QWEN38_REL to your release directory on ALCF (the one tools/make_release.py built)," >&2
-        echo "e.g. export QWEN38_REL=/projects/<your-project>/qwen38/release/rc2" >&2
+        echo "e.g. export QWEN38_REL=/projects/<your-project>/qwen38/release/rc3" >&2
         exit 2
     fi
     if [ ! -f "$ALCF_SESSION" ] || ! sh "$ALCF_SESSION" status > /dev/null 2>&1; then

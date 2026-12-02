@@ -1,0 +1,139 @@
+{
+ "source": "the production region's compiled ELF files (development tree)",
+ "sram": 49152,
+ "note": "low_section_end per ELF (tools/elf_inventory.py); used = sum over PEs; room = sram - end",
+ "programs": {
+  "cache.csl": {
+   "variants": 96,
+   "pes": 512,
+   "end": 22736,
+   "used": 9915392,
+   "elf": "out_266_0.elf",
+   "pe": [
+    180,
+    112
+   ]
+  },
+  "cell.csl": {
+   "variants": 744,
+   "pes": 174080,
+   "end": 48368,
+   "used": 8298770432,
+   "elf": "out_109_0.elf",
+   "pe": [
+    39,
+    373
+   ]
+  },
+  "head.csl": {
+   "variants": 24,
+   "pes": 320,
+   "end": 15328,
+   "used": 4854656,
+   "elf": "out_70_0.elf",
+   "pe": [
+    15,
+    272
+   ]
+  },
+  "idle.csl": {
+   "variants": 11,
+   "pes": 7019,
+   "end": 4656,
+   "used": 31767728,
+   "elf": "out_345_0.elf",
+   "pe": [
+    179,
+    0
+   ]
+  },
+  "normroot.csl": {
+   "variants": 1,
+   "pes": 1,
+   "end": 5824,
+   "used": 5824,
+   "elf": "out_141_0.elf",
+   "pe": [
+    160,
+    272
+   ]
+  },
+  "region_ba.csl": {
+   "variants": 1,
+   "pes": 16,
+   "end": 9728,
+   "used": 155648,
+   "elf": "out_184_0.elf",
+   "pe": [
+    161,
+    32
+   ]
+  },
+  "region_band.csl": {
+   "variants": 92,
+   "pes": 448,
+   "end": 20144,
+   "used": 7342656,
+   "elf": "out_254_0.elf",
+   "pe": [
+    178,
+    88
+   ]
+  },
+  "region_qk.csl": {
+   "variants": 8,
+   "pes": 128,
+   "end": 35792,
+   "used": 4580608,
+   "elf": "out_177_0.elf",
+   "pe": [
+    161,
+    25
+   ]
+  },
+  "region_state.csl": {
+   "variants": 22,
+   "pes": 6144,
+   "end": 18000,
+   "used": 109135104,
+   "elf": "out_204_0.elf",
+   "pe": [
+    170,
+    4
+   ]
+  },
+  "region_vz.csl": {
+   "variants": 4,
+   "pes": 384,
+   "end": 45296,
+   "used": 17393664,
+   "elf": "out_173_0.elf",
+   "pe": [
+    161,
+    0
+   ]
+  },
+  "rowend.csl": {
+   "variants": 30,
+   "pes": 544,
+   "end": 21408,
+   "used": 11258816,
+   "elf": "out_120_0.elf",
+   "pe": [
+    160,
+    27
+   ]
+  },
+  "softmax.csl": {
+   "variants": 16,
+   "pes": 64,
+   "end": 11120,
+   "used": 685056,
+   "elf": "out_268_0.elf",
+   "pe": [
+    183,
+    112
+   ]
+  }
+ }
+}

@@ -113,9 +113,8 @@ def region_order(inp, plan):
         mix = kind in "ga"                                # mixer tile shape (GDN, attention)
         gate, up = a_phase(a, d, plan, mixer=mix)
         if kind == "g":                                    # the b/a rows: BF16 weights, bf16 input
-            assert r is None, "b/a rows: exact norm only"
-            g2 = gate.reshape(-1, BAND_H, 32).copy()
-            g2[:, BA_ROW] = ba_rows(a, d["w_ba"], plan)
+            g2 = gate.reshape(-1, BAND_H, 32).copy()          # (folded: bf16(a); their sums get x r below)
+            g2[:, BA_ROW] = ba_rows(a if r is None else bf16(a), d["w_ba"], plan)
             gate = g2.reshape(-1)
         gs = gate if r is None else (gate * r).astype(F32)
         us = up if (r is None or up is None) else (up * r).astype(F32)

@@ -139,11 +139,21 @@ class Plan:
     res: Dict[str, Dict[str, Dict[str, int]]]      # program -> collective -> res struct
     pres: Dict[str, PEResources]
     checks: Dict[str, object] = field(default_factory=dict)
+    gains: int = 1                                 # norm gains at the heads: 1, or 2 (+ mtp.norm: streamed MTP verify)
 
 
-def plan(g: Geometry, model: CostModel = SIM, reserve: Tuple[int, ...] = ()) -> Plan:
+def plan(g: Geometry, model: CostModel = SIM, reserve: Tuple[int, ...] = (), credit: bool = False,
+         gains: int = 1, tag: bool = False, two: bool = False) -> Plan:
     """Collectives, colors and per-program queues / microthreads / tasks. reserve: colors the head must
-    not use (gen/wafer.py --embed: the token route leaves the corner on one)."""
+    not use (gen/wafer.py --embed: the token route leaves the corner on one). credit: the corner also takes
+    region 0's credit words (region pipelining, gen/wafer.py --pipeline): an input queue, a microthread and a
+    task for them; the color is the credit route's (emit_parts loop_credit). gains: 2 for a head that also
+    takes the MTP layer's drafts (its own norm, mtp.norm; docs/mtp.md §4.6). two: the heads take region 3's h and
+    the MTP's y on two permanently bound queues and the corner selects their order (docs/integrated-build.md §4.1):
+    the heads get a second receive role (ho2), a selection task and the report queue; the corner the report input
+    (a data task) and the norm root's idle task; a 1-hop report color from the deciding head (x = XR - 1)."""
+    assert gains in (1, 2), gains
+    assert not two or gains == 2, "two sources: the MTP gain (gains 2)"
     reg = ColorRegistry(tuple(MEMCPY_COLORS) + tuple(reserve))
     full = Region(0, 0, g.W, g.H)             # column patterns depend on y only, row patterns on x only
     head_row = Region(0, g.YH, g.W, 1)
@@ -173,7 +183,28 @@ def plan(g: Geometry, model: CostModel = SIM, reserve: Tuple[int, ...] = ()) -> 
                 "col": reduce_resources(k, "col", out=False), "bc": multicast_resources(k, "bc", recv=False),
                 "tok": multicast_resources(k, "tok", recv=False),      # closed loop: the token out
                 "ready": {"id": k.task("norm.ready")}})
-    p = Plan(g, tuple(reserve), reg, c, res, pres)
+    if credit:                                        # region pipelining: region 0's credit words in
+        res["corner"]["cr"] = (dict(iq=k.iq("cr.in"), data=1, c=0) if tag else   # tags: a data task (no microthread)
+                               dict(iq=k.iq("cr.in"), ut=k.ut("cr"), done=k.task("cr.done"), c=0))
+    if tag:                                           # MTP verify on --loop-tag regions: the group tags out
+        res["corner"]["lt"] = dict(oq=k.oq("lt.out"), ut=k.ut("lt"), done=k.task("lt.done"), c=0)
+    if two:                                           # §4.1: the MTP's y, the selection, the arrival report
+        hr = res["head"]
+        hr["ho2"] = dict(iq=h.iq("ho2.in"), iq_shared=False, c_iq=0, oq_s=hr["ho"]["oq_s"], oq_r=h.oq("ho2.fwd"),
+                         ut=h.ut("ho2"), t_s=hr["ho"]["t_s"], t_r=h.task("ho2.recv"), t_sdone=hr["ho"]["t_sdone"],
+                         t_rdone=h.task("ho2.rdone"))      # receive-only: oq_s / t_s / t_sdone are ho's (never used)
+        hr["sel"] = h.task("sel.in")
+        # §4.3 the g chain: send-only, its merge input on a queue of its own (bound once), out on ho's never-used oq_s
+        hr["g"] = dict(iq=h.iq("g.in"), iq_shared=False, c_iq=0, oq_s=hr["ho"]["oq_s"], oq_r=hr["ho"]["oq_s"],
+                       ut=h.ut("g"), t_s=h.task("g.send"), t_r=hr["ho"]["t_r"], t_sdone=h.task("g.sdone"),
+                       t_rdone=hr["ho"]["t_rdone"])     # send-only: t_r / t_rdone are ho's (never bound here)
+        hr["rep"] = h.oq("rep.out")                      # used by the deciding head only
+        res["corner"]["rep"] = dict(iq=k.iq("rep.in"), c=reg.alloc("lm.rep")[0])   # a data task
+        res["corner"]["idle"] = {"id": k.task("norm.idle")}
+        if tag:                                       # §4.2: the MTP's own tag route out of the corner
+            res["corner"]["mt"] = dict(oq=k.oq("mt.out"), c=0)
+    p = Plan(g, tuple(reserve), reg, c, res, pres, gains=gains)
+    p.two = two
     p.checks = {"verify": {n: verify(cl) for n, cl in c.items()}, "colors_used": len(reg.used()),
                 "routes_checked": check_routes(p)}
     return p
@@ -196,6 +227,11 @@ def applied_routes(p: Plan):
             for n in names:
                 for col, rt in c[n].pe(x, y).routes.items():
                     yield x, y, col, rt, n
+    if getattr(p, "two", False):                      # the arrival report (§4.1; emit_parts sets it in the layout)
+        from gen.collectives import Route
+        rc = p.res["corner"]["rep"]["c"]
+        yield g.XR - 1, g.YH, rc, Route("RAMP", ("EAST",)), "rep"
+        yield g.XR, g.YH, rc, Route("WEST", ("RAMP",)), "rep"
 
 
 def check_routes(p: Plan) -> int:
@@ -268,24 +304,49 @@ SYMBOLS = (("wt", "u32"), ("lrec", "u32"), ("rec", "u32"), ("x", "f32"))
 HO_FIELDS = ("recv", "r_c", "r_fc", "probe")       # a head's hand-off receive role (csl/lib/handoff.csl)
 
 
-LOOP_EOS_MAX = 4           # closed loop: EOS ids the corner stops at (wt = [n_prompt, n_pass, turn, R, M, EOS ids, ring])
+LOOP_EOS_MAX = 4           # closed loop: EOS ids the corner stops at (wt = [n_prompt, n_pass, turn, R, M, (W,) EOS ids, ring])
 LOOP_WT_HEAD = 5           # closed loop: wt's words before the EOS ids: n_prompt, n_pass, turn, R, M
+                           # (+ 1 with region pipelining: the window W, docs/pipeline.md)
+LOOP_WINDOW = 6            # region pipelining: the default window (prompt passes in flight; host/closed_loop.py)
+LOOP_DRAFTS = 64           # MTP verify step 1: the corner's draft ring (ids by position; docs/pipeline.md §7)
 LOOP_PROMPT_MAX = 2048     # closed loop: the corner's prompt ring (longer prompts are streamed: host/wafer_device.run_closed)
 LOOP_MAXP = 2048           # closed loop: the corner's token log, [passes, a ring of [token, TSC] per pass]
                            # (lrec; the host reads it at least every LOOP_MAXP passes). 24 KB with the prompt.
 
 
 def emit_parts(p: Plan, prog_dir: str, ho: Optional[Dict[int, Dict[str, int]]] = None,
-               loop_tok: Optional[int] = None, loop_ring: Tuple[int, int] = (LOOP_PROMPT_MAX, LOOP_MAXP)
-               ) -> Tuple[str, str]:
+               loop_tok: Optional[int] = None, loop_ring: Tuple[int, int] = (LOOP_PROMPT_MAX, LOOP_MAXP),
+               loop_pipe: bool = False, loop_credit: Optional[int] = None, loop_debug: bool = False,
+               loop_verify: int = 0, loop_drafts: int = 0, loop_tag: Optional[int] = None,
+               loop_selfcheck: bool = False, loop_group: int = 0,
+               ho2: Optional[Dict[int, Dict[str, int]]] = None, loop_mtp_tag: Optional[int] = None,
+               g_roles: Optional[Dict[int, Dict[str, int]]] = None) -> Tuple[str, str]:
     """(top-level declarations, layout-block statements) of the head in head coordinates; every name is
     LM_-prefixed so that gen/wafer.py can put both into a wafer layout next to the regions (it offsets
     the statements' coordinates, gen/wafer.offset_coordinates). ho: head x -> hand-off receive role
     (gen/handoff.py, keys HO_FIELDS); None: the heads take h from the host (standalone). loop_tok: the
     closed token loop's color (the corner sends each pass's next input token NORTH on it; the wafer
-    program routes it to the embedding's entry); None: no loop."""
+    program routes it to the embedding's entry); None: no loop. loop_pipe: region pipelining of the prompt
+    (csl/lmhead/corner.csl PIPE, docs/pipeline.md); off, the layout text is the unpipelined one. loop_credit:
+    the credit route's color (a plan made with credit=True; gen/handoff.py places the route). loop_verify: K
+    drafts per pass (csl/lmhead/corner.csl VERIFY, docs/pipeline.md §7; P-group regions of K + 1 positions), with
+    a draft ring of loop_drafts words; 0: off. ho2 (a plan made with two=True): head x -> the MTP y lane's receive
+    role (gen/handoff.py), docs/integrated-build.md §4.1."""
     assert loop_tok is None or loop_tok in p.reserve, "the loop's token color must be reserved in the head plan"
+    assert not loop_pipe or loop_tok is not None, "region pipelining is the closed loop's (loop_tok)"
     g, c, r = p.g, p.colls, p.res
+    assert ("cr" in r["corner"]) == (loop_credit is not None), "the credit: a plan with credit=True and its color"
+    assert loop_credit is None or loop_pipe, "the credit is region pipelining's"
+    assert not loop_verify or (loop_credit is not None and loop_drafts > 0), "verify: the credit and a draft ring"
+    assert ("lt" in r["corner"]) == (loop_tag is not None) and (loop_tag is None or loop_verify), \
+        "the tag route: a plan with tag=True, its color, and --verify"
+    if loop_tag is not None:
+        r = dict(r, corner=dict(r["corner"], lt=dict(r["corner"]["lt"], c=loop_tag)))
+    assert ("mt" in r["corner"]) == (loop_mtp_tag is not None), "the MTP tag route: a two-source plan with tags, its color"
+    if loop_mtp_tag is not None:
+        r = dict(r, corner=dict(r["corner"], mt=dict(r["corner"]["mt"], c=loop_mtp_tag)))
+    if loop_credit is not None:
+        r = dict(r, corner=dict(r["corner"], cr=dict(r["corner"]["cr"], c=loop_credit)))
     W, H, XR, YH = g.W, g.H, g.XR, g.YH
     mc_cell = c["lm.x"].pe(0, g.y_of(0)).cfg
     mc_head = c["lm.x"].pe(0, YH).cfg
@@ -304,13 +365,25 @@ def emit_parts(p: Plan, prog_dir: str, ho: Optional[Dict[int, Dict[str, int]]] =
     k = dict(wscale=_f(2.0 ** -WSHIFT), split=_f(SPLIT), neg_big=_f(NEG_BIG), idx_big=_f(IDX_BIG),
              neg_inf=_f(NEG_INF))
     role = {f: [0] * W for f in HO_FIELDS}
+    role2 = {f: [0] * W for f in HO_FIELDS}
+    GF = ("send", "s_c", "s_fc")
+    groles = {f: [0] * W for f in GF}
+    gch = g_roles is not None
     keep = [0] * W
+    two = bool(getattr(p, "two", False))
+    assert two == (ho2 is not None), "two sources: a plan with two=True and the y lane's roles"
+    assert not gch or two, "the g chain: two sources"
     for x in range(W):
         if x != XR:
             keep[x] = g.keep_words(g.col_of(x))
             for f in HO_FIELDS:
                 role[f][x] = int((ho or {}).get(x, {}).get(f, 0))
+                role2[f][x] = int((ho2 or {}).get(x, {}).get(f, 0))
+            for f in GF:
+                groles[f][x] = int((g_roles or {}).get(x, {}).get(f, 0))
+    rep_c = r["corner"]["rep"]["c"] if two else 0
     common = ".memcpy_params = mp, .NR = LM_NR, .R = LM_R"
+    gains_arg = f" .GAINS = {p.gains}," if p.gains != 1 else ""   # two gains (MTP verify); one: main's text
     decls = "\n".join([
         f"// ---- vocabulary head (gen/lmhead.py, {g.tag()}): rectangle {W} x {H}, head row LM_YH = {YH},",
         f"// row-end column LM_XR = {XR}, corner (LM_XR, LM_YH); {g.MV} real rows in the last row end",
@@ -335,10 +408,20 @@ def emit_parts(p: Plan, prog_dir: str, ho: Optional[Dict[int, Dict[str, int]]] =
         f"const LM_K_ROWEND = {csl_struct(k)};",
         "// hand-off receive role per head x (gen/handoff.py; zeros: h from the host) and its kept words",
         *[_arr(f"LM_HO_{f.upper()}", "u16", role[f]) for f in HO_FIELDS],
+        *([_arr(f"LM_HO2_{f.upper()}", "u16", role2[f]) for f in HO_FIELDS] if two else []),
+        *([_arr(f"LM_G_{f.upper()}", "u16", groles[f]) for f in GF] if gch else []),
         _arr("LM_KEEP", "u16", keep),
         *col_rt[0], *row_rt[0], *head_rt[0], *end_rt[0], ""])
     ho_expr = (".{ .recv = LM_HO_RECV[x] == 1, .r_c = LM_HO_R_C[x], .r_fc = LM_HO_R_FC[x], .send = false, "
                ".s_c = 0, .s_fc = 0, .probe = LM_HO_PROBE[x] == 1, .start = LM_HO_RECV[x] == 1 }")
+    two_arg = ""
+    if two:
+        two_arg = (" .TWO = true, .ho2 = .{ .recv = LM_HO2_RECV[x] == 1, .r_c = LM_HO2_R_C[x], .r_fc = LM_HO2_R_FC[x],"
+                   " .send = false, .s_c = 0, .s_fc = 0, .probe = LM_HO2_PROBE[x] == 1, .start = LM_HO2_RECV[x] == 1 },"
+                   f" .KEEP2 = LM_KEEP[x], .DECIDE = x + 1 == LM_XR, .rep_c = {rep_c},")
+    if gch:
+        two_arg += (" .G = LM_G_SEND[x] == 1, .gro = .{ .recv = false, .r_c = 0, .r_fc = 0, .send = LM_G_SEND[x] == 1,"
+                    " .s_c = LM_G_S_C[x], .s_fc = LM_G_S_FC[x], .probe = false, .start = false },")
     body = "\n".join([
         "  // ---------------- vocabulary head: tile code ----------------",
         "  for (@range(u16, LM_W)) |x| {",
@@ -350,12 +433,16 @@ def emit_parts(p: Plan, prog_dir: str, ho: Optional[Dict[int, Dict[str, int]]] =
         "          .n_mc = LM_NB_ROOT, .col = " + col_expr + ", .bc = LM_BC_ROOT, .res = LM_RES_CORNER,",
         f"          .LOOP = {'true' if loop_tok is not None else 'false'}, .tok_c = {loop_tok or 0}, "
         f".EOS_MAX = {LOOP_EOS_MAX}, .PROMPT_MAX = {loop_ring[0] if loop_tok is not None else 1}, "
-        f".MAXP = {loop_ring[1] if loop_tok is not None else 1},",
+        f".MAXP = {loop_ring[1] if loop_tok is not None else 1},{' .PIPE = true,' if loop_pipe else ''}"
+        f"{' .DBG = true,' if loop_debug else ''}"
+        f"{f' .VK = {loop_verify}, .DRAFT_MAX = {loop_drafts},' if loop_verify else ''}"
+        f"{f' .GP = {loop_group},' if loop_verify and loop_group and loop_group != loop_verify + 1 else ''}"
+        f"{' .SELFCHECK = true,' if loop_selfcheck else ''}{' .TWO = true,' if two else ''}",
         f"          .neg_inf = {_f(NEG_INF)} }});",
         "      } else if (y == LM_YH) {",
         f'        @set_tile_code(x, y, "{prog_dir}/head.csl", .{{ {common}, .K = {g.K}, .N_FTS = {N_FTS},',
         f"          .norm = LM_NORM, .n_rd = {nrd_expr}, .n_mc = LM_NB_HEAD, .mc = LM_MC_HEAD,",
-        f"          .ho = {ho_expr}, .KEEP = LM_KEEP[x], .res = LM_RES_HEAD }});",
+        f"          .ho = {ho_expr}, .KEEP = LM_KEEP[x],{gains_arg}{two_arg} .res = LM_RES_HEAD }});",
         "      } else if (x == LM_XR) {",
         f'        @set_tile_code(x, y, "{prog_dir}/rowend.csl", .{{ {common}, .M = {g.M},',
         f"          .MV = if (y == LM_Y_LAST) {g.MV} else {g.M}, .N_RTS = {N_RTS}, .N_RREC = {N_RREC}, .k = LM_K_ROWEND,",
@@ -386,6 +473,10 @@ def emit_parts(p: Plan, prog_dir: str, ho: Optional[Dict[int, Dict[str, int]]] =
         "  for (@range(u16, LM_W)) |x| {",
         *[f"    {ln}" for ln in head_rt[1]],
         "  }",
+        *([ "  // ---------------- vocabulary head: the arrival report (deciding head -> corner, §4.1) ----------------",
+            f"  @set_color_config(LM_XR - 1, LM_YH, @get_color({rep_c}), .{{ .routes = .{{ .rx = .{{RAMP}}, .tx = .{{EAST}} }} }});",
+            f"  @set_color_config(LM_XR, LM_YH, @get_color({rep_c}), .{{ .routes = .{{ .rx = .{{WEST}}, .tx = .{{RAMP}} }} }});"]
+          if two else []),
         "  // ---------------- vocabulary head: row-end column (lm.col, lm.bc) ----------------",
         "  for (@range(u16, LM_H)) |y| {",
         *[f"    {ln}" for ln in end_rt[1]],
@@ -412,11 +503,12 @@ def emit_layout(p: Plan, prog_dir: str) -> str:
 # Host record layout (what tests read back) and the spec
 # ----------------------------------------------------------------------------
 
-def records(g: Geometry) -> Dict[str, Dict[str, int]]:
-    """Words per PE of each host symbol: wt in (weights; heads: [1 + w (K) | hand-off forward count]; row
-    ends: their first vocabulary index), x in (heads: h of the pass, standalone), lrec/rec out (last pass)."""
+def records(g: Geometry, gains: int = 1, two: bool = False) -> Dict[str, Dict[str, int]]:
+    """Words per PE of each host symbol: wt in (weights; heads: [1 + w (gains x K) | hand-off forward count
+    (| gain selector)]; row ends: their first vocabulary index), x in (heads: h of the pass, standalone),
+    lrec/rec out (last pass)."""
     return dict(cell=dict(wt=g.K * g.M // 2, rec=N_CTS),
-                head=dict(wt=g.K + 1, x=g.K, rec=N_FTS),
+                head=dict(wt=gains * g.K + gains + (2 if two else 0), x=g.K, rec=N_FTS),   # two: + y / g forward counts
                 rowend=dict(wt=1, lrec=g.M, rec=N_RREC + N_RTS),
                 corner=dict(rec=N_KTS, loop_wt=LOOP_WT_HEAD + LOOP_EOS_MAX + LOOP_PROMPT_MAX, loop_lrec=1 + 2 * LOOP_MAXP))
 
@@ -425,7 +517,8 @@ def spec_of(p: Plan) -> dict:
     g = p.g
     return dict(geometry=vars(g) | dict(XR=g.XR, YH=g.YH, W=g.W, H=g.H, MV=g.MV), reserve=list(p.reserve), WSHIFT=WSHIFT,
                 EPS=EPS, RSQRT_MAGIC=RSQRT_MAGIC, NEWTON=NEWTON, N_FTS=N_FTS, N_CTS=N_CTS, N_RTS=N_RTS,
-                N_RREC=N_RREC, N_KTS=N_KTS, colors=p.reg.table(), checks=p.checks, records=records(g),
+                N_RREC=N_RREC, N_KTS=N_KTS, colors=p.reg.table(), checks=p.checks, records=records(g, p.gains, bool(getattr(p, "two", False))),
+                gains=p.gains, **({"two": True} if getattr(p, "two", False) else {}),
                 segments={n: cl.info.get("segment") for n, cl in p.colls.items() if cl.kind == "reduce"},
                 resources={n: r.table() for n, r in p.pres.items()}, fabric_dims=[g.W + 7, g.H + 2],
                 model=dict(sim=model(p, SIM), cs3=model(p, CS3)))
@@ -437,7 +530,8 @@ def geometry_of(spec: dict) -> Geometry:
 
 
 def plan_from_spec(spec: dict) -> Plan:
-    p = plan(geometry_of(spec), reserve=tuple(spec.get("reserve", ())))
+    p = plan(geometry_of(spec), reserve=tuple(spec.get("reserve", ())), gains=int(spec.get("gains", 1)),
+             two=bool(spec.get("two", False)))
     assert p.reg.table() == {k: tuple(v) for k, v in spec["colors"].items()}, "spec colors differ from the plan"
     return p
 
@@ -479,6 +573,7 @@ def main():
     for k, v in PROD.items():
         ap.add_argument(f"--{k}", type=int, default=None, help=f"default {v} (production)")
     ap.add_argument("--reserve", default="", help="colors the head must not use, e.g. 0 (the closed loop's token)")
+    ap.add_argument("--gains", type=int, default=1, help="2: the heads also hold mtp.norm (streamed MTP verify)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     dims = {k: (getattr(a, k) if getattr(a, k) is not None else v) for k, v in PROD.items()}
@@ -487,7 +582,7 @@ def main():
     g = Geometry(**dims)
     bdir = Path(a.out).resolve()
     bdir.mkdir(parents=True, exist_ok=True)
-    p = plan(g, reserve=tuple(int(v) for v in a.reserve.split(",") if v))
+    p = plan(g, reserve=tuple(int(v) for v in a.reserve.split(",") if v), gains=a.gains)
     prog_dir = os.path.relpath(ROOT / "csl" / "lmhead", bdir)
     (bdir / "layout.csl").write_text(emit_layout(p, prog_dir))
     spec = spec_of(p)

@@ -16,6 +16,10 @@
 //   page of a sub-pool with the same role and routes shares one program (one ELF); the segments' first
 //   positions, page counts and slots are the sub-pool's, compile-time.
 //   Steps: layer lay of position t; lay wraps at NL and then t advances.
+//   WINDOW (gen/kv_pool.py --window; the MTP region's pool, docs/mtp.md §7.8; one segment, Q2 = 0): the segment
+//   wraps: position S1 + u goes to page u mod N1, slot (u div N1) mod Q1, over the position N1 Q1 before it, and
+//   once it has wrapped every page holds Q1 slots: the pool holds the last N1 Q1 slot writes (after a rejection up
+//   to K+1 of the oldest may hold rejected-draft K/V until the positions are issued again: docs/mtp.md §7.8).
 //   Streamed verify (docs/mtp.md §7.4): the position comes with every step's packet, and a step whose
 //   position is not the counters' (a rollback after rejected drafts, at most k back) re-derives the fill
 //   with set(): every PE of a page gets the same fill, owner and slot whatever positions came before.
@@ -28,6 +32,9 @@ param N2: u16;
 param Q2: u16;
 param FIRST: u32;        // first position of this page's sub-pool
 param CHILD_P: u32;      // first position of the child sub-pool (0xFFFFFFFF: none)
+param PG: u16 = 1;       // P-groups (docs/dataflow.md §11): steps in the order (layer, position inner), PG positions
+param WINDOW: bool = false;   // the segment wraps (see the header); off: unchanged
+comptime { @comptime_assert(!WINDOW or (Q2 == 0 and PG == 1)); }
 
 var L1: u16 = 0;         // this page's index in segment 1 / segment 2 (run time: set_page)
 var L2: u16 = 0;
@@ -37,6 +44,31 @@ var in2: bool = false;   // the current segment is segment 2
 var qdiv: u16 = 0;       // u div N, u mod N of the current segment (capped at its last slot)
 var qmod: u16 = 0;
 var full: bool = false;  // t is past the current segment's positions
+var wrapped: bool = false;   // WINDOW: the segment has wrapped (every page full)
+var gp: u16 = 0;         // P-groups: the step's position in its group, and the fill of the group's first position
+var g_tpos: u32 = 0;
+var g_in2: bool = false;
+var g_qdiv: u16 = 0;
+var g_qmod: u16 = 0;
+var g_full: bool = false;
+fn save_group() void { g_tpos = tpos; g_in2 = in2; g_qdiv = qdiv; g_qmod = qmod; g_full = full; }
+// the next position (P-groups; the same steps as advance()'s at the layer wrap)
+fn next_pos() void {
+  tpos += 1;
+  if (Q2 > 0 and tpos == S2) {
+    in2 = true;
+    qdiv = 0;
+    qmod = 0;
+    full = false;
+  } else if (tpos > seg_s() and !full) {
+    qmod += 1;
+    if (qmod == seg_n()) {
+      qmod = 0;
+      qdiv += 1;
+      if (qdiv == seg_q()) { wrap_or_cap(); }
+    }
+  }
+}
 
 fn seg_s() u32 { return if (in2) S2 else S1; }
 fn seg_n() u16 { return if (in2) N2 else N1; }
@@ -45,6 +77,9 @@ fn cap() void {
   full = true;
   qdiv = seg_q() - 1;
   qmod = seg_n() - 1;
+}
+fn wrap_or_cap() void {
+  if (WINDOW) { qdiv = 0; wrapped = true; } else { cap(); }
 }
 
 // the page word of ctl: L1 | L2 << 16
@@ -60,15 +95,39 @@ fn set(t: u32, l: u16) void {
   qdiv = 0;
   qmod = 0;
   full = false;
+  if (WINDOW) { wrapped = false; }
   if (t >= seg_s()) {
     var r: u32 = t - seg_s();
+    if (WINDOW) {                         // past the window: the slot of u mod N1 Q1, every page full
+      const cw: u32 = @as(u32, N1) * @as(u32, Q1);
+      while (r >= cw) { r -= cw; wrapped = true; }
+    }
     var qd: u16 = 0;
     while (r >= @as(u32, seg_n()) and qd < seg_q()) { r -= @as(u32, seg_n()); qd += 1; }
     if (qd >= seg_q()) { cap(); } else { qdiv = qd; qmod = @as(u16, r); }
   }
+  if (PG > 1) { gp = 0; save_group(); }    // a pass (group) starts here
+}
+
+// P-groups: the group's next position, or its first position at the next layer, or (after the last layer) the
+// position after the group, where the next group starts. noinline: one copy for advance()'s callers (cache PE SRAM)
+noinline fn advance_group() void {
+  gp += 1;
+  if (gp == PG) {
+    gp = 0;
+    lay += 1;
+    if (lay != NL) {                      // the group's first position, at the next layer
+      tpos = g_tpos; in2 = g_in2; qdiv = g_qdiv; qmod = g_qmod; full = g_full;
+      return;
+    }
+    lay = 0;
+  }
+  next_pos();
+  if (gp == 0) { save_group(); }         // a group starts
 }
 
 fn advance() void {
+  if (PG > 1) { advance_group(); return; }
   lay += 1;
   if (lay == NL) {
     lay = 0;
@@ -83,7 +142,7 @@ fn advance() void {
       if (qmod == seg_n()) {
         qmod = 0;
         qdiv += 1;
-        if (qdiv == seg_q()) { cap(); }
+        if (qdiv == seg_q()) { wrap_or_cap(); }
       }
     }
   }
@@ -94,6 +153,7 @@ fn child_active() bool { return tpos >= CHILD_P; }
 
 // filled slots of this page after position t
 fn fill() u16 {
+  if (WINDOW and wrapped) { return Q1; }
   const base: u16 = if (in2) Q1 else 0;
   if (tpos < seg_s()) { return base; }
   return base + (if (qmod >= (if (in2) L2 else L1)) qdiv + 1 else qdiv);

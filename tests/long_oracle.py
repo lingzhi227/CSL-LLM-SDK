@@ -16,7 +16,8 @@ wafer token's logit), and both gates of host/loop.py are applied to the wafer's 
     # time, to measure how far the chunked rounding moves h (max |dh| per position);
     # --seq-window A:B: also positions A .. B one at a time (forward()) on a fork of the chunked prefix's
     # cache, then the chunked run goes on from A on the original (its blocks split at A); --save-h F.npz:
-    # every generated position's h (and the window's). --run may also be a session conversation
+    # every generated position's h (and the window's); --save-h-all F.npz: every computed position's h (the MTP draft
+    # check, tools/mtp_draft_check.py). --run may also be a session conversation
     # (tests/session_hw.py: inputs per position, the judged [position, token] of every generated token)
 
 Prefix cache (--prefix-cache DIR): the reference's cache (FP8 KV, GDN conv / recurrent states) after the prompt's
@@ -73,6 +74,8 @@ def main():
     p.add_argument("--check-sequential", type=int, default=0, help="also the first K positions one at a time")
     p.add_argument("--seq-window", help="A:B, positions also run one at a time from the chunked prefix")
     p.add_argument("--save-h", type=Path, help="npz of the generated positions' h (bf16 bits)")
+    p.add_argument("--save-h-all", type=Path, help="npz of every computed position's h, the prompt's too (bf16 bits; "
+                   "tools/mtp_draft_check.py: the MTP's g; with --prefix-cache the loaded prefix has none)")
     p.add_argument("--out", type=Path)
     a = p.parse_args()
     assert (a.run is None) != (a.prompt is None), "--run (the gate) or --prompt (build a prefix only)"
@@ -115,7 +118,7 @@ def main():
     window = tuple(int(v) for v in a.seq_window.split(":")) if a.seq_window else None
     starts = sorted(set(range(0, N, a.chunk)) | ({window[0]} if window else set()))
     dev.reset()
-    steps, seq_steps, hs, t1 = [], [], {}, time.monotonic()
+    steps, seq_steps, hs, hs_all, t1 = [], [], {}, {}, time.monotonic()
     P, pre = 0, None
     if a.prefix_cache:                         # the prompt's whole chunks: the last chunk start <= the first judged
         limit = min(first_judged, window[0]) if window else first_judged   # the window runs from the chunked prefix
@@ -144,6 +147,8 @@ def main():
             if p0 + i in judged:
                 steps.append(record(p0 + i, y[i]))
                 hs[f"h{p0 + i}"] = y[i]
+            if a.save_h_all:
+                hs_all[f"h{p0 + i}"] = y[i]
         log(f"positions {p0} .. {p1 - 1} done ({time.monotonic() - t1:.0f} s)")
         if pre is not None and not pre.loaded and p1 == P:
             pre.save(dev, meta=dict(prompt=str(a.prompt or a.run), positions=P, kv=a.kv, threads=a.threads, chunk=a.chunk))
@@ -154,6 +159,8 @@ def main():
         return
     if a.save_h:
         np.savez_compressed(a.save_h, **hs)
+    if a.save_h_all:
+        np.savez_compressed(a.save_h_all, **hs_all)
     ids = [judged[q] for q in sorted(judged)]
     oracle = dict(generated_ids=ids, steps=steps)
     first = tie_aware_divergence(ids, oracle)

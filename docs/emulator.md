@@ -1,5 +1,7 @@
 # Engine emulator: the 64 layers in numpy with the engine's numerics
 
+> **rc3.** This note was written for the previous release, rc2: where it says "the release", it means rc2, which did not have the far KV pools (its context was 18,496 positions). rc3 builds them: 44,352 positions: see [architecture](architecture.md#7-the-paged-fp8-kv-cache).
+
 `host/emu_device.py` is a device for the host loop (the [host.md](host.md) contract: `reset()`,
 `forward(h_bits, position)`) that runs every decoder layer as `ref/real_layer.layer_step`: the engine's
 numerics and summation orders, with the checkpoint's weights mapped by `gen/weights.py`. Its purpose: find out

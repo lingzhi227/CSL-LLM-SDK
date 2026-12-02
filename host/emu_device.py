@@ -118,6 +118,30 @@ class EmuDevice:
                                           else [zero_band_state() for _ in range(Wt.NK)])
         self.position = position
 
+    def snapshot(self):
+        """The conversation state as plain arrays (a resumable long run, tests/check_streamed.py): the GDN
+        band states, the version ring, the K/V slots below the position (later slots are rewritten before
+        any read), the position."""
+        n = self.position
+        state = [dict(bands=st["bands"]) if "bands" in st else dict(K=st["K"][:, :n].copy(), V=st["V"][:, :n].copy())
+                 for st in self.state]
+        return dict(position=n, versions=self.versions, ring=dict(self.ring), state=state)
+
+    def restore(self, snap):
+        """Continue from a snapshot (of a device with the same layers; a ring the device does not keep is
+        dropped)."""
+        self.reset()
+        n = self.position = snap["position"]
+        for st, sv in zip(self.state, snap["state"]):
+            if "bands" in st:
+                st["bands"] = sv["bands"]
+            else:
+                st["K"][:, :n], st["V"][:, :n] = sv["K"], sv["V"]
+        if self.versions:
+            self.ring = {p: v for p, v in snap["ring"].items() if p > n - 1 - self.versions}
+            if n > 0:                                   # a snapshot of a device without versions
+                self.ring.setdefault(n - 1, {l: st["bands"] for l, st in enumerate(self.state) if "bands" in st})
+
     def forward(self, h_bits, position):
         if self.versions and position < self.position:
             self.rewind(position)

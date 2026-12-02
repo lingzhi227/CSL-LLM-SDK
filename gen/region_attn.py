@@ -119,11 +119,16 @@ class AttnBand:
 
     def __init__(self, XB: int, Y0: int, R: int, NR: int, T0: int, steps: int, c_down: int, c_up: int,
                  reserved: tuple = (), NL: int = 1, kv: str = "fp8", mode: str = "pass", subs=None, reserved_in=(),
-                 depth0="auto", tag_c: Optional[int] = None):
+                 depth0="auto", tag_c: Optional[int] = None, smx_pipe: bool = False, dsr_diet: bool = False,
+                 qkt: bool = False, band_diet: bool = False, pg: int = 1):
         assert BAND_ROWS <= R <= GROUP_ROWS, f"pool rows R = {R}: the band's {BAND_ROWS} rows .. the group's {GROUP_ROWS}"
         self.XB, self.Y0, self.R, self.NR, self.T0, self.steps, self.NL, self.kv = XB, Y0, R, NR, T0, steps, NL, kv
         self.c_down, self.c_up = c_down, c_up
         self.tag_c = tag_c                                              # streamed verify: the tag's color (None: off)
+        self.dsr_diet = dsr_diet                                        # gate rows: quantize_f16_dsr (region_band.csl)
+        self.band_diet = band_diet                                      # k / v rows: kv_quant_p2 (region_band.csl)
+        self.pg = pg                                                    # P-groups: positions per pass (region_band.csl PG)
+        self.dbg = False                                                # tests (--band-stress): delay points (stress())
         self.NV = B.NV + (1 if tag_c is not None else 0)                # + the position slot
         g_of = lambda c: B.NG - 1 - c                                    # noqa: E731  slice c <- slice group 7 - c
         sub0 = KP.SubPool([XB + 1], Y0, R, yq=[Y0 + B.GROUP * g_of(c) + B.GATHER_OFFSETS[-1] for c in range(B.NG)],
@@ -132,7 +137,7 @@ class AttnBand:
                               col_dims={c: list(B.slice_dims(c)) for c in range(B.NG)}, mode=mode, oret="ob",
                               reserved=(c_down, c_up) + tuple(reserved) if not reserved_in else (),
                               pk=band_packet(kv) if tag_c is None else KP.with_tag(band_packet(kv)),
-                              reserved_in=reserved_in, depth0=depth0)
+                              reserved_in=reserved_in, depth0=depth0, smx_pipe=smx_pipe, qkt=qkt, pg=pg)
         self.c_q, self.c_o = self.pool.c_qx, self.pool.c_done
         col = KP.Scope("band.col", (Region(XB, Y0, 1, BAND_ROWS),))   # held colors that reach the band column
         reg = ColorRegistry(reserved=tuple(MEMCPY_COLORS) + (c_down, c_up, self.c_q, self.c_o) + tuple(reserved)
@@ -257,7 +262,9 @@ class AttnBand:
                       f".ga = {csl_struct(ga)}", f".ga_res = {csl_struct(self.ga_res)}",
                       f".o_c = {self.c_o}", f".o_res = {csl_struct(self.o_res)}",
                       f".ld_c = {self.c_ld}", f".ld_res = {csl_struct(self.ld_res)}", f".lk = {csl_struct(lk)}",
-                      f".tg = {csl_struct(tg)}"]
+                      f".tg = {csl_struct(tg)}"] + ([".DSR_DIET = true"] if self.dsr_diet else []) \
+                + ([".BAND_DIET = true"] if self.band_diet and r["kind"] in (B.KIND_K, B.KIND_V) and self.kv == "fp8" else []) \
+                + ([f".PG = {self.pg}"] if self.pg > 1 else []) + ([".DBG = true"] if self.dbg else [])
             tiles[(XB, y)] = f'  @set_tile_code({XB}, {y}, "{prog_dir}/region_band.csl", .{{ {", ".join(fields)} }});'
         return tiles, routes
 
@@ -338,7 +345,9 @@ class AttnArea:
 
     def __init__(self, XA: int, ys, R: int, NR: int, steps: int, NL: int, c_down: int, c_up: int,
                  reserved: tuple = (), kv: str = "fp8", far=None, RH: Optional[int] = None, far_reserved=(),
-                 nr_far: Optional[int] = None, region_held=None, depth0="auto", tag_c: Optional[int] = None):
+                 nr_far: Optional[int] = None, region_held=None, depth0="auto", tag_c: Optional[int] = None,
+                 smx_pipe: bool = False, dsr_diet: bool = False, qkt: bool = False, band_diet: bool = False,
+                 pg: int = 1):
         """far (optional): per KV group the far sub-pools (bands of the floorplan's strips: SubPool rectangles
         in region coordinates, nearest first, parent = the index in the group's pool, 0 = its slot; their
         root strip at x = XA + 1). Each group then has its own pool; the region text holds the slot side
@@ -354,7 +363,8 @@ class AttnArea:
         self.far = None if far is None else [[_subpool(f) for f in fg] for fg in far]
         if self.far is None:
             self.band = AttnBand(XA, self.ys[0], R, NR, 0, steps, c_down, c_up, reserved=tuple(reserved), NL=NL, kv=kv,
-                                 tag_c=tag_c)
+                                 tag_c=tag_c, smx_pipe=smx_pipe, dsr_diet=dsr_diet, qkt=qkt, band_diet=band_diet,
+                                 pg=pg)
             self.groups = None
         else:
             assert len(self.far) == len(self.ys), "far sub-pools for every KV group"
@@ -377,7 +387,8 @@ class AttnArea:
                 held += [(n, tuple(cs), KP.Scope(n, (rg,))) for n, cs, rg in far_reserved]
                 nr = (nr_far or NR) if fg else NR
                 ab = AttnBand(XA, y, R, nr, 0, steps, c_down, c_up, NL=NL, kv=kv, subs=fg, reserved_in=held,
-                              depth0=depth0, tag_c=tag_c)
+                              depth0=depth0, tag_c=tag_c, smx_pipe=smx_pipe, dsr_diet=dsr_diet, qkt=qkt,
+                              band_diet=band_diet, pg=pg)
                 taken.append((lo, hi, [c for cd in ab.pool.corr.values() for c in (cd["c_out"], cd["c_in"])]))
                 built[g] = ab
                 if len(ab.pool.subs) > 1:                  # the colors its far sub-pools route, held on them
@@ -398,6 +409,18 @@ class AttnArea:
             else:
                 self.runs.append((y, 1))
         self.routes: Dict[Tuple[int, int], Dict[int, Route]] = {}
+
+    def stress(self):
+        """Tests (gen/mlp.py --band-stress; docs/dataflow.md §11): run-time delay points in every group's band
+        (region_band.csl DBG, the delays in fts) and pool PEs (cache_kv.csl / softmax_kv.csl DBG, in pkts)."""
+        for ab in self.groups or [self.band]:
+            ab.dbg = True
+            ab.pool.dbg = True
+
+    def lean_cache(self):
+        """Every group's cache PEs without per-step timestamps (gen/mlp.py --lean-cache; cache_kv.csl STAMPS)."""
+        for ab in self.groups or [self.band]:
+            ab.pool.stamps = False
 
     @property
     def tag_roots(self) -> List[int]:

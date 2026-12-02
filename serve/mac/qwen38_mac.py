@@ -1,17 +1,19 @@
 """Helper of the Mac scripts: reads the launcher's `qwen38 status --json` (from stdin) and checks the local tunnel.
 
-    python3 qwen38_mac.py phase < status.json      # one line; exit 0 ready, 3 starting, 4 not running
+    python3 qwen38_mac.py phase < status.json      # one line; exit 0 ready, 3 starting, 4 not running,
+                                                   # 5 released after its idle time (the line says so plainly)
     python3 qwen38_mac.py port < status.json       # the server's port
     python3 qwen38_mac.py wait-local PORT KEYFILE SECONDS   # until /health answers through the tunnel
 
 Standard library only (macOS's /usr/bin/python3 will do).
 """
 import json
+import re
 import sys
 import time
 import urllib.request
 
-READY, STARTING, DOWN = 0, 3, 4
+READY, STARTING, DOWN, RELEASED = 0, 3, 4, 5
 CLUSTER = ("UNAVAILABLE", "status: 503", "cluster-side error")
 
 
@@ -33,11 +35,21 @@ def reason(log_tail):
     return log_tail[-1] if log_tail else "no log"
 
 
+def released(why):
+    """The plain line for a service released after its idle time (the server's stop reason "not used for 30 min
+    (--idle-release)"), else None."""
+    m = re.search(r"not used for ([0-9.]+ (?:s|min|h))", why or "")
+    if m:
+        return f"The service was released after {m.group(1)} without use. Run qwen38-start to load it again."
+    return None
+
+
 def phase(st):
     """(exit code, one line) for a status JSON."""
     h, jobs = st.get("health"), st.get("jobs") or []
     if not st.get("running"):
-        return DOWN, "not running: " + reason(st.get("log_tail") or [])
+        why = reason(st.get("log_tail") or [])
+        return (RELEASED, released(why)) if released(why) else (DOWN, "not running: " + why)
     if not h:
         return STARTING, "starting the server"
     srv = h.get("server") or {}
@@ -55,6 +67,8 @@ def phase(st):
         if not job or "taking a CS-3" in msg:
             return STARTING, f"loading the program onto the CS-3, {up}"
         return STARTING, f"loading, {up}: {msg[:110]}"
+    if released(srv.get("stop_reason")):
+        return RELEASED, released(srv.get("stop_reason"))
     return DOWN, f"{h.get('status')}: {srv.get('stop_reason') or srv.get('message', '')}"
 
 

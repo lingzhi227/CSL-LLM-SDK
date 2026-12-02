@@ -1,5 +1,7 @@
 # Attention band: the row ends of one KV group around the attention core
 
+> **rc3.** This note was written for the previous release, rc2: where it says "the release", it means rc2, which did not have the far KV pools (its context was 18,496 positions). rc3 builds them: 44,352 positions: see [architecture](architecture.md#7-the-paged-fp8-kv-cache).
+
 This note describes the attention mixer's row ends: the band of one KV group that turns the A-phase sums
 into q, k, v and the gate (RMSNorm, partial RoPE), feeds the attention core, and turns its output into the
 FP8 input of the out-projection. It follows the band from its standalone test to the release program:

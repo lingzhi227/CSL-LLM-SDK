@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Build check of the release's programs: every generator must still produce its plan and layout, so a
-change to gen/ or csl/ cannot silently break another part of the build. Generators only, no cslc: about a
-minute.
+"""Build check of the release's programs: every generator must still produce its plan and layout, and every
+run-time queue rebind or route change in a layout must have its declared protocol (tools/protocol_check.py,
+gen/protocols.py), so a change to gen/ or csl/ cannot silently break another part of the build. Generators only, no
+cslc: a few minutes.
 
     python3 tools/check_main.py [--out debug/check-main] [--keep] [--link]
 
 Prints one line per program and exits non-zero if any fails. --link also links every generated layout with
 tools/mini_link.py (one PE per program class, cslc on this machine; minutes per program) and fails a program
 whose fullest variant has less than 512 B of stack: a link failure found in minutes, not at the end of a
-full-wafer compile of two hours or more.
+full-wafer compile of about two hours.
 
-tools/build_rc2.sh regenerates the release program itself at its recorded paths and checks it byte for byte.
+The whole wafer needs the embedding plan (~20 min): tools/build_rc3.sh regenerates the release program at its
+recorded paths and checks it byte for byte and its compile key; tools/ci_integrated.py generates it and checks its
+links, routes, protocols, lanes and memory budget (~45 min).
 """
 import argparse
 import shutil
@@ -24,19 +27,24 @@ KINDS = "gmgmgmam" * 4      # 16 layers per region: 3 x (GDN mixer, MLP) then (a
 
 
 def programs(out: Path):
-    """(name, argv) in dependency order; later entries use earlier outputs. Together they are the release
-    program: the production region (paged FP8 KV, memcpy-free cells, the position tag), the vocabulary head,
-    the embedding table and the 2 x 2 wafer of regions that closes the token loop."""
-    r, h, e = out / "region", out / "head", out / "embed"
+    """(name, argv): the release's region (tools/build_rc3.sh's flags), the vocabulary head and the MTP region."""
     return [
         ("region (production)", ["gen/mlp.py", "--W", "320", "--H", "544", "--gdn", KINDS, "--centre",
-                                 "--attn-NR", "136", "--mcfree", "--pos-tag", "--out", str(r)]),
-        ("vocabulary head (production)", ["gen/lmhead.py", "--prod", "--reserve", "0", "--out", str(h)]),
-        ("embedding table (production strip)", ["gen/embed.py", "--prod", "--body", "--out", str(e)]),
-        ("wafer: 4 regions + head + embedding", ["gen/wafer.py", "--region", str(r), "--cols", "2", "--rows", "2",
-                                                 "--handoff", "--lanes", "3", "--head", str(h), "--embed", str(e),
-                                                 "--out", str(out / "wafer")]),
+                                 "--attn-NR", "136", "--mcfree", "--embed-cells", "603", "--embed-idle", "10616",
+                                 "--pos-tag", "--embed-rt", "--mtp-k", "3", "--loop-tag", "--cell-share-tiles",
+                                 "--cell-lean-load", "--head-q-share", "--dsr-diet", "--attn-band-diet", "--attn-pipe",
+                                 "--out", str(out / "region")]),
+        ("vocabulary head (production)", ["gen/lmhead.py", "--prod", "--out", str(out / "head")]),
+        ("MTP region (production)", ["gen/mtp.py", "--NR", "208", "--loop", "--wafer", "--kv-window",
+                                     "--out", str(out / "mtp")]),
     ]
+
+
+def run(argv):
+    t = time.monotonic()
+    r = subprocess.run([sys.executable] + argv, cwd=ROOT, capture_output=True, text=True)
+    last = ((r.stdout + r.stderr).strip().splitlines() or [""])[-1][:160]
+    return r.returncode == 0, time.monotonic() - t, last
 
 
 def main():
@@ -50,24 +58,22 @@ def main():
     out.mkdir(parents=True)
     failed = 0
     for name, argv in programs(out):
-        t = time.monotonic()
-        r = subprocess.run([sys.executable] + argv, cwd=ROOT, capture_output=True, text=True)
-        ok = r.returncode == 0
+        ok, s, last = run(argv)
         failed += not ok
-        last = (r.stderr.strip().splitlines() or [""])[-1][:160]
-        print(f"{'ok  ' if ok else 'FAIL'} {name:36s} {time.monotonic() - t:6.1f} s" + ("" if ok else f"  {last}"),
-              flush=True)
+        print(f"{'ok  ' if ok else 'FAIL'} {name:30s} {s:6.1f} s" + ("" if ok else f"  {last}"), flush=True)
         layout = Path(argv[argv.index("--out") + 1]) / "layout.csl"
-        if ok and a.link and layout.exists():
-            t = time.monotonic()
-            r = subprocess.run([sys.executable, "tools/mini_link.py", str(layout), "--min-stack", "512"], cwd=ROOT,
-                               capture_output=True, text=True)
-            failed += r.returncode != 0
-            last = ((r.stdout + r.stderr).strip().splitlines() or [""])[-1][:160]
-            print(f"{'ok  ' if r.returncode == 0 else 'FAIL'}   link {time.monotonic() - t:6.1f} s  {last}", flush=True)
+        if not ok:
+            continue
+        ok, s, last = run(["tools/protocol_check.py", str(layout)])
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'}   protocols {s:6.1f} s" + ("" if ok else f"  {last}"), flush=True)
+        if a.link:
+            ok, s, last = run(["tools/mini_link.py", str(layout), "--min-stack", "512"])
+            failed += not ok
+            print(f"{'ok  ' if ok else 'FAIL'}   link {s:6.1f} s  {last}", flush=True)
     if not a.keep:
         shutil.rmtree(out, ignore_errors=True)
-    print("all programs build" if not failed else f"{failed} program(s) fail to build")
+    print("all programs build" if not failed else f"{failed} check(s) fail")
     return 1 if failed else 0
 
 

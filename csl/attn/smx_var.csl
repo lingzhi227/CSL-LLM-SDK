@@ -12,6 +12,8 @@
 //     exp_shift(x, m, s)      e[j][h] = 2^PSHIFT · exp2((x[j][h] − m[h])·CEXP), op for op as
 //                             softmax_math.exp_shift (ref/attn.exp_shift), m replicated over j first
 //     normalized_f16(r, s, p) p[j][h] = f16(2^PSHIFT · bf16(e[j][h]·r[h]))  (ref/attn.softmax_p16)
+//     normalized_chunk(j0, n, p) the same for slots j0 .. j0+n-1 only, rep already holding r over >= n slots
+//                             (replicate(r, n) once): p formed chunk by chunk (softmax_kv.csl PIPE)
 //   replicate(v, s) fills rep[j][h] = v[h] (j < s) by doubling copies (log2 s ops).
 //
 // Params: NH heads, NR slots (capacity), ex = .{ .cexp .ymin .split .pscale .c0 .. .c4 } (gen/attn.py).
@@ -110,6 +112,15 @@ fn exp_shift(x: [*]f32, m: [*]f32, s: u16) void {
 
 fn sum_e(s: u16, dst: [*]f32) void {
   fold(&e, s, dst, false);
+}
+
+fn normalized_chunk(j0: u16, n: u16, p: [*]f16) void {
+  const ec = at32(&e, NH * j0);
+  const ev = v32(ec, NH * n);
+  @fmuls(ev, ev, v32(&rep, NH * n));
+  round_bf16(ec, n);
+  @fmuls(ev, ev, ex.pscale);
+  @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &p[NH * j0]), .extent = NH * n }), ev);
 }
 
 fn normalized_f16(r: [*]f32, s: u16, p: [*]f16) void {

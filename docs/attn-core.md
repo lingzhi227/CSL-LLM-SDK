@@ -1,5 +1,7 @@
 # Attention core: one decode step of one KV group over a distributed KV cache
 
+> **rc3.** This note was written for the previous release, rc2: where it says "the release", it means rc2, which did not have the far KV pools (its context was 18,496 positions). rc3 builds them: 44,352 positions: see [architecture](architecture.md#7-the-paged-fp8-kv-cache).
+
 This note describes the first attention core: one decode step of one KV group over a grid of cache PEs.
 It established the placement (head dims across columns, positions along rows) and the per-PE kernels (QK and
 PV by `@map` over `@fmachs`, a softmax PE per row, an owner epilogue) that the paged KV cache keeps. The

@@ -1,5 +1,10 @@
 # Evidence
 
+**rc3:** its numbers come from the CS-3 runs `int-run-001` (the session test with the long conversation) and
+`int-run-002` (the conversation to the KV limit) and their gates, on the development tree's build of this program
+(`int-build-002`, the same compile key). Those records are not included here; the records below are rc1's and
+rc2's.
+
 The CS-3 run records and CPU-reference gate results behind the numbers in [results](../docs/results.md) and
 [numerics and quality](../docs/numerics-and-quality.md). All runs were on ALCF CS-3 systems with the release's
 artifact (compile key `449cf37f82b5187dc957e102bbd439e2`), except the rc1 runs, which used the previous build

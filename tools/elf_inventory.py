@@ -56,9 +56,11 @@ def admit_wse3_sram(footprint, stack_allowance=4096, ceiling=49152):
     # FIFO8 / XDSR2 emitted by SDK 2.10.1. Its cs-readelf --msize report
     # independently excludes exactly these initializer sections from main SRAM.
     # Keep this narrow: unknown names, addresses, sizes or section types count.
-    # .xds is 24 bytes in the verification build and 8/16/40 in the spatial programs; .sr is a
-    # 2-byte register initializer of the GDN region programs (all above the 48 KB application SRAM)
-    fifo_initializers={'.s1ds':(64832,(8,)),'.dds':(64960,(8,)),'.xds':(64128,(8,16,24,40)),'.sr':(64256,(2,4))}
+    # .xds (XDSR initializers, 8 bytes per register, 12 registers) is 24 bytes in the verification build and
+    # 8 .. 48 in the spatial programs (the GDN state PE with state versions: 48); .sr is a register initializer
+    # of the GDN region programs and the --attn-qkt cache_kv, 2 .. 14 bytes (all above the 48 KB application SRAM)
+    fifo_initializers={'.s1ds':(64832,(8,)),'.dds':(64960,(8,)),'.xds':(64128,tuple(range(8,97,8))),
+                       '.sr':(64256,tuple(range(2,17,2)))}
     def is_configuration(section):
         if section['name'] in config_names and section['address']>=63104:
             return True

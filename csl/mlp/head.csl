@@ -14,7 +14,8 @@
 //     others and uses it; quantize a -> 16 f16
 //     (E4M3 * 2^-8, lib/fp8.csl); multicast [scale, 8 f16 pairs] along the column (amc).
 //     GDN layers (bit l of GDN): the packet also carries a's bf16 bits [.., 8 bf16 pairs] for
-//     the cells of the b/a rows (in_proj_b / in_proj_a are BF16; csl/mlp/cell.csl ba_sums).
+//     the cells of the b/a rows (in_proj_b / in_proj_a are BF16; csl/mlp/cell.csl ba_sums); folded
+//     path: bf16(a) (rounded; the row ends scale the b/a sums by r with the others, the band rounds them).
 //   R stage: the 16 down sums of job j (brd: B.reduce root, no partial of its own);
 //     h_p = bf16( h_p + bf16(sums) ).
 // A job's N/Q stage starts once h_p is ready (job j - P's residual done) and the stage has
@@ -25,6 +26,25 @@
 // hold no weights; reusing the symbol costs no new export, which every PE program would pay for).
 // Completion: after all L * P residuals, record TSC, hand h on (if this head sends) and
 // unblock the cmd stream.
+// Credits (region pipelining, gen/wafer.py --pipeline; docs/pipeline.md): a head whose hand-off role has .cr (one
+// per region) sends one word when its first norm factor of a pass is in (every head of its region has then taken
+// the pass's input and gone back to its norm queue; folded norm, no factor comes back: at its first B total, which
+// needs every head's block-0 A input, so every head has taken the input): region 0's to the vocabulary head's
+// corner, region r's to
+// the gate head of region r - 1 (csl/lib/handoff.csl credit()). A head whose role has .cg (one per region but the
+// last) is that gate: it takes the credits on a free input queue (a data task, .cg_iq / .cg_c) and holds back its
+// norm partial of the pass's last block until region r + 1 has started the region's previous position
+// (cg_bal >= 1: 1 + credits - passes let through). Without its partial no head of the region finishes the
+// pass, so no head sends position k + 1 before region r + 1 has taken k: a hand-off lane, which can buffer a
+// whole position, never holds two, and the receivers never rebind their shared queue with the next position's
+// words already waiting (the hazard behind p2a-cr-hw-001). In steady state the credit is in long before the
+// last block, so the gate costs nothing.
+// Rows (P-groups in the closed loop, docs/pipeline.md §7; role .r_rounds = P at region 0's heads): the
+// embedding sends one row per token, so region 0 takes a pass's P rows one at a time (csl/lib/handoff.csl
+// receive rounds). After each row every head runs a norm allreduce of zeros (its factor is unused): once the
+// factor is in, every head has taken the row and given its queue back to the norm, and the credit head sends
+// the corner its credit for the next token (A1's protocol, per row). The pass starts after the last row.
+// The norm root counts these allreduces (csl/mlp/normroot.csl ROWS).
 // Position tag (ptag.send, streamed-verify programs: gen/mlp.py --mtp-k > 0; docs/mtp.md §4.2, §7.3): the head
 // next to the corner sends the pass's tag (one word) at the pass start on ptag.c; routers carry it through
 // the corner to the band columns, whose PEs index their versioned state by it. The tag is read from `ctl`
@@ -60,8 +80,27 @@ param ho_res;          // hand-off queues / microthread / tasks (gen/mlp.py)
 param ptag;            // position tag: .send (this head sends it), .c (its color), .oq (its output queue)
 param load;            // memcpy-free cells' load (csl/lib/cellload.csl role; gen/mcfree.py): this head
                        // routes its column's load stream into the column (no CE work)
+param DBG: bool = false;  // gen/mlp.py --stress (tests only): weights[2] / [3] = delays (16-cycle units) at
+                          // each pass start / before each hand-off send, weights[4] != 0: the gate lets every
+                          // pass through; stats[ST_PASS] counts passes (the stall report compares the heads)
 param PROF_B0: u16 = 0;   // block profile (csl/lib/prof.csl, gen/mlp.py --profile): blocks
 param PROF_NB: u16 = 0;   // PROF_B0 .. + PROF_NB - 1 (0 = off: production)
+param DSR_DIET: bool = false;   // vector chains with explicit DSRs (gen/mlp.py --dsr-diet; docs/dataflow.md §10)
+param Q_SHARE: bool = false;   // gen/mlp.py --head-q-share (P = 1, exact norm; docs/integrated-build.md §4; every
+                               // switch below has a causal precondition, gen/protocols.py "csl/mlp/head.csl"): the
+                               // quantize max chain and scale share this head's microthread (the scale armed in got_max);
+                               // a middle head of the group takes both on one input queue: max color, -> the scale color
+                               // once its max op is done (got_max), back when the scale is in (before its A send); a
+                               // group end without a free queue (q.q_nq) takes its one Q word (first head: the scale;
+                               // last: the max) on the norm factor queue: -> the Q color when the factor is in
+                               // (norm_ready), back when the Q word is in (before its A send; at a pass's last job a
+                               // hand-off send's merge input is bound there, prepare_send, not at the last norm)
+param ZERO_START: bool = false;  // the MTP region's heads in the closed loop (gen/mtp.py --loop; docs/mtp.md §7.6,
+param SELF_START: bool = false;  // docs/integrated-build.md §4): x := 0 at every pass start; the next pass starts
+                                 // when one ends (f_run only counts);
+param KVO: bool = false;         // and a pass whose last norm factor is negative (a KV-only step, docs/mtp.md §7.7) sends no y
+param TAG_DLY: bool = false;    // gen/mlp.py --band-stress (tests only; docs/dataflow.md §11): the tag's source spins
+                                // ctl[1] x 16 cycles before it sends the pass's tag
 // Queue IDs differ between heads: gen/mlp.py assigns them by role so that no head
 // needs more than the six user input queues (2..7).
 
@@ -78,7 +117,6 @@ const FOLD: bool = norm.fold;
 const JOBS: u16 = L * P;
 const BA_WORDS: u16 = if (GDN != 0) N / 2 else 0;   // GDN layers: a's bf16 bits after the codes
 const PKT: u16 = 1 + N / 2 + BA_WORDS;              // packet words: [scale bits, 8 f16 pairs, ..]
-comptime { @comptime_assert(!(FOLD and GDN != 0)); } // the b/a input is the exact-path n (bf16)
 const GDN_LO: u16 = @as(u16, GDN & 0xFFFF);
 const GDN_HI: u16 = @as(u16, (GDN >> 16) & 0xFFFF);
 fn gdn(l: u16) bool {
@@ -96,6 +134,23 @@ const last: bool = qk.last;
 // a queue this head does not use is given as 0 by the generator and never touched
 const q_scale_out = @get_output_queue(if (last) q.oq_scale else 0);
 const q_scale_in = @get_input_queue(if (last) 0 else q.iq_scale);
+const Q_MID: bool = Q_SHARE and !first and !last;   // Q_SHARE: one input queue for the max word and the scale
+const Q_NQ: bool = Q_SHARE and @has_field(q, "q_nq") and q.q_nq != 0;   // a group end: its Q word on the norm queue
+const Q_NQ_IQ: u16 = if (Q_NQ) (if (first) q.iq_scale else q.iq_max) else 0;
+const Q_NQ_C: u16 = if (Q_NQ) (if (first) qk.c_scale else qk.c_recv) else 0;
+const Q_NQ_ON_NORM: bool = if (Q_NQ) Q_NQ_IQ == n_mc_res.iq else true;
+fn q_rebind(comptime iq: u16, c: u16) void {
+  tile_config.input_queue_config.encode_input_queue(iq, @as(i16, c), false);
+}
+// Q_NQ: the norm queue back to the factor once this job's Q word is in; at the pass's last job a hand-off send binds
+// its merge input there (prepare_send) instead of at the last norm, where the queue still waited for the Q word
+fn q_nq_back() void {
+  if (Q_NQ) {
+    q_rebind(Q_NQ_IQ, n_mc.c);
+    if (HO_SEND and q_next == JOBS - 1 and !hof.MQ_FOLD) { hof.prepare_send(); }
+  }
+}
+const tile_config = @import_module("<tile_config>");
 
 const t_max = @get_local_task_id(q.t_max);
 const t_scale = @get_local_task_id(q.t_scale);
@@ -117,12 +172,52 @@ const HO_RECV: bool = ho.recv;
 const HO_SEND: bool = ho.send;
 const HO_START: bool = HO_RECV and ho.start;      // the pass starts when the h words are in
 const HO_RING: bool = HO_RECV and !ho.start;      // ring test sink: times the arrival only
+const CREDIT: bool = @has_field(ho, "cr") and ho.cr;   // region pipelining: this head sends its region's credit
+const GATE: bool = @has_field(ho, "cg") and ho.cg;       // region pipelining: this head gates its region's sends
+const ROWS: bool = HO_START and @has_field(ho, "r_rounds") and ho.r_rounds > 1;   // P-groups: rows (above)
+const q_gate = @get_input_queue(if (GATE) ho.cg_iq else 2);
+var cg_bal: i16 = 1;                 // GATE: passes this region may still finish (1 + credits - passes let through)
+var cg_wait: bool = false;           // GATE: the last block's norm waits for a credit
+var cg_through: bool = false;        // GATE: this pass's last norm is let through
+const HO_EMBED: bool = HO_START and @has_field(ho, "embed") and ho.embed;   // an embedding holder's words (--embed-cells):
+                                                  // a 12-bit record or a raw row, decoded before the unpack
 const hof = @import_module("../lib/handoff.csl", .{ .role = ho, .res = ho_res, .W8 = P * N / 2 });
+// csl/lib/embed_decode.csl for its decode only: the hand-off's receive brings the 8 words (its arm() is unused)
+const edec = @import_module("../lib/embed_decode.csl", .{ .lane_c = ho.r_c, .shared = true,
+  .res = .{ .iq = ho_res.iq, .ut = ho_res.ut, .t_in = ho_res.t_rdone } });
+comptime { if (HO_EMBED) { @comptime_assert(P * N / 2 == 8 or (N / 2 == 8 and ROWS)); } }   // a record per row
 const cld = @import_module("../lib/cellload.csl", .{ .role = load });
 
 var x = @zeros([P * N]f32);          // h_p, the residual streams (bf16 values)
 var y = @zeros([3 * P * N]f32);      // [final h_p | block-0 f32 column sums_p | block-0 A input_p]
-var weights = @zeros([2]u16);        // hand-off counts (host, 16-bit): words forwarded on send, on receive
+// The MTP's e chain (gen/wafer.py --mtp, docs/integrated-build.md §4.3; region 0's heads, role field e_s_c): once
+// the pass's embedding row is decoded into x, the head sends its 16 values (8 words) on along a merge chain west ->
+// east to the MTP region (the e lane), forwarding the e words of the heads west of it (count weights[E_CNT]), on the
+// input queue, output queue and microthread --head-q-share frees (e_res). The send runs beside the pass. A token that
+// comes while the last one's e send is still going waits in ebuf (e_pend); one more is an error (stats[ST_E_ERR]).
+param e_res = .{ .iq = 0, .iq_shared = false, .c_iq = 0, .oq_s = 0, .oq_r = 0, .ut = 0, .t_s = 0, .t_r = 0,
+                 .t_sdone = 0, .t_rdone = 0 };
+const E_SEND: bool = @has_field(ho, "e_s_c") and ho.e_s_c != 0;
+const hoe = @import_module("../lib/handoff.csl", .{ .role = .{ .recv = false, .r_c = 0, .r_fc = 0, .send = E_SEND,
+  .s_c = if (E_SEND) ho.e_s_c else 0, .s_fc = if (E_SEND) ho.e_s_fc else 0, .probe = false, .start = false },
+  .res = if (E_SEND) e_res else ho_res, .W8 = 8 });
+const E_CNT: u16 = if (DBG) 5 else 2;   // weights[E_CNT]: the e chain's forward count
+const NWT: u16 = E_CNT + (if (E_SEND) 1 else 0);
+var weights = @zeros([NWT]u16);      // hand-off counts (host, 16-bit): words forwarded on send, on receive (+ DBG, + e)
+var ebuf = @zeros([16]f32);          // E_SEND: the token's 16 values
+var e_busy: bool = false;
+var e_pend: bool = false;
+fn e_out() void {                    // the token in x (just decoded): its e send now, or after the one in flight
+  if (E_SEND) {
+    if (e_pend) { stats[ST_E_ERR] += 1; }   // two waiting: the e lane is stalled (the MTP's e ring is full)
+    @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = &ebuf, .extent = 16 }),
+           @get_dsd(mem1d_dsd, .{ .base_address = &x, .extent = 16 }));
+    if (e_busy) { e_pend = true; } else { e_busy = true; hoe.send(&ebuf, weights[E_CNT]); }
+  }
+}
+task e_sent() void {
+  if (e_pend) { e_pend = false; hoe.send(&ebuf, weights[E_CNT]); } else { e_busy = false; }
+}
 var scales = @zeros([L * N]f32);     // norm gains 1 + w_b, layer by layer
 // profile stamps of block b's job (P = 1) at stats[ST_PROF + PROF_K (b - PROF_B0) + k]: norm start,
 // norm factor in, quantize start (scale known), A send started, A send done, B sums in (residual start)
@@ -134,7 +229,9 @@ const PROF_Q: u16 = 2;
 const PROF_S: u16 = 3;
 const PROF_XS: u16 = 4;
 const PROF_T: u16 = 5;
-var stats = @zeros([ST_PROF + PROF_K * PROF_NB]u32);   // see ST_* above
+const ST_PASS: u16 = ST_PROF + PROF_K * PROF_NB;        // DBG: passes started (after the profile stamps)
+const ST_E_ERR: u16 = ST_PASS + (if (DBG) 1 else 0);     // E_SEND: e sends that found two waiting (0: none)
+var stats = @zeros([ST_E_ERR + (if (E_SEND) 1 else 0)]u32);   // see ST_* above
 const pf = @import_module("../lib/prof.csl", .{ .B0 = PROF_B0, .NB = PROF_NB, .K = PROF_K, .AT = ST_PROF,
                                                 .stats = &stats });
 var a_in = @zeros([2 * N]f32);       // A input of jobs j (slot j % 2)
@@ -142,7 +239,8 @@ var packet = @zeros([2 * PKT]u32);   // packets of jobs j (slot j % 2)
 var total = @zeros([N]f32);
 // the group max chain (gen/mlp.py HQ.chain: first head out, middle heads in + out, last head in)
 // as a one-element max reduce on the CE; its done task is got_max
-const hq_cfg = .{ .n = 1, .acc = false, .c_acc = 0, .fwd = !first, .c_fwd = qk.c_recv, .out = !last, .c_out = qk.c_send };
+const hq_cfg = .{ .n = 1, .acc = false, .c_acc = 0, .fwd = !first, .c_fwd = qk.c_recv, .out = !last, .c_out = qk.c_send,
+                 .bind_fwd = !(Q_SHARE and @has_field(q, "q_nq") and q.q_nq != 0) };   // (Q_NQ: the norm queue, bound here)
 const hq_res = .{ .iq_acc = 0, .iq_fwd = q.iq_max, .oq = q.oq_max, .ut = q.ut_max, .done = q.t_max, .step = 0 };
 const hqm = @import_module("../lib/reduce_op.csl", .{ .cfg = hq_cfg, .res = hq_res });
 var hq_y = @zeros([1]f32);
@@ -168,10 +266,13 @@ var res_done: u16 = 0;   // residuals done, position of the next one
 var r_p: u16 = 0;
 
 var n_end: u16 = 0;        // blocks ended (stats[8 + b])
+var zrow = @zeros([N]f32);   // ROWS: the zeros of a row's allreduce
+var row_wait: bool = false;  // ROWS: a row's allreduce is out (the next norm_ready is its factor)
 var x_ptr: [*]f32 = &x; var y_ptr: [*]f32 = &y; var w_ptr: [*]u16 = &weights;
 var s_ptr: [*]f32 = &scales; var st_ptr: [*]u32 = &stats;
 const TAG: bool = ptag.send;
-var ctl = @zeros([1]u32);            // TAG: the next pass's position tag (host-written, else advanced by one)
+var ctl = @zeros([if (TAG_DLY) 2 else 1]u32);   // TAG: the next pass's position tag (host-written, else advanced
+                                               // by P); TAG_DLY: [1] its delay
 var ctl_ptr: [*]u32 = &ctl;
 const q_tag = @get_output_queue(if (TAG) ptag.oq else 0);
 
@@ -226,7 +327,7 @@ fn send_word(comptime oq: output_queue, value: f32) void {
 // Every async op that can overlap another gets its own microthread (WSE-3 default
 // ut = queue id, so an input and an output queue with the same id would collide).
 // The collectives' microthreads are in their res structs; gen/mlp.py allocates all.
-const UT_SCALE = @get_ut_id(q.ut_scale);
+const UT_SCALE = @get_ut_id(if (Q_SHARE) q.ut_max else q.ut_scale);
 
 fn arm_word(comptime iq: input_queue, dst: *[1]f32, comptime done: local_task_id, comptime ut: ut_id) void {
   const mem = @get_dsd(mem1d_dsd, .{ .base_address = dst, .extent = 1 });
@@ -240,6 +341,11 @@ fn h_ready(j: u16) bool { return j < P or j - P < res_done; }
 fn try_norm() void {
   if (n_busy or n_next >= JOBS or !h_ready(n_next)) { return; }
   if (!FOLD and n_next >= q_next + 2) { return; }       // a_in slot of job n_next still in Q
+  if (GATE and n_next == JOBS - 1 and !cg_through and !(DBG and weights[4] != 0)) {   // see the header
+    if (cg_bal < 1) { cg_wait = true; return; }
+    cg_bal -= 1;
+    cg_through = true;
+  }
   n_busy = true;
   pf.at(n_b, PROF_NS);
   stats[ST_NORM] = now();
@@ -247,9 +353,19 @@ fn try_norm() void {
 }
 
 task norm_ready() void {
+  if (ROWS and row_wait) {                   // a row's allreduce: every head has taken the row
+    row_wait = false;
+    if (CREDIT) { hof.credit(); }           // the corner may send the next token (fold: the norm root sends it)
+    if (hof.round_done() + 1 < P) { hof.next_round(); return; }
+    hof.received(&x);                       // all P rows
+    start_pass();
+    return;
+  }
   pf.at(n_b, PROF_ND);
   stats[ST_NORM_DONE] = now();
+  if (Q_NQ) { q_rebind(Q_NQ_IQ, Q_NQ_C); }   // the factor is in: the norm queue takes this job's Q word
   const j = n_next;
+  if (CREDIT and !ROWS and !FOLD and j == 0) { hof.credit(); }   // region pipelining: the pass's row is in at every head
   if (!FOLD) {
     norm_apply(n_p, n_b, j & 1);
     if (j < P) { @fmovs(rt(@ptrcast([*]f32, &y[(2 * P + j) * N]), N), rt(a_of(j & 1), N)); }
@@ -259,7 +375,8 @@ task norm_ready() void {
   n_p += 1;
   if (n_p == P) { n_p = 0; n_b += 1; }
   n_busy = false;
-  if (HO_SEND and n_next == JOBS) { hof.prepare_send(); }   // its queue's owner is done for this pass
+  if (HO_SEND and n_next == JOBS and !hof.MQ_FOLD and !Q_NQ) { hof.prepare_send(); }   // its queue's owner is done
+                                                    // (folded MQ: below; Q_NQ: q_nq_back)
   try_quant();
   try_norm();
 }
@@ -279,7 +396,7 @@ fn try_quant() void {
     if (j < P) { @fmovs(rt(@ptrcast([*]f32, &y[(2 * P + j) * N]), N), rt(a_of(slot), N)); }
   }
   const own_max = a_absmax(slot);
-  if (!last) { arm_word(q_scale_in, &scale_in, t_scale, UT_SCALE); }
+  if (!last and !Q_SHARE) { arm_word(q_scale_in, &scale_in, t_scale, UT_SCALE); }   // (Q_SHARE: in got_max)
   if (first and last) { finish_max(own_max); } else { hq_y[0] = own_max; hqm.start(&hq_y, true); }
 }
 
@@ -293,10 +410,18 @@ fn finish_max(m: f32) void {
 }
 
 task got_max() void {                     // this head's part of the max chain is done
-  if (last) { finish_max(hq_y[0]); }      // the group's last head: hq_y = the group max
+  if (last) {
+    q_nq_back();                          // (Q_NQ: the max word is in)
+    finish_max(hq_y[0]);                  // the group's last head: hq_y = the group max
+  } else if (Q_SHARE) {                   // the scale receive after the max op, on its microthread (and queue)
+    if (Q_MID) { q_rebind(q.iq_max, qk.c_scale); }
+    arm_word(q_scale_in, &scale_in, t_scale, UT_SCALE);
+  }
 }
 
 task got_scale() void {
+  if (Q_MID) { q_rebind(q.iq_max, qk.c_recv); }
+  q_nq_back();                            // (Q_NQ, a group's first head: the scale is in)
   quantize_and_send();
 }
 
@@ -307,7 +432,11 @@ fn quantize_and_send() void {
   const s = scale_in[0];
   const pk = pkt_of(slot);
   pk[0] = @bitcast(u32, s);
-  fp8.quantize_f16(a_of(slot), N, s, @ptrcast([*]f16, &packet[slot * PKT + 1]));   // exact E4M3 -> f16
+  if (DSR_DIET) {                                     // the same codes, explicit DSRs (the scale is the group's)
+    fp8.quantize_f16_dsr(a_of(slot), N, s, @ptrcast([*]f16, &packet[slot * PKT + 1]));
+  } else {
+    fp8.quantize_f16(a_of(slot), N, s, @ptrcast([*]f16, &packet[slot * PKT + 1]));   // exact E4M3 -> f16
+  }
   if (BA_WORDS > 0) { if (gdn(q_b)) { ba_input(slot); } }
   to_send += 1;
   issue_send();
@@ -316,12 +445,24 @@ fn quantize_and_send() void {
   q_p += 1;
   if (q_p == P) { q_p = 0; q_b += 1; }
   q_busy = false;
+  if (HO_SEND and q_next == JOBS and hof.MQ_SCALE) { hof.prepare_send(); }   // folded MQ: the pass's last scale is used
   try_norm();                                            // exact path: frees an a_in slot
   try_quant();
 }
 
-// a's bf16 bits (the high halves of the f32 values) after the codes: [.., 8 bf16 pairs]
+// a's bf16 bits (the high halves of the f32 values) after the codes: [.., 8 bf16 pairs]; folded path (a is
+// f32): the bits of bf16(a), rounded in ba_n
+var ba_n = @zeros([if (FOLD and GDN != 0) N else 1]f32);
 fn ba_input(slot: u16) void {
+  if (FOLD) {
+    @fmovs(rt(&ba_n, N), rt(a_of(slot), N));
+    vm.round_bf16(&ba_n, 0, N);
+    const n16 = @ptrcast([*]u16, &ba_n);
+    const q16 = @ptrcast([*]u16, &packet);
+    @mov16(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &q16[2 * (slot * PKT + 1 + N / 2)]), .extent = N }),
+           @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &n16[1]), .extent = N, .stride = 2 }));
+    return;
+  }
   const a16 = @ptrcast([*]u16, &a_in);
   const p16 = @ptrcast([*]u16, &packet);
   @mov16(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &p16[2 * (slot * PKT + 1 + N / 2)]), .extent = N }),
@@ -356,9 +497,18 @@ task got_total() void {
   @fadds(rt(h_of(p), N), rt(h_of(p), N), rt(&total, N));
   round_h(p);
   res_done = j + 1;
+  // region pipelining, folded norm: a head's norm_ready only says its own partial has left (no factor comes back),
+  // so the credit waits for the first B total, which needs every head's A input of the pass's first block
+  if (CREDIT and !ROWS and FOLD and j == 0) { hof.credit(); }
   r_p += 1;
   if (r_p == P) { r_p = 0; }
-  if (res_done < JOBS) { try_norm(); }   // the next norm partial leaves first (it is on the critical path)
+  // exact path: the next norm partial leaves first (r gates this head's next quantize); folded path (residual
+  // first): the next A input's max chain starts first, the norm partial after it (r is needed only at the
+  // row ends, after the A phase)
+  if (res_done < JOBS) {
+    if (FOLD) { try_quant(); }
+    try_norm();
+  }
   if (res_done == P) { stats[1] = now(); }
   if (r_p == 0) { stats[8 + n_end] = now(); n_end += 1; }
   if (res_done < JOBS) {
@@ -382,7 +532,8 @@ const rc = @import_module("../lib/runctl.csl", .{ .NR = NR, .R = R });
 var armed: bool = false;
 fn finish() void {
   arm_all();
-  if (HO_SEND) {
+  if (HO_SEND and !(KVO and nm.factor() < 0.0)) {   // (KVO: the KV-only signal, docs/mtp.md §7.6)
+    if (DBG) { dbg_spin(weights[3]); }
     stats[ST_HO + 3] = now();
     hof.send(&x, weights[0]);
   } else {
@@ -399,12 +550,33 @@ fn pass_end() void {
   if (HO_RECV) { hof.arm_recv(weights[1]); }
   if (HO_RING) { ring_pending = true; }
   if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); }
+  if (SELF_START) { start_pass(); }
 }
+// DBG: spin `units` x 16 cycles (wrap-safe TSC difference)
+fn dbg_spin(units: u16) void {
+  if (DBG) {
+    if (units > 0) {
+      const t0 = now();
+      const n: u32 = @as(u32, units) << 4;
+      while (now() - t0 < n) {}
+    }
+  }
+}
+
 fn start_pass() void {
+  if (DBG) {
+    dbg_spin(weights[2]);
+    stats[ST_PASS] += 1;
+  }
   stats[0] = now();
+  if (ZERO_START) { @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = &x, .extent = P * N }), 0.0); }
   if (TAG) {                                // the pass's tag to the band columns (routed: no CE beyond here)
     const tag = ctl[0];
-    ctl[0] = tag + 1;
+    ctl[0] = tag + @as(u32, P);             // the pass's P positions (P-groups: the first one's tag)
+    if (TAG_DLY) {
+      const t0 = now();
+      while (now() - t0 < (ctl[1] << 4)) {}
+    }
     @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = q_tag }), tag);
   }
   try_norm();
@@ -413,8 +585,23 @@ fn start_pass() void {
 task ho_received() void {
   stats[ST_HO + 2] = now();
   stats[ST_HO + 1] = hof.first_word();
+  if (ROWS) {                               // one row of the pass: its allreduce (norm_ready goes on)
+    if (HO_EMBED) {                         // the cell holders' record of this row -> its 8 words in place
+      const r0 = hof.round_done() * 8;
+      for (@range(u16, 8)) |i| { edec.rbuf[i] = hof.kbuf[r0 + i]; }
+      edec.decode(@ptrcast([*]u32, &hof.kbuf[r0]));
+    }
+    row_wait = true;
+    nm.start(&zrow, 0);
+    return;
+  }
   if (HO_START) {
+    if (HO_EMBED) {                         // record -> 8 words of bf16 pairs (src and dst must not alias)
+      for (@range(u16, 8)) |i| { edec.rbuf[i] = hof.kbuf[i]; }
+      edec.decode(&hof.kbuf);
+    }
     hof.received(&x);
+    e_out();
     start_pass();
   } else {                                  // ring sink: x / y stay the host's
     ring_pending = false;
@@ -426,15 +613,25 @@ fn arm_first() void {
   arm_all();
   if (HO_START) { hof.arm_recv(weights[1]); }  // counts are uploaded before f_init
 }
+// GATE: one credit word from region r + 1 (a data task: no microthread)
+task cg_in(w: u32) void {
+  cg_bal += 1;
+  if (cg_wait) { cg_wait = false; try_norm(); }
+}
+
 fn arm_all() void {
   n_next = 0; n_p = 0; n_b = 0; n_busy = false; n_ready = 0;
+  if (GATE) { cg_through = false; }
   q_next = 0; q_p = 0; q_b = 0; q_busy = false;
   sent = 0; s_p = 0; s_b = 0; to_send = 0; send_busy = false; res_done = 0; r_p = 0; n_end = 0;
   brd.start(&total);
 }
 
 fn f_init() void {
-  if (!armed) { arm_first(); }
+  if (!armed) {
+    arm_first();
+    if (SELF_START) { start_pass(); }
+  }
   armed = true;
   sys_mod.unblock_cmd_stream();
 }
@@ -446,7 +643,7 @@ fn f_run() void {
   stats[ST_HO] = now();
   if (HO_RING and ring_pending) {           // ring sink: the last pass's ring receive first
     ring_wait = true;
-  } else if (!HO_START) {                   // a receiving head starts when its h arrives
+  } else if (!HO_START and !SELF_START) {   // a receiving head starts when its h arrives
     start_pass();
   }
   if (rc.run()) { sys_mod.unblock_cmd_stream(); }
@@ -460,12 +657,25 @@ comptime {
   @bind_local_task(x_sent, t_x_sent);
   if (HO_SEND) { @bind_local_task(ho_sent, @get_local_task_id(ho_res.t_sdone)); }
   if (HO_RECV) { @bind_local_task(ho_received, @get_local_task_id(ho_res.t_rdone)); }
+  if (E_SEND) {                             // region 0's heads, P = 1, the decoded embedding row in x
+    @comptime_assert(Q_SHARE and P == 1 and !ROWS and HO_START and e_res.ut != 0);
+    @bind_local_task(e_sent, @get_local_task_id(e_res.t_sdone));
+  }
   if (last and !first) { @initialize_queue(q_scale_out, .{ .color = @get_color(qk.c_scale) }); }
+  if (ROWS) { @comptime_assert(ho.r_rounds == P and (!FOLD or !CREDIT)); }   // fold: the root credits each row
   if (TAG) {
     @initialize_queue(q_tag, .{ .color = @get_color(ptag.c) });
     @export_symbol(ctl_ptr, "ctl");
   }
-  if (!last) { @initialize_queue(q_scale_in, .{ .color = @get_color(qk.c_scale) }); }
+  if (!last and !Q_MID and !Q_NQ) { @initialize_queue(q_scale_in, .{ .color = @get_color(qk.c_scale) }); }   // (Q_MID:
+                                          // the max chain's queue, bound by reduce_op; Q_NQ: the norm queue)
+  if (Q_SHARE) { @comptime_assert(P == 1 and !FOLD and (!Q_MID or q.iq_scale == q.iq_max)); }
+  if (Q_NQ) { @comptime_assert(!Q_MID and n_mc.recv and Q_NQ_ON_NORM); }
+  if (GATE) {
+    @comptime_assert(ho.cg_iq >= 2 and ho.cg_c != 0);   // P-groups: the pass's last job is gated
+    @initialize_queue(q_gate, .{ .color = @get_color(ho.cg_c) });
+    @bind_data_task(cg_in, @get_data_task_id(q_gate));
+  }
   @export_symbol(x_ptr, "x"); @export_symbol(y_ptr, "y"); @export_symbol(w_ptr, "weights");
   @export_symbol(s_ptr, "scales"); @export_symbol(st_ptr, "stats");
   @export_symbol(f_init); @export_symbol(f_run);

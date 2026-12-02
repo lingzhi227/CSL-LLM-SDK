@@ -1,101 +1,26 @@
-# Overview: Qwen3.8-27B-FP8 on one Cerebras CS-3 (release rc2)
+# Overview: Qwen3.8-27B-FP8 on one Cerebras CS-3 (release rc3)
 
 This repository is an inference engine for **Qwen3.8-27B-FP8**, written by hand in CSL, that runs the whole model
-on **one WSE-3 wafer** of a Cerebras CS-3 at ALCF:
-
-* all 64 decoder layers (48 Gated DeltaNet and 16 full-attention layers), with the FP8 weights resident on the
-  wafer;
-* the final norm, the vocabulary head (248,320 x 5,120) and a greedy argmax;
-* the token embedding table.
+on **one WSE-3 wafer** of a Cerebras CS-3 at ALCF: all 64 decoder layers (48 Gated DeltaNet and 16 full-attention
+layers) with their FP8 weights, the final norm, the vocabulary head (248,320 x 5,120) with a greedy argmax, the
+token embedding table, and the checkpoint's MTP layer, which drafts tokens for speculative decoding.
 
 The token loop is closed on the wafer. The host writes a turn's prompt once and launches the program once; the
-wafer feeds every token it makes back into its own embedding table, and the host only reads the tokens from a log.
-The KV cache is paged and stored in FP8, with room for **18,496 positions** per conversation.
-
-Around the engine there is a small service: a multi-turn session whose KV cache and recurrent state stay on the
-wafer between turns, a new conversation reset on the chip without reloading, an OpenAI-compatible HTTP server with
-SSE streaming, terminal chat clients for the ALCF user node and for a Mac, and a launcher that releases the CS-3
-after 30 minutes without use.
+wafer feeds every token it makes back into its own embedding table, verifies 3 drafts per pass, and the host only
+reads the tokens from a log. The KV cache is paged and stored in FP8, with room for **44,352 positions** per
+conversation. Around the engine there is a small service: a multi-turn session that stays on the wafer between
+turns, a new conversation reset on the chip, an OpenAI-compatible HTTP server with SSE streaming, terminal chat
+clients for the ALCF user node and for a Mac, and a launcher that releases the CS-3 after 30 minutes without use.
 
 It is a research prototype: greedy decoding only, one conversation at a time, text only, no tool calls.
 
-## Measured on the CS-3
+* What it does and how to use it: the [README](../README.md) and [running on ALCF](running-on-alcf.md), with the
+  known limits in its section 8.
+* Speed, start-up and the service as measured: [results](results.md).
+* Quality: [numerics and quality](numerics-and-quality.md).
+* How it works: [architecture](architecture.md).
 
-| | |
-|---|---|
-| Decode speed, one stream | **530 tok/s** at short context (1,414,886 wafer cycles per token at 749 MHz); 519 tok/s at 1K positions, 438 at 5K, 368 at 10K, 309 at 16K, 293 at 18K |
-| Prefill | one position per pass, at the same rate as decode: 390 positions/s on average over a 15,982-token prompt (41 s) |
-| Context | 18,496 positions per conversation (prompts and replies of all turns together) |
-| New conversation | reset on the chip in 1.23-1.32 s, with no reload |
-| Start-up | the cluster queue, then 13-16 min to load the program and 29 GB of weights (rc2: 800 s and 918 s) |
-| Host work per token | none: the host launches once per turn and polls the wafer's token log every 2 ms |
-
-The per-context numbers come from one run of 18,400 positions on one program load. The acceptance of this release
-was driven from a Mac through the same server and scripts that are published here: a 13K-token document followed
-by replies up to the context limit (decoded at 341, 338, 325 and 301 tok/s), the limit enforced exactly, a new
-conversation on the chip, and four short turns at 512-529 tok/s. See [results](results.md) and
-[the demo transcript](../evidence/demo.md).
-
-## Quality
-
-The engine is not bit-identical to the official PyTorch implementation, and it is not meant to be: it keeps the KV
-cache in FP8 (the official model keeps it in bf16) and sums in a different order. Its tokens are checked against a
-CPU reference fed with the wafer's own tokens, at every generated position:
-
-| Test | Generated | Wafer token = reference's top | Gate (tie, or runner-up within 0.5 logits) |
-|---|---:|---:|---|
-| `sunny_morning` (28-token prompt) | 37 | 36, and the other is an exact tie | pass |
-| 5-turn chat, one conversation | 142 | 138 | pass |
-| 16K-token prompt, answer to the model's EOS | 1,980 | 1,956 | 3 positions fail, all near-ties within 1.0 logit |
-| acceptance conversation, 13K document to the context limit | 6,472 | 6,382 (98.6 %) | 3 positions fail, all near-ties within 0.625 logits |
-
-The failing positions are near-ties among two or three candidates, and most of them move when only the CPU
-reference's own blocking changes. One item is open: a token past the model's EOS (position 17,964 of a run forced past EOS) where
-the wafer picked the reference's runner-up, about 3 logits below the top. The service stops at EOS and never
-reaches such a position. Everything about the numerics, the gate and these results is in
-[numerics and quality](numerics-and-quality.md).
-
-## Quick start
-
-**On ALCF.** Set up your own release once (the weights, the SDK client environment, one cluster compile of
-about 2.5 hours, and `tools/make_release.py`; the commands are in [running on ALCF](running-on-alcf.md#1-set-up-once)).
-Then, on the user node, with `QWEN38` your release directory:
-
-```sh
-$QWEN38/bin/qwen38 start      # takes a CS-3 through the cluster queue and loads it (13-16 min)
-$QWEN38/bin/qwen38 status     # queued / loading / ready, and the idle countdown
-$QWEN38/bin/qwen38 chat       # a terminal chat; after every reply: wafer tok/s, first token, tokens, context
-$QWEN38/bin/qwen38 stop       # releases the CS-3 (also after 30 min without use)
-```
-
-From a Mac, three scripts (`serve/mac/`) wrap the same steps, and any OpenAI client can use the API. See
-[running on ALCF](running-on-alcf.md).
-
-**Without hardware.** The stub session runs the real host-side protocol on a model of the wafer's corner with the
-measured timing, so the server, the clients and the API can be tried anywhere (Python 3 with numpy and jinja2, and
-the checkpoint's `tokenizer.json` and `chat_template.jinja`):
-
-```sh
-python3 serve/server.py --device stub --model MODEL_DIR --port 8000 &
-python3 serve/client.py --url http://127.0.0.1:8000
-python3 tests/test_service.py --model MODEL_DIR     # the service checks, on the stub
-```
-
-**Rebuild the program.** `sh tools/build_rc2.sh` regenerates the release's wafer program with Python 3.12 in
-about a minute and checks it byte for byte against the program the release's artifact was compiled from. The
-[developer guide](developer-guide.md) covers the link check, the cluster compile and the tests.
-
-## Limits
-
-* Greedy decoding only: the wafer's head takes the argmax. Sampling parameters are accepted and ignored, and every
-  response says so.
-* One conversation at a time; requests queue. A request from another conversation replaces the one on the chip.
-* 18,496 positions per conversation. A reply that reaches the limit is clipped (`finish_reason: "length"`), and
-  later requests are refused with `context_length_exceeded` until a new conversation starts.
-* Prefill runs one position per pass: a 16K-token prompt takes about 41 s.
-* Text only; no tool calls; thinking (`enable_thinking`) streams inline.
-* The CS-3 cluster's appliance service occasionally answers `UNAVAILABLE` (503) during a program load; the server
-  then stops and says so, and a retry a few minutes later works.
+The previous release, rc2 (18,496 positions, no speculative decoding), is this repository's first commit.
 
 ## Documentation
 
@@ -135,19 +60,19 @@ was measured and verified.
 
 | Path | Contents |
 |---|---|
-| `csl/` | the device programs (PE code) that the release program compiles, and nothing else: `mlp/` the region's heads, cells and row ends; `gdn/` the Gated DeltaNet band and state PEs; `attn/` the attention band and the paged KV cache; `lmhead/` the vocabulary head and the loop corner; `embed/` the embedding table; `lib/` shared modules (FP8, vector math, collectives, run control, hand-off) |
+| `csl/` | the device programs (PE code) that the release program compiles, and nothing else: `mlp/` the region's heads, cells and row ends; `gdn/` the Gated DeltaNet band and state PEs; `attn/` the attention band and the paged KV cache; `lmhead/` the vocabulary head and the loop corner; `mtp/` the MTP region's cells, loaders and row ends; `lib/` shared modules (FP8, vector math, collectives, run control, hand-off, the embedding holders and decoder) |
 | `gen/` | Python generators: geometry, colors, routes and parameters of every program, emitted as a CSL layout plus a `plan.json` (no SDK needed) |
 | `host/` | the host side: checkpoint reader, weight packing and uploads, the wafer device, the closed-loop protocol, the resident session, the emulator and the CPU-reference device |
 | `ref/` | numpy references of the device programs in the engine's exact operation order (bit-exact models) |
 | `serve/` | the OpenAI-compatible server, the scheduler, the tokenizer, the terminal client, the launcher (`serve/bin/qwen38`) and the Mac scripts (`serve/mac/`) |
 | `tests/` | tests without hardware (session, serving, service, tokenizer, dry load), the region simulator test, the CS-3 session test and the CPU-reference gate |
-| `tools/` | the release build check, the link check, the ALCF job tool (compile, run, artifact cache) and the release packager |
+| `tools/` | the release build and its checks (`build_rc3.sh`), the compile from a checkout, the link check, the ALCF job tool (compile, run, artifact cache) and the release packager |
 | `evidence/` | the CS-3 run records, the gate results and the demo transcript of this release |
 | `docs/` | the documentation and the design notes (above) |
 
 ## What is and is not published
 
-The source here is the code of the release `rc2` with comments edited for outside readers. The CSL programs are
+The source here is the code of the release `rc3` with comments edited for outside readers. The CSL programs are
 byte-identical to the ones the release's artifact was compiled from; `SOURCE_EXPORT.json` lists every file with
 its source path, both hashes and what changed. Model weights, the tokenizer files, compiled artifacts, ELF files
 and the Cerebras SDK are not included. The checkpoint is Hugging Face `Qwen/Qwen3.8-27B-FP8` at revision

@@ -10,6 +10,8 @@ param stamp: bool;
 param rt_cfg: bool = false;
 param exports: bool = true;
 param has_pass: bool = true;
+param NRT: u16 = 0;
+param rt_mask: u32 = 0;
 var tab = @zeros([1]u32);
 fn start() void {}
 fn active() bool { return false; }

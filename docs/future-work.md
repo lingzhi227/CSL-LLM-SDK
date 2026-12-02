@@ -3,31 +3,13 @@
 What could come next, with what has already been built or measured toward it. Nothing here is part of the release,
 and the estimates are estimates.
 
-## Longer context: about 44K positions
+## Done in rc3
 
-The release keeps every KV page next to its attention band, which gives 18,496 positions. A second floorplan
-(`gen/floorplan.py`, the `v3p-final-b16` placement) moves the regions apart and puts additional **far KV pages** in the
-strips between them, reached over corridors through the band area. With the cache PEs as built, that floorplan
-holds 44,352 to 46,992 positions per region, so about **44K positions** for the model. A full-size region with its
-far pages ran bit-exact on the CS-3 at position 1,500, with the far pages in use. Building it into the whole
-program also moves the embedding table into spare words of other programs' PEs (embedding "holders"), which was
-built and run bit-exact on its own; the open problem there is the program's load time (section "Compile and load
-time"). Design notes: [context-max](context-max.md), [floorplan](floorplan.md), [kv-pages §8](kv-pages.md),
-[embedding §8-§10](embedding.md) and [memory-budget](memory-budget.md).
-
-## Speculative decoding with the MTP layer
-
-The checkpoint ships a multi-token-prediction (MTP) layer: one extra decoder layer that drafts the next tokens. With
-streamed verification, a pass would run a position and its drafts through the regions back to back and keep the
-drafts up to the first one that the head rejects. Measured so far, on the CPU:
-
-* with 3 drafts per pass, an average of 3.17 tokens per pass on a pool of tasks and 2.56 on chat;
-* the engine's order with drafting gives exactly the same tokens as without it on the full 64-layer model.
-
-On the wafer, the MTP layer as its own region program ran bit-exact on the CS-3 standalone, and the position tag
-(which the release uses for the conversation reset) and the KV pool's tag mode were designed for this rollback. What
-remains is the integration: the head's second input, region pipelining and the draft admission in the loop.
-Design note: [mtp](mtp.md).
+* **About 44K positions:** far KV pools in strips between the regions, and the embedding table moved into the
+  regions' compute cells: 44,352 positions ([architecture §5 and §7](architecture.md)).
+* **Speculative decoding with the MTP layer:** the MTP region drafts 3 tokens per pass, the regions verify them,
+  and the head keeps the run that agrees ([architecture §6 and §11](architecture.md)). Open: the MTP layer sees
+  the last 1,664 positions only, and a reply cannot be stopped mid-way in this mode.
 
 ## Dataflow speed
 
@@ -41,9 +23,8 @@ from the measured stage tables:
   it passes the gate on the tasks tried);
 * **a faster attention row end:** wider bands, the K/V quantizer and decode in vector form, shallower trees; at
   long context, the per-position work on the cache PEs;
-* **region pipelining:** let region 0 start the next position while the others finish earlier ones. This would make
-  prefill about 4 times faster (prefill now runs one position per pass), and would let four conversations share the
-  wafer, one per region.
+* **region pipelining:** rc3 lets the regions work on up to 4 positions of a turn at once (prefill and verify); four
+  conversations sharing the wafer, one per region, remain future work.
 
 The measured stage tables and the estimates are in [speed-path](speed-path.md).
 
@@ -53,7 +34,8 @@ The measured stage tables and the estimates are in [speed-path](speed-path.md).
 * several conversations at once (per-conversation GDN state and KV pages, at a cost in context per conversation);
 * tool calls and structured outputs in the API;
 * stop strings and cancelled requests that keep the conversation resident (today they leave tokens on the chip that
-  the client does not have, so the next message starts the conversation over).
+  the client does not have, so the next message starts the conversation over), and stopping a reply mid-way with
+  speculative decoding.
 
 ## Compile and load time
 

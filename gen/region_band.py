@@ -6,13 +6,19 @@ Same roles, programs and band colors as gen/gdn_band.py (docs/gdn-band.md), with
   * the go word is gone: the step's in-projection sums come from the region row end one hop
     west (link L.down, a multicast receive of the role's sum count, csl/gdn/region_*.csl), and
     the v/z rows send [scale, 8 packed words] back (L.up) for the region row end's B packet
+  * streamed verify (gen/mlp.py --mtp-k K; docs/mtp.md §4.3, §7.2-7.3; k = drafts in flight, 0 = plain decode on
+    that path): the v/z and q/k rows (n_tag) receive the pass's position tag, routed from the head row
+    (gen/ptag.py, color tag_c); their conv inputs live in rings of k + 3 positions (csl/gdn/conv_ring.csl), the
+    state PEs keep k + 1 versions of S, indexed by the tag's position, which the v/z row ends put in front of the
+    token packet (gen/gdn.packet_layout(tag=True)); the programs are csl/gdn/region_{vz,qk,state}_ver.csl.
+    Without it (k None) the band is today's: csl/gdn/region_{vz,qk,state}.csl, per-layer state
   * the band registry starts with the region's link colors reserved, so they never meet
 The band colors live only on x >= XB; the region's only colors there are the link's.
 """
 from __future__ import annotations
 
 import copy
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from gen.collectives import (ColorRegistry, PEResources, Region, Route, column_multicast, column_reduce,
                              csl_color_configs, csl_struct, merge_routes, verify)
@@ -33,6 +39,21 @@ def n_fwd(b: int) -> int:
     return {"vz": 2 * GW, "qk": 2 * GW, "ba": 2 * NH, "spare": 0}[role_of(b)]
 
 
+def n_tag(b: int) -> int:
+    """1 if band row b receives the position tag (streamed verify): the v/z and q/k rows index their conv rings
+    (and the state PEs their versions) by the position."""
+    return 1 if role_of(b) in ("vz", "qk") else 0
+
+
+# host symbols of the streamed-verify band programs beyond gen/gdn.SYMBOLS: the conv input rings (bf16 bits)
+REGION_SYMBOLS = (("cring", "u16"),)
+
+
+def ring_sizes(k: int) -> Tuple[int, int]:
+    """(state versions, conv input ring rows) for k drafts in flight (docs/mtp.md §4.3)."""
+    return k + 1, k + 3
+
+
 def n_up(b: int) -> int:
     """Words the band PE of row b returns per step: [scale, 8 packed words] on v/z rows."""
     return 1 + GW // 2 if role_of(b) == "vz" else 0
@@ -43,10 +64,18 @@ class Band:
     inside a loop per run of consecutive bands (every band uses the same colors, queues and
     parameters; with centre roots the head row splits the bands into two runs)."""
 
-    def __init__(self, XB: int, ys, steps: int, c_down: int, c_up: int, reserved: Tuple[int, ...] = ()):
+    def __init__(self, XB: int, ys, steps: int, c_down: int, c_up: int, reserved: Tuple[int, ...] = (),
+                 k: Optional[int] = None, pg: int = 1):
         ys = [ys] if isinstance(ys, int) else list(ys)
         Y0 = ys[0]
         self.XB, self.Y0, self.ys, self.steps, self.c_down, self.c_up, self.NB = XB, Y0, ys, steps, c_down, c_up, len(ys)
+        self.k = k                    # streamed verify: drafts in flight (state versions, conv ring rows); None: off
+        self.ver = k is not None
+        self.pg = pg                  # P-groups (streamed-verify band only): positions per pass, steps = layers x pg
+        assert pg == 1 or self.ver, "P-groups: the streamed-verify band (--mtp-k)"
+        self.NV, self.NC = ring_sizes(k) if self.ver else (1, 0)
+        self.tag_c: Optional[int] = None   # streamed verify: the position tag's color (set once gen/ptag.py routed it)
+        self.dbg = False              # gen/mlp.py --band-stress: run-time delay points in every band program (stress())
         self.foreign: set = set()     # band-area PEs whose tile another generator writes (the tag relay, gen/ptag.py)
         self.runs = []                # (first row, bands) of consecutive bands
         for y in ys:
@@ -64,14 +93,24 @@ class Band:
         self.red = column_reduce(Region(XB, Y0 + Y_QK, 1, NSEG + 1), reg, 3, None, "band.qk_red", root=NSEG)
         (self.c_scal,) = reg.alloc("band.scal")
         self.sroutes = scal_routes()
-        self.blocks = [StateBlock(copy.deepcopy(reg), XB + 1, Y0 + 8 * h, BP, "centre", steps,
-                                  run_fields=[".NR = NR", ".R = R"]) for h in range(NH)]
+        run = [".NR = NR", ".R = R"] + ([f".NV = {self.NV}"] if self.ver else []) + ([f".PG = {pg}"] if pg > 1 else [])
+        self.blocks = [StateBlock(copy.deepcopy(reg), XB + 1, Y0 + 8 * h, BP, "centre", steps, run_fields=run,
+                                  tag=self.ver) for h in range(NH)]
         self.checks = {c.name: verify(c) for c in (self.kq, self.chain, self.red)}
         self.checks.update({f"block{h}": b.checks for h, b in enumerate(self.blocks)})
         self.colors = dict(reg.table(), **{k: v for k, v in self.blocks[0].reg.table().items()
                                             if k.startswith("gdn.")})
         self.resources: Dict[str, dict] = {}
         self.routes: Dict[Tuple[int, int], Dict[int, Route]] = {}
+
+    def stress(self):
+        """Tests (gen/mlp.py --band-stress; docs/dataflow.md §11): the v/z, q/k, b/a and state programs get their
+        run-time delay points (DBG; the host symbol pkts holds the delays). Streamed-verify band only."""
+        assert self.ver, "--band-stress: the streamed-verify band (--mtp-k)"
+        self.dbg = True
+        for b in self.blocks:
+            if ".DBG = true" not in b.run_fields:
+                b.run_fields.append(".DBG = true")
 
     def link_cfg(self, b: int) -> dict:
         return {"is_reduce": False, "n": max(n_fwd(b), 1), "send": False, "recv": True, "c": self.c_down}
@@ -87,6 +126,13 @@ class Band:
                   f".N_FTS = {N_FTS}")
         scal_rx = {"is_reduce": False, "n": SPK["n"], "send": False, "recv": True, "c": self.c_scal}
         routes: List[Dict[int, Route]] = []
+        ver = []                                                # streamed verify: rings, the tag's receive
+        if self.ver and role in ("vz", "qk"):
+            # the color comes from gen/ptag.PosTag.route_column after the plan's first call (routes and resources);
+            # the layout's call has it (gen/mlp.py)
+            tag = dict(c=self.tag_c or 0, iq=res.iq("tag"), ut=res.ut("tag"), t=res.task("tag"))
+            ver = [f".NC = {self.NC}", f".tag = {csl_struct(tag)}"] + ([f".PG = {self.pg}"] if self.pg > 1 else []) \
+                + ([".DBG = true"] if self.dbg else [])
         if role == "vz":
             h, blk = b // 8, self.blocks[b // 8]
             cf = blk.feeder_cfgs(y)
@@ -98,14 +144,15 @@ class Band:
             bc_res = mcast_res(res, "norm_bcast", cf["bc"])
             gat_res = reduce_res(res, "gather", cf["gat"])
             up = {"oq": res.oq("up"), "c": self.c_up}
-            fields = [common, f".KD = {KD}", f".GW = {blk.GW}", f".head = {h}", ".START = 0",
+            fields = [common, *ver, f".KD = {KD}", f".GW = {blk.GW}", f".head = {h}", ".START = 0",
                       f".pk = {csl_struct(blk.pk)}", f".spk = {csl_struct(SPK)}", f".go = {csl_struct(go)}",
                       f".go_res = {csl_struct(go_res)}", f".kq_c = {self.kq.colors[0]}", f".kq_iq = {kq_iq}",
                       f".in_c = {cf['mc']['c']}", f".east = {csl_struct(east)}", f".scal = {csl_struct(scal_rx)}",
                       f".scal_res = {csl_struct(scal_res)}", f".bc = {csl_struct(cf['bc'])}",
                       f".bc_res = {csl_struct(bc_res)}", f".gat = {csl_struct(cf['gat'])}",
-                      f".gat_res = {csl_struct(gat_res)}", f".up = {csl_struct(up)}"]
-            prog = "../gdn/region_vz.csl"
+                      f".gat_res = {csl_struct(gat_res)}", f".up = {csl_struct(up)}"] \
+                + ([".DSR_DIET = true"] if getattr(self, "dsr_diet", False) else [])
+            prog = "../gdn/region_vz_ver.csl" if self.ver else "../gdn/region_vz.csl"
             routes += [self.kq.pe(XB, y).routes, {self.c_scal: self.sroutes[b]}, blk.feeder_routes(y)]
         elif role == "qk":
             i = b - Y_QK
@@ -117,11 +164,11 @@ class Band:
             red_cfg = self.red.pe(XB, y).cfg
             red_res = reduce_res(res, "qk_red", red_cfg)
             out_c = self.kq.colors[0] if i == 0 else ch["c_out"]
-            fields = [common, f".i_seg = {i}", f".NSEG = {NSEG}", ".START = 0", f".go = {csl_struct(go)}",
+            fields = [common, *ver, f".i_seg = {i}", f".NSEG = {NSEG}", ".START = 0", f".go = {csl_struct(go)}",
                       f".go_res = {csl_struct(go_res)}", f".out_c = {out_c}", f".out_res = {csl_struct(out_res)}",
                       f".fin_c = {ch['c_fwd']}", f".fin_iq = {fin_iq}", f".red = {csl_struct(red_cfg)}",
                       f".red_res = {csl_struct(red_res)}"]
-            prog = "../gdn/region_qk.csl"
+            prog = "../gdn/region_qk_ver.csl" if self.ver else "../gdn/region_qk.csl"
             routes += [self.chain.pe(XB, y).routes, self.red.pe(XB, y).routes, {self.c_scal: self.sroutes[b]}]
             if i == 0:
                 routes.append(self.kq.pe(XB, y).routes)
@@ -136,6 +183,8 @@ class Band:
                       f".go = {csl_struct(go)}", f".go_res = {csl_struct(go_res)}",
                       f".red = {csl_struct(red_cfg)}", f".red_res = {csl_struct(red_res)}",
                       f".scal = {csl_struct(scal_tx)}", f".scal_res = {csl_struct(scal_res)}"]
+            fields += [f".PG = {self.pg}"] if self.pg > 1 else []
+            fields += [".DBG = true"] if self.dbg else []
             prog = "../gdn/region_ba.csl"
             routes += [self.red.pe(XB, y).routes, {self.c_scal: self.sroutes[b]}]
         else:
@@ -150,10 +199,21 @@ class Band:
         return ([f'  @set_tile_code({XB}, {y}, "{prog_dir}/{prog}", .{{ {", ".join(fields)} }});']
                 + csl_color_configs(XB, y, merged))
 
-    def lines(self, prog_dir: str, state_prog: str, RW: int, RH: int) -> List[str]:
+    def lines(self, prog_dir: str, state_prog: str, RW: int, RH: int, holder_ntab: int = 0,
+              holder_nrt: int = 0) -> List[str]:
         """Every tile of the band area x >= XB: band 0's column, state blocks and idle fillers,
-        repeated for the NB bands by a layout loop (y + BAND_H * kb), then idle PEs elsewhere."""
+        repeated for the NB bands by a layout loop (y + BAND_H * kb), then idle PEs elsewhere.
+        holder_ntab > 0: the idle PEs east of the band column run csl/mlp/idle_holder.csl with that many tab
+        words (embedding holders, gen/embed_cells.py; the layout defines RES_EMB_IDLE) and holder_nrt route-table
+        words (their embedding routes at run time, gen/mlp.EMBED_NRT)."""
         import re
+
+        def idle(x: int, y) -> str:
+            mp = f"memcpy.get_params({x})"
+            if holder_ntab and x > self.XB:
+                return (f'  @set_tile_code({x}, {y}, "{prog_dir}/idle_holder.csl", .{{ .memcpy_params = {mp}, '
+                        f".NTAB = {holder_ntab}, .NRT = {holder_nrt}, .res = RES_EMB_IDLE }});")
+            return f'  @set_tile_code({x}, {y}, "{prog_dir}/idle.csl", .{{ .memcpy_params = {mp} }});'
         one = []
         covered = set()
         for b in range(BAND_H):
@@ -169,8 +229,7 @@ class Band:
         for x in range(self.XB, min(RW, self.XB + 1 + STATE_W)):
             for y in range(self.Y0, self.Y0 + BAND_H):
                 if (x, y) not in covered:
-                    one.append(f'  @set_tile_code({x}, {y}, "{prog_dir}/idle.csl", '
-                               f".{{ .memcpy_params = memcpy.get_params({x}) }});")
+                    one.append(idle(x, y))
         out = [f"  // ---------------- GDN bands: band column x = {self.XB}, state blocks x = {self.XB + 1}.."
                f"{self.XB + STATE_W}; {self.NB} band(s) of {BAND_H} rows from y = {self.Y0} (gen/region_band.py) ----"]
         if self.NB > 1:
@@ -187,11 +246,11 @@ class Band:
         for x in range(self.XB, min(RW, self.XB + 1 + STATE_W)):
             for y in range(RH):
                 if y not in band_rows and (x, y) not in self.foreign:     # foreign: another generator's tile
-                    out.append(f'  @set_tile_code({x}, {y}, "{prog_dir}/idle.csl", '
-                               f".{{ .memcpy_params = memcpy.get_params({x}) }});")
+                    out.append(idle(x, y))
         return out
 
     def spec(self) -> dict:
-        return dict(XB=self.XB, Y0=self.Y0, NB=self.NB, steps=self.steps, NH=NH, NSEG=NSEG, P=BP, KD=KD, Y_QK=Y_QK,
+        ver = dict(k=self.k, NV=self.NV, NC=self.NC) if self.ver else {}
+        return dict(XB=self.XB, Y0=self.Y0, NB=self.NB, steps=self.steps, **ver, NH=NH, NSEG=NSEG, P=BP, KD=KD, Y_QK=Y_QK,
                     Y_BA=Y_BA, N_FTS=N_FTS, spk=SPK, blocks=[b.spec() for b in self.blocks], colors=self.colors,
                     resources=self.resources, verify=self.checks)

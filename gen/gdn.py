@@ -70,11 +70,14 @@ SYMBOLS = (("S", "f32"), ("wgt", "f32"), ("o", "f32"), ("on", "f32"), ("ts", "u3
            ("par", "f32"), ("q16", "u16"), ("scl", "f32"), ("dbg", "f32"))
 
 
-def packet_layout(C: int, VB: int) -> Dict[str, int]:
-    """Word offsets of the token packet: k, q, then the tail (scalars, v_row, gate_row)."""
-    row = C * VB
-    lay = dict(k=0, q=KD, decay=2 * KD, beta=2 * KD + 1, kq=2 * KD + 2, rk=2 * KD + 3, sq=2 * KD + 4,
-               v=2 * KD + 5)
+def packet_layout(C: int, VB: int, tag: bool = False) -> Dict[str, int]:
+    """Word offsets of the token packet: k, q, then the tail (scalars, v_row, gate_row). tag (the region's
+    state PEs, csl/gdn/region_state.csl): one header word first, the position's tag (docs/mtp.md §4.2)."""
+    row, t = C * VB, int(tag)
+    lay = dict(k=t, q=t + KD, decay=t + 2 * KD, beta=t + 2 * KD + 1, kq=t + 2 * KD + 2, rk=t + 2 * KD + 3,
+               sq=t + 2 * KD + 4, v=t + 2 * KD + 5)
+    if tag:
+        lay = dict(tag=0, **lay)
     lay["gate"] = lay["v"] + row
     lay["n"] = lay["gate"] + row
     return lay
@@ -165,15 +168,16 @@ class StateBlock:
     """
 
     def __init__(self, reg: ColorRegistry, x0: int, y0: int, P: int, root: str = "centre", steps: int = 8,
-                 run_fields: Optional[List[str]] = None):
-        self.run_fields = run_fields or []      # region programs: csl/lib/runctl.csl params
+                 run_fields: Optional[List[str]] = None, tag: bool = False):
+        self.run_fields = run_fields or []      # region programs: csl/lib/runctl.csl params, state versions
+        self.tag = tag                          # region programs: the packet starts with the position's tag
         self.C, self.R, self.VB = C, R, VB = SHAPES[P]
         assert C * R * VB == VD and (2 * VB * KD) % NACC == 0 and NACC % (2 * VB) == 0
         self.P, self.x0, self.y0, self.steps, self.root = P, x0, y0, steps, root
         self.rc, self.rr = (0, 0) if root == "corner" else (C // 2, R // 2)
         self.xr = x0 + self.rc
         self.GW = C * VB
-        self.pk = packet_layout(C, VB)
+        self.pk = packet_layout(C, VB, tag)
         self.reg = reg
         line = Region(x0 - 1, y0, C + 1, R)          # feeder + state row
         self.mc_in = row_multicast(line, reg, self.pk["n"], "gdn.in", root=0)

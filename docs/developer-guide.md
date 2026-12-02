@@ -42,8 +42,12 @@ the pinned Transformers reference.
 
 | Tool | Does |
 |---|---|
-| `tools/build_rc2.sh` | regenerates the release program and checks it byte for byte |
-| `tools/check_main.py` | generates every program of the release; `--link` also link-checks them |
+| `tools/build_rc3.sh` | regenerates the release program and checks it against the release (layout, plan, compile key, the host's load inputs) |
+| `tools/compile.py`, `tools/compile_key.py`, `tools/plan_digest.py` | compile the program on the cluster from a checkout; a layout's compile key; a plan's version-independent digest |
+| `tools/embed_parts.py`, `tools/embed_raws.py` | the embedding plan (which holder keeps which rows, the routes); its input from the checkpoint |
+| `tools/check_main.py` | generates the release's region, head and MTP region and checks their protocols; `--link` also link-checks them |
+| `tools/ci_integrated.py` | the whole wafer: generation, link, routes, protocols, the MTP lanes and the memory budget (~45 minutes) |
+| `tools/mtp_draft_check.py`, `tools/mtp_session_report.py` | a CS-3 session's drafts against the reference MTP; its tokens per pass and decode rate |
 | `tools/mini_link.py` | links one PE of every program class with `cslc` in minutes and reports the stack room (`tools/sram_classes.py`, `tools/elf_inventory.py`) |
 | `tools/alcf_job.py` | ALCF jobs: compile on the cluster (with an artifact cache), run a test on a CS-3, simulations on the user node, fetch the results |
 | `tools/make_release.py` | assembles and checks a researcher release on ALCF |
@@ -53,7 +57,7 @@ the pinned Transformers reference.
 
 | For | Needs |
 |---|---|
-| generators, `build_rc2.sh`, `check_main.py` | Python 3.12 or newer, standard library only. Python 3.11 generates the same `layout.csl`, but its `plan.json` differs in two predicted-cost fields in the last digit (Python 3.12 changed how `sum()` adds floats) |
+| generators, `build_rc3.sh`, `check_main.py` | Python 3.10 or newer, standard library only (the ALCF user node's python3 3.11 works). The layout is the same with any of them; `plan.json`'s cycle estimates can differ in the last digit (Python 3.12 changed how `sum()` adds floats), so plans are compared with `tools/plan_digest.py` |
 | host code, emulator, stub tests | Python 3 with numpy and jinja2 (`tests/check_tokenizer.py` also `tokenizers`) and the checkpoint |
 | link check, simulator | Cerebras SDK 2.10.1 (`cslc`, `cs_python`; `CSLC` or `--sdk` point at it, default `~/cerebras/sdk/2.10.1`). `cs_python` runs in a container that mounts only the working directory: set `SINGULARITY_BIND` for a checkpoint elsewhere |
 | CS-3 runs | an ALCF account with CS-3 access and the SDK 2.10 client (`cerebras_sdk`, `cerebras_appliance` 2.10.0) on the user node |
@@ -64,39 +68,48 @@ The SDK itself is not part of this repository.
 ## 3. Generating the program
 
 ```sh
-sh tools/build_rc2.sh
+sh tools/build_rc3.sh
 ```
 
-runs the four generators of the release and checks the result against the release's hashes:
+runs the generators of the release and checks the result against the release (about 25 minutes, most of it the
+embedding plan):
 
 ```sh
 K=gmgmgmamgmgmgmamgmgmgmamgmgmgmam      # per region: 3 x (GDN, MLP) then (attention, MLP), 4 times
-python3 gen/mlp.py --W 320 --H 544 --gdn $K --centre --attn-NR 136 --mcfree --pos-tag --out debug/real/kv136mcf-ptag
-python3 gen/lmhead.py --prod --reserve 0 --out debug/lmhead/prod-rc
-python3 gen/embed.py --prod --body --out debug/emb/prod-rc
-python3 gen/wafer.py --region debug/real/kv136mcf-ptag --cols 2 --rows 2 --handoff --lanes 3 \
-    --head debug/lmhead/prod-rc --embed debug/emb/prod-rc --out debug/real/hwafer4l-rc2
+python3 gen/mlp.py --W 320 --H 544 --gdn $K --centre --attn-NR 136 --mcfree --embed-cells 603 --embed-idle 10616 \
+    --pos-tag --embed-rt --mtp-k 3 --loop-tag --cell-share-tiles --cell-lean-load --head-q-share --dsr-diet \
+    --attn-band-diet --attn-pipe --out debug/ib/region
+python3 gen/lmhead.py --prod --out debug/ib/head
+python3 gen/mtp.py --NR 208 --loop --wafer --kv-window --out debug/ib/mtp-w
+python3 tools/embed_parts.py --placement v3p-final-b16-trim --region-plan debug/ib/region/plan.json \
+    --raws tools/data/embed-raws.json --far-bands tools/data/v3p-final-b16-trim-bands.json \
+    --out debug/ib-cache/emb-ab7b8a75b319e15e
+python3 gen/wafer.py --region debug/ib/region --head debug/ib/head --embed-cells debug/ib-cache/emb-ab7b8a75b319e15e \
+    --mtp debug/ib/mtp-w --out debug/ib/wafer --cols 2 --rows 2 --handoff --lanes 3 --floorplan v3p-final-b16-trim \
+    --far-bands tools/data/v3p-final-b16-trim-bands.json --pipeline --verify 3 --self-check
 ```
 
 The output paths are part of the result: the layout reaches the PE programs through relative paths
-(`../../../csl/...`), and `plan.json` records the head's and the table's build directories.
+(`../../../csl/...`), `plan.json` records the head's, the MTP region's and the embedding plan's directories, and
+the compile key hashes the layout's path. They are the paths of the build that was compiled.
 
-| Output | sha256 |
+| Output | Check |
 |---|---|
-| `debug/real/hwafer4l-rc2/layout.csl` | `9dbf0aa77a2c79589512d45346ecb68363441d905cac5f27fbdcc473d7fe80fa` |
-| `debug/real/hwafer4l-rc2/plan.json` | `2e0f0059b7f87d8decac76b86f5c48cb3b5130553fb953de74368ea8a50edb1a` (the release's `build/plan.json`) |
+| `debug/ib/wafer/layout.csl` | sha256 `3d790e6efda0e4dea2739d6e0c3cc54cb75eafbca37b7e9876a532835172fe83`; compile key `3e9bf3e12a6464cc3d63a6d087d84ed1` (`tools/compile_key.py`) |
+| `debug/ib/wafer/plan.json` | `tools/plan_digest.py` `ad144efbd74be6827090002482c354bdf6dbd4f10e841eb94700ae2000364e3b`: the floats rounded to 9 digits, because the cycle estimates in a plan differ in their last digit between Python versions before and after 3.12 |
+| `debug/ib/mtp-w/plan.json` | sha256 `beafe539a7430bc2e345a882c3a6c43e487093033fd0b1c1ed9bf118ce345779` (read by the host at load) |
+| `debug/ib-cache/emb-ab7b8a75b319e15e/spec.json` | sha256 `f7096cb951eeac68f58284d26d03802770ae5bb674bdb169fe3c7a52bce77fd8` (read by the host at load) |
 
-Generator options that the release does not use stay available (`--attn-kv f16`, `--fold`, `--profile`, smaller
-regions for the simulator). The region's and the head's own layouts compile from this repository as they are, so a
-region can be checked on its own (a full-size region compiles in under 30 minutes). Some outputs need PE programs
-that are not in this repository: `gen/mlp.py --split` (`csl/mlp/rowhelp.csl`), the standalone `layout.csl` that
-`gen/embed.py` writes beside its `body.csl` (the wafer uses only the body), and the component generators run as
-scripts (`python3 gen/gdn.py`, `gen/gdn_band.py`, `gen/attn.py`, `gen/attn_band.py`, `gen/kv_pool.py`), whose
-standalone test programs use feeder and probe PEs of the development tree's component tests. Imported as modules,
-as the region generator does, they need nothing else.
+`tools/data/embed-raws.json` is the embedding plan's input from the checkpoint; `tools/embed_raws.py --model M`
+recomputes it. Generator options that the release does not use stay available (`--attn-kv f16`, `--fold`,
+`--profile`, smaller regions for the simulator). Some outputs need PE programs that are not in this repository:
+programs of options the release does not use, and the component generators run as scripts (`python3 gen/gdn.py`,
+`gen/gdn_band.py`, `gen/attn.py`, `gen/attn_band.py`, `gen/kv_pool.py`), whose standalone test programs use
+feeder and probe PEs of the development tree's component tests. Imported as modules, as the region generator does,
+they need nothing else.
 
-**Before changing anything in `gen/` or `csl/`,** run `python3 tools/check_main.py` (about a minute): every program
-must still generate.
+**Before changing anything in `gen/` or `csl/`,** run `python3 tools/check_main.py` (seconds): every program must
+still generate. `tools/ci_integrated.py` checks the whole wafer.
 
 ## 4. The link check
 
@@ -105,14 +118,14 @@ fit its 48 KB, or leaves too little stack. A full-wafer compile finds those only
 `tools/mini_link.py` finds them in minutes:
 
 ```sh
-python3 tools/mini_link.py debug/real/hwafer4l-rc2/layout.csl --min-stack 512
+python3 tools/mini_link.py debug/ib/wafer/layout.csl --fast --min-stack 512
 python3 tools/check_main.py --link          # every program of the release
 ```
 
 It walks the layout as `cslc` would, collects every distinct (program, parameters) class, and links a small layout
 with one PE of each class. A PE's memory depends only on its program and its parameters, not on its routes or its
 position, so the stack room it reports equals the full link's. The release program has 3,078 classes; its fullest
-variant leaves 528 B of stack. Keep at least 512 B.
+variant leaves 528 B of stack (rc2). Keep at least 512 B.
 
 ## 5. Compiling on the cluster
 
@@ -124,18 +137,21 @@ workstation. The release was compiled with
 ```
 
 (the last parameter names the color on which the heads stream the memcpy-free cells' weights) and a 48 GB memory
-request, in 2 h 20 min. `tools/alcf_job.py` does it:
+request, in about 1.5 hours. From a checkout on the user node, `tools/compile.py` does it with the SDK
+client ([running on ALCF, section 1c](running-on-alcf.md#1-set-up-once)). From a development machine,
+`tools/alcf_job.py` does it with an artifact cache:
 
 ```sh
-python3 tools/alcf_job.py submit rc2-build-001 --layout debug/real/hwafer4l-rc2/layout.csl \
+python3 tools/alcf_job.py submit rc3-build-001 --layout debug/ib/wafer/layout.csl \
     --flags=--params=MEMCPYH2D_DATA_1_ID:10 --compile-mem 48 --compile-only
 ```
 
 It ships the committed tree (`git archive HEAD` of this repository) plus the layout's directory to a fresh run
 directory on ALCF and starts a detached job there. The job:
 
-1. computes the **compile key**: a hash of every `.csl` file shipped (path and bytes), the layout path, the flags
-   and the SDK name (`KEY_FN` in the tool);
+1. computes the **compile key**: a hash of the `.csl` files the layout reaches (its programs and, recursively,
+   their imports; path and bytes), the layout path, the flags and the SDK name (`KEY_FN` in the tool,
+   `tools/compile_key.py`);
 2. reuses a cached artifact with that key if there is one; waits if another run is building the same key; or
    compiles and adds the artifact to the cache;
 3. for a run (not `--compile-only`), takes a CS-3 slot and runs the test with `--mode hw --artifact ...`, under a
@@ -143,8 +159,8 @@ directory on ALCF and starts a detached job there. The job:
 
 `--reuse-only` fails instead of compiling (use it for a test-only change), `--no-reuse` forces a build, `status`
 shows a run, `fetch` copies its result files to `runs/NAME/`, `rerun` runs the test again on the same artifact.
-The key covers every `.csl` file in the tree, used or not, so any change to a `.csl` file, even a comment, means a
-new compile; changes to Python, tests or docs do not.
+Any change to a `.csl` file the layout reaches, even a comment, means a new compile; other `.csl` files, Python,
+tests and docs do not change the key.
 
 The tool reads its site settings from the environment ([running on ALCF, section 1](running-on-alcf.md#1-set-up-once)):
 `QWEN38_ALCF_SESSION` (a session helper: `sh HELPER host CMD` runs CMD on `cer-usn-01` over an SSH connection you
@@ -154,26 +170,25 @@ opened and authenticated; the tool never logs in), `QWEN38_ALCF_PROJECT` (requir
 one stops with a message naming it. (The records in `evidence/` were made with the authors' own settings, whose
 paths they show.)
 
-**The release's key.** With the full development tree, the key of the release build is
-`449cf37f82b5187dc957e102bbd439e2`. This directory leaves out the development tree's unused `.csl` files (component
-tests, benchmarks, parked experiments), so the same command computes a different key here and compiles anew; the
-41 compiled files and the layout are byte-identical to the release's.
+**The release's key** is `3e9bf3e12a6464cc3d63a6d087d84ed1`, the same in this repository as in the development
+tree (the key covers the layout's closure only); the 51 compiled `.csl` files and the layout are byte-identical to
+the release's.
 
 ## 6. Running on the CS-3
 
 `host.generate` runs one workload in the closed loop and records the tokens and every pass's cycles:
 
 ```sh
-python3 tools/alcf_job.py submit rc2-sunny-001 --layout debug/real/hwafer4l-rc2/layout.csl \
+python3 tools/alcf_job.py submit rc3-sunny-001 --layout debug/ib/wafer/layout.csl \
     --flags=--params=MEMCPYH2D_DATA_1_ID:10 --compile-mem 48 --watchdog 1800 --deadline 3600 \
     --test "-m host.generate --model $QWEN38_MODEL \
             --workload host/workloads/sunny_morning.json --device wafer \
-            --plan debug/real/hwafer4l-rc2/plan.json --out tests/result-sunny.json"
-python3 tools/alcf_job.py status rc2-sunny-001
-python3 tools/alcf_job.py fetch rc2-sunny-001
+            --plan debug/ib/wafer/plan.json --out tests/result-sunny.json"
+python3 tools/alcf_job.py status rc3-sunny-001
+python3 tools/alcf_job.py fetch rc3-sunny-001
 ```
 
-Set the watchdog above the program load (about 15 minutes): the client prints nothing while the cluster loads the
+Set the watchdog above the program load (about 20 minutes: 170 s plus 0.06 s for each of the 16,057 programs): the client prints nothing while the cluster loads the
 program. `tests/session_hw.py` runs the session test (turns, idle hold, stop, on-chip resets, `--long` to the
 context limit). On a user node with the SDK client, the same commands run directly with `--mode hw --artifact
 cs_*.tar.gz`.
@@ -189,7 +204,7 @@ reference's, which differs at an exact tie (generated index 15). Judge FP8-KV ru
 | `python3 tests/test_serve.py --model M` | chat template and tokenizer against the reference's ids, the scheduler, HTTP and SSE, the Responses API, on mock devices | numpy, jinja2, the checkpoint's tokenizer files |
 | `python3 tests/test_service.py --model M` | the service on the stub session: resident turns, the context limit, stop and cancel, the reload policy, HTTP, the launcher as a process | as above |
 | `python3 tests/check_tokenizer.py --model M` | `serve/bpe.py` against Hugging Face `tokenizers` | `tokenizers` |
-| `python3 tests/dry_load.py --plan debug/real/hwafer4l-rc2/plan.json --model M` | the host side of a CS-3 load against a stand-in runtime: packs all 30.6 GB and checks every transfer's shape and rectangle, then a reset (4 minutes on the ALCF user node, longer with the checkpoint on a network disk; the checkpoint is memory-mapped) | numpy, the checkpoint |
+| `python3 tests/dry_load.py --plan debug/ib/wafer/plan.json --model M` | the host side of a CS-3 load against a stand-in runtime: packs all of it (about 32 GB) and checks every transfer's shape and rectangle, then a reset (4 minutes on the ALCF user node, longer with the checkpoint on a network disk; the checkpoint is memory-mapped) | numpy, the checkpoint |
 | `cs_python tests/test_region_gdn.py --plan PLAN` | a region program, a wafer of regions, the head and the closed loop at reduced size in the SDK simulator, bit for bit against `ref/` | SDK |
 
 Each prints a JSON verdict (`--out` for a file). The recorded results of the release are `tests/result-*.json`.
@@ -216,7 +231,7 @@ python3 gen/wafer.py --region debug/cl/region --cols 1 --rows 1 --handoff --lane
 cs_python tests/test_region_gdn.py --plan debug/cl/wafer/plan.json --passes 5
 ```
 
-The faster checks of the device programs are the link check (section 4) and `tools/build_rc2.sh`.
+The faster checks of the device programs are the link check (section 4) and `tools/build_rc3.sh`.
 
 The test's docstring lists its options (passes, positions, the loop and reset modes).
 
@@ -251,9 +266,9 @@ commands on the user node through `QWEN38_ALCF`, default `ssh cer-usn-01`). The 
 [running on ALCF, section 1](running-on-alcf.md#1-set-up-once) has the whole sequence:
 
 ```sh
-python3 tools/make_release.py build rc2 --commit HEAD --plan RUN/debug/real/hwafer4l-rc2/plan.json \
-    --artifact RUN/cs_XXXX.tar.gz --venv-from /path/to/your/sdk-2.10-venv [--group GROUP]
-python3 tools/make_release.py check rc2          # permissions, no reads outside the release, dry load, stub run
+python3 tools/make_release.py build rc3 --commit HEAD --plan C/debug/ib/wafer/plan.json \
+    --artifact C/cs_XXXX.tar.gz --venv-from /path/to/your/sdk-2.10-venv --prepare "sh tools/build_rc3.sh" [--group GROUP]
+python3 tools/make_release.py check rc3          # permissions, no reads outside the release, the host inputs, dry load, stub run
 ```
 
 `code` replaces only the code of an existing release (host-side fixes, same artifact).
@@ -301,7 +316,10 @@ decode plus FMA 1.61 cycles per weight, a host launch 0.56 ms.
 ## 12. Design notes and provenance in comments
 
 The source comments cite the design notes in this repository by name and section, for example `docs/lmhead.md §7`;
-the [overview](overview.md#documentation) lists them. The notes are the development notes edited for outside
+the [overview](overview.md#documentation) lists them. Comments that cite `docs/integrated-build.md`,
+`docs/pipeline.md` or `docs/dataflow.md` refer to development notes that are not published: the integrated build
+(the MTP region, its lanes, the two-source head and the draft chain), region pipelining and the block dataflow.
+[Architecture](architecture.md) sections 6 and 11 summarize what the release builds from them. The notes are the development notes edited for outside
 readers: process history is removed, and parts about work that is not in the release are shortened and say so.
 The CSL files keep their comments unchanged, because any change to a `.csl` file changes the compile key; where a
 CSL comment describes an option of the development tree (for example `--mtp-k`), the note it cites explains the

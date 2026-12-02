@@ -211,16 +211,22 @@ def pack_tile(tile_codes) -> np.ndarray:
     return repack(t[..., 0, :], t[..., 1, :]).reshape(*lead, n // 2)
 
 
-def pack_words(kind: str, A_gate, A_up, Bm, H: int = H, W: int = W) -> np.ndarray:
+def pack_words(kind: str, A_gate, A_up, Bm, H: int = H, W: int = W, chunks: int = 1) -> np.ndarray:
     """(H, W, words) u16 cell words of one block: the A tile then the B tile, each in the order the
     cell's gemv reads it (column after column) and packed by pack_tile.
       m:     A 16 columns x 64 rows (gate rows | up rows) -> 512 words, B 32 columns x 16 rows -> 256
       mixer: A 16 columns x 32 rows (gate half)           -> 256 words, B 16 columns x 16 rows -> 128
-    A_gate/A_up: (32H, 16W) codes in row-end order; Bm: (16W, n_in H) codes in operand order."""
+    A_gate/A_up: (32H, 16W) codes in row-end order; Bm: (16W, n_in H) codes in operand order.
+    chunks > 1 (MLP, csl/mlp/cell.csl CHUNKS): the A tile as `chunks` sub-tiles, sub-tile q = 16 columns x
+    64 / chunks rows [gate rows q 32/chunks .. | up rows q 32/chunks ..] (the same entries, another order)."""
     G = A_gate.reshape(H, 32, W, 16).transpose(0, 2, 3, 1)                   # [i, j, column, row]
     if kind == "m":
         U = A_up.reshape(H, 32, W, 16).transpose(0, 2, 3, 1)
-        a_tile, n_in = np.concatenate([G, U], axis=3).reshape(H, W, 1024), 32
+        if chunks > 1:                                                    # [i, j, chunk, column, row]
+            cs = lambda T: T.reshape(H, W, 16, chunks, 32 // chunks).transpose(0, 1, 3, 2, 4)   # noqa: E731
+            a_tile, n_in = np.concatenate([cs(G), cs(U)], axis=4).reshape(H, W, 1024), 32
+        else:
+            a_tile, n_in = np.concatenate([G, U], axis=3).reshape(H, W, 1024), 32
     else:
         a_tile, n_in = G.reshape(H, W, 512), 16
     b_tile = Bm.reshape(W, 16, H, n_in).transpose(2, 0, 3, 1).reshape(H, W, 16 * n_in)

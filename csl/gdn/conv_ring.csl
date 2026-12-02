@@ -1,0 +1,75 @@
+// conv_ring.csl — the per-layer conv input rings of a GDN band row end (csl/gdn/region_qk_ver.csl,
+// region_vz_ver.csl), for streamed verify (docs/mtp.md §4.3). Library module: no fabric, no tasks.
+//
+// The causal conv1d (kernel 4, csl/gdn/conv.csl) of position p reads the bf16 inputs of p - 3 .. p - 1
+// and p. Each GDN layer keeps the inputs of its last NC positions in a ring, slot = position mod NC
+// (csl/lib/postag.csl). With k drafts in flight NC = k + 3: the stale positions q + 1 .. q + k after the
+// last verified position q write slots that are none of q - 2 .. q, so the next pass's position q + 1
+// reads the verified inputs (no copy, no rollback message). k = 0: NC = 3, the plain decode.
+// The inputs are bf16 values, so the ring keeps their 16 bits (half the f32 window's memory; exact).
+//
+//   window  hist (the PE's KW x NCH f32 conv window, csl/gdn/conv.csl): rows 0..2 = positions p-3 .. p-1,
+//           row 3 = this position's input (written by the PE, bf16-rounded: low halves zero)
+//   load(l, p)   window rows 0..2 := layer l's ring entries of p - 3 .. p - 1 (into the high halves; the
+//                low halves of rows 0..2 are never written: zero); at p = 0 the layer's ring is zeroed
+//                first (a new conversation: the positions before 0 have zero inputs). Kept if the
+//                window already holds (l, p).
+//   store(l, p)  layer l's ring slot of p := window row 3's bf16 bits
+// The slots follow the positions without a division (csl/lib/ring_slot.csl), once per position.
+// Host symbol: the PE exports `ring` [T][NC][NCH] u16 bf16 bits as "cring" (the conversation's conv inputs).
+param NCH: u16;          // channels of the row end
+param NC: u16;           // ring rows (k + 3 >= 3)
+param T: u16;            // GDN layers (one ring each)
+param hist: [*]f32;      // the PE's conv window (4 x NCH)
+
+const rs = @import_module("../lib/ring_slot.csl", .{ .N = NC });
+
+comptime {
+  @comptime_assert(NC >= 3 and T * NC * NCH < 32768);
+}
+
+var ring = @zeros([T * NC * NCH]u16);
+
+var have_l: u16 = 0xFFFF;          // the window holds layer have_l at position have_p
+var have_p: u32 = 0xFFFFFFFF;
+var slots_p: u32 = 0xFFFFFFFF;     // the position the slots below belong to
+var s_back = @zeros([3]u16);       // slots of p - 3, p - 2, p - 1
+var s_now: u16 = 0;                // slot of p
+
+const row0 = @get_dsd(mem1d_dsd, .{ .tensor_access = |c|{NCH} -> ring[c] });
+const layer0 = @get_dsd(mem1d_dsd, .{ .tensor_access = |c|{NC * NCH} -> ring[c] });
+
+fn set_slots(p: u32) void {
+  if (p == slots_p) { return; }
+  slots_p = p;
+  s_now = rs.at(p);
+  s_back[0] = rs.back(s_now, 3);
+  s_back[1] = rs.back(s_now, 2);
+  s_back[2] = rs.back(s_now, 1);
+}
+
+fn ring_row(l: u16, s: u16) mem1d_dsd {
+  return @increment_dsd_offset(row0, @as(i16, (l * NC + s) * NCH), u16);
+}
+
+// the high (bf16) halves of window row j: u16 element 2c + 1 of the row's f32 words
+fn win_row(j: u16) mem1d_dsd {
+  const h16 = @ptrcast([*]u16, hist);
+  return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &h16[2 * j * NCH + 1]), .extent = NCH, .stride = 2 });
+}
+
+fn load(l: u16, p: u32) void {
+  if (l == have_l and p == have_p) { return; }
+  set_slots(p);
+  if (p == 0) { @mov16(@increment_dsd_offset(layer0, @as(i16, l * NC * NCH), u16), @as(u16, 0)); }
+  for (@range(u16, 3)) |j| {
+    @mov16(win_row(j), ring_row(l, s_back[j]));
+  }
+  have_l = l;
+  have_p = p;
+}
+
+fn store(l: u16, p: u32) void {
+  set_slots(p);
+  @mov16(ring_row(l, s_now), win_row(3));
+}

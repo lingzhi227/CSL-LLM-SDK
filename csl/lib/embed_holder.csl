@@ -33,6 +33,19 @@
 //   runs, so a host that fences on t_pass checks active() and treats an inert PE as idle. An active
 //   holder sees every token of its slice's tree: exactly one t_pass per token.
 //   The module exports its table as "etab" and its timing record as "erec": the layout declares both.
+//
+// Routes at run time (NRT > 0, docs/embedding.md §11)
+//   The last NRT words of the tab are the PE's embedding routes, two u16 entries per word, 0 ends the list:
+//   bits 0..4 the color, 5..7 rx (1 RAMP, 2 EAST, 3 WEST, 4 NORTH, 5 SOUTH), 8..12 tx (RAMP, EAST, WEST,
+//   NORTH, SOUTH). Every color of the table starts in teardown mode (traffic on it waits at this PE) with a
+//   placeholder route: either the module holds them itself (rt_mask: @set_local_color_config .teardown, for
+//   a host whose routes never meet those colors, e.g. csl/embed/holder.csl in the standalone test) or the
+//   layout does (rt_mask = 0: @set_color_config with .teardown = true on each color the PE may route, the
+//   wafer, where the host routes differ per PE). start() sets each entry's route (tile_config.color_config)
+//   and takes its color out of teardown; held colors without an entry stay held. The layout routes no
+//   embedding color at this PE, so the embedding adds no program variety. Every PE that runs the module
+//   with NRT > 0 calls start() once its tab is in (an empty tab: routes only, or nothing), e.g. a PE a link
+//   merely passes.
 param NTAB: u16;          // u32 words of tab
 param tok_c: u16;         // token color (in)
 param tok_fwd: bool;      // re-send the token on tok_out_c
@@ -45,8 +58,11 @@ param rt_cfg: bool = false;  // colors from the tab at start(): tab[3] bits 16..
                           // every holder; tok_c / up_c / tok_out_c are then only the comptime placeholders)
 param exports: bool = true;  // export "etab" / "erec" (memcpy-free hosts have no symbols)
 param has_pass: bool = true; // activate res.t_pass at the end of each token (the host's task)
+param NRT: u16 = 0;          // route-table words after the NTAB record words (0: the layout routes this PE)
+param rt_mask: u32 = 0;      // colors the module holds in teardown itself until start() (0: the layout does)
 
 const tile_config = @import_module("<tile_config>");
+const color_config = tile_config.color_config;
 const tsc = @import_module("<time>");
 
 const IQ = @get_input_queue(res.iq);
@@ -56,7 +72,7 @@ const UT = @get_ut_id(res.ut);
 const T_STEP: local_task_id = @get_local_task_id(res.t_step);
 const T_PASS: local_task_id = @get_local_task_id(res.t_pass);
 
-var tab = @zeros([NTAB]u32);
+var tab = @zeros([NTAB + NRT]u32);
 var tbuf = @zeros([1]u32);
 var obuf = @zeros([8]u32);
 var rec = @zeros([if (stamp) 5 else 1]u32);   // pass + 1, token task, record found, send issued, sent (stamp)
@@ -83,15 +99,69 @@ fn arm_tok() void {
          .{ .async = true, .ut_id = UT, .activate = T_STEP });
 }
 
-fn start() void {
+// The configuration register of a color (color_config.get_color_config_addr is comptime only): the registers are
+// evenly spaced (asserted at compile time for all 24 colors), so a route entry's color number gives the address
+// without a table.
+const CC0: tile_config.reg_type = color_config.get_color_config_addr(@get_color(0));
+const CCS: tile_config.reg_type = color_config.get_color_config_addr(@get_color(1)) - CC0;
+comptime {
+  for (@range(u16, 24)) |k| {
+    @comptime_assert(color_config.get_color_config_addr(@get_color(k)) == CC0 + @as(tile_config.reg_type, k) * CCS);
+  }
+}
+
+// One route of the table: the placeholder (rx RAMP, no tx) becomes the route, then the color leaves teardown. The
+// directions must be comptime (tile_config.color_config), so each is its own call site: this is the module's route
+// code, ~650 B (gen/embed_cells.CELL_WORDS_RT).
+fn set_route(e: u16) void {
+  const k = e & 0x1F;
+  const c = CC0 + @as(tile_config.reg_type, k) * CCS;
+  const rx = (e >> 5) & 0x7;
+  if (rx != 1) {                              // rx RAMP is the placeholder's
+    color_config.clear_io_direction(c, color_config.fabric_io.RX_RAMP);
+    if (rx == 2) { color_config.set_io_direction(c, color_config.fabric_io.RX_EAST); }
+    else if (rx == 3) { color_config.set_io_direction(c, color_config.fabric_io.RX_WEST); }
+    else if (rx == 4) { color_config.set_io_direction(c, color_config.fabric_io.RX_NORTH); }
+    else if (rx == 5) { color_config.set_io_direction(c, color_config.fabric_io.RX_SOUTH); }
+  }
+  if ((e & 0x100) != 0) { color_config.set_io_direction(c, color_config.fabric_io.TX_RAMP); }
+  if ((e & 0x200) != 0) { color_config.set_io_direction(c, color_config.fabric_io.TX_EAST); }
+  if ((e & 0x400) != 0) { color_config.set_io_direction(c, color_config.fabric_io.TX_WEST); }
+  if ((e & 0x800) != 0) { color_config.set_io_direction(c, color_config.fabric_io.TX_NORTH); }
+  if ((e & 0x1000) != 0) { color_config.set_io_direction(c, color_config.fabric_io.TX_SOUTH); }
+  tile_config.teardown.exit(@get_color(k));
+}
+
+fn set_routes() void {
+  const r16 = @ptrcast([*]u16, &tab[NTAB]);
+  var i: u16 = 0;
+  while (i < 2 * NRT) {
+    if (r16[i] == 0) { return; }
+    set_route(r16[i]);
+    i += 1;
+  }
+}
+
+// start() and the queue rebind out of line (one copy each), the tab header read as u32 words, the record copied by
+// one DSD move: the holder code diet, the one version since runs/embed-int-hw-001. start_diet / send_diet keep the
+// names they had behind the flag: function names set the code layout, so the loaded code stays byte-identical to the
+// builds confirmed on CS-3.
+fn start() void { start_diet(); }
+
+// The input queue to color c (the token's, or a child's while its words are forwarded): one out-of-line copy.
+noinline fn bind_iq(c: u16) void {
+  tile_config.input_queue_config.encode_input_queue(res.iq, @as(i16, c), false);
+}
+
+noinline fn start_diet() void {
   if (stamp) { tsc.enable_tsc(); }
+  if (NRT > 0) { set_routes(); }
   if (rt_cfg) {
-    const t16 = @ptrcast([*]u16, &tab);
-    const cfg = t16[7];
+    const cfg: u16 = @as(u16, tab[3] >> 16);   // tab[3]'s high half
     if (cfg == 0) { return; }               // no configuration: this PE holds nothing (its queues stay idle)
     tok_color = cfg & 0x1F;
     fwd = (cfg & 0x8000) != 0;
-    tile_config.input_queue_config.encode_input_queue(res.iq, @as(i16, tok_color), false);
+    bind_iq(tok_color);
     tile_config.output_queue_config.encode_output_queue(res.oq, @as(i16, (cfg >> 5) & 0x1F));
     if (fwd) { tile_config.output_queue_config.encode_output_queue(res.oq_tok, @as(i16, (cfg >> 10) & 0x1F)); }
   }
@@ -105,23 +175,19 @@ fn active() bool { return on; }
 const fout8 = @get_dsd(fabout_dsd, .{ .extent = 8, .output_queue = OQ });
 
 // Owner: send the record (or raw row); forwarder: move a child's 8 words. True if an op was started.
-fn send() bool {
+fn send_diet() bool {
   const t = tbuf[0];
   const lo = tab[0];
-  const t16 = @ptrcast([*]u16, &tab);
-  const n = @as(u32, t16[2]);
+  const n = tab[1] & 0xFFFF;                       // tab[1] = n | children << 16, tab[2] = RB | WB << 16
   if (t >= lo and t - lo < n) {
-    var p = t16[4] + 6 * @as(u16, t - lo);
+    var p: u16 = @as(u16, tab[2] & 0xFFFF) + 6 * @as(u16, t - lo);
     var src: [*]u32 = &obuf;
     if (tab[p] == 0xFFFFFFFF) {
-      src = @ptrcast([*]u32, &tab[t16[5] + 8 * @as(u16, tab[p + 1])]);
-    } else {
-      var i: u16 = 0;
-      while (i < 6) {
-        obuf[i] = tab[p + i];
-        i += 1;
-      }
-      obuf[6] = @as(u32, t16[6]);      // the base exponent (low half of tab[3])
+      src = @ptrcast([*]u32, &tab[@as(u16, tab[2] >> 16) + 8 * @as(u16, tab[p + 1])]);
+    } else {                                       // the record's 6 words, then the base exponent and the marker
+      @mov32(@get_dsd(mem1d_dsd, .{ .base_address = &obuf, .extent = 6 }),
+             @get_dsd(mem1d_dsd, .{ .base_address = &tab[p], .extent = 6 }));
+      obuf[6] = tab[3] & 0xFFFF;                   // the base exponent (low half of tab[3])
       obuf[7] = 0xFFFFFFFF;
     }
     if (stamp) { rec[0] = @as(u32, pass) + 1; rec[1] = t_tok; rec[2] = now(); }
@@ -131,10 +197,10 @@ fn send() bool {
     return true;
   }
   var h: u16 = 4;
-  const hend = 4 + 3 * t16[3];
+  const hend: u16 = 4 + 3 * @as(u16, tab[1] >> 16);
   while (h < hend) {
     if (t >= tab[h] and t < tab[h + 1]) {
-      tile_config.input_queue_config.encode_input_queue(res.iq, @as(i16, tab[h + 2]), false);
+      bind_iq(@as(u16, tab[h + 2]));
       bound_child = true;
       @mov32(fout8, @get_dsd(fabin_dsd, .{ .extent = 8, .input_queue = IQ }),
              .{ .async = true, .ut_id = UT, .activate = T_STEP });
@@ -144,6 +210,8 @@ fn send() bool {
   }
   return false;
 }
+
+fn send() bool { return send_diet(); }
 
 task step() void {
   if (stage == 0) {                                 // the token is in
@@ -163,7 +231,7 @@ task step() void {
     rec[4] = now();                                 // the owner's 8 words are out
   }
   if (bound_child) {
-    tile_config.input_queue_config.encode_input_queue(res.iq, @as(i16, tok_color), false);
+    bind_iq(tok_color);
     bound_child = false;
   }
   pass += 1;
@@ -172,6 +240,13 @@ task step() void {
 }
 
 comptime {
+  if (NRT > 0) {                       // held until start() sets the route (or for good: no entry)
+    for (@range(u16, 24)) |c| {
+      if (((rt_mask >> c) & 1) != 0) {
+        @set_local_color_config(@get_color(c), .{ .routes = .{ .rx = .{RAMP}, .tx = .{} }, .teardown = true });
+      }
+    }
+  }
   @bind_local_task(step, T_STEP);
   @initialize_queue(IQ, .{ .color = @get_color(tok_c) });       // rebound to a child's color per token
   @initialize_queue(OQ, .{ .color = @get_color(up_c) });

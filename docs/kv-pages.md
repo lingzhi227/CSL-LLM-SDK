@@ -1,5 +1,7 @@
 # Paged FP8 KV cache: lean cache PEs, breadth-first pages, pools beside the attention band
 
+> **rc3.** This note was written for the previous release, rc2: where it says "the release", it means rc2, which did not have the far KV pools. rc3 builds them (44,352 positions): see [architecture](architecture.md#7-the-paged-fp8-kv-cache).
+
 This note describes the KV cache of the attention core: pages of 9 PEs beside each KV group's attention
 band, K and V stored as FP8 codes with a power-of-two scale and decoded without loss, and a decode step that
 sweeps only the filled slots. The short version is in [architecture §7](architecture.md#7-the-paged-fp8-kv-cache)

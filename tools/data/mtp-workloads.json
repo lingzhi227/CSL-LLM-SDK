@@ -1,0 +1,39 @@
+{
+ "note": "Workloads of the MTP acceptance measurement (docs/mtp.md): chat, code, a list and a longer reasoning answer, beside sunny_morning. Built by tools/make_workload.py.",
+ "workloads": [
+  {
+   "name": "chat_lisbon",
+   "note": "two-turn chat (the first assistant turn is fixed text)",
+   "messages": [
+    {"role": "user", "content": "Hi! I'm spending a weekend in Lisbon. Which neighbourhood should I not miss?"},
+    {"role": "assistant", "content": "Alfama is the one to see: it is the oldest district, with narrow streets, viewpoints over the river and fado music in the evenings."},
+    {"role": "user", "content": "Sounds great. What should I eat while I'm there? Keep it short."}
+   ],
+   "max_new_tokens": 120
+  },
+  {
+   "name": "code_palindrome",
+   "note": "code",
+   "messages": [
+    {"role": "user", "content": "Write a Python function is_palindrome(s) that ignores case and any non-alphanumeric characters, with a short docstring. Code only."}
+   ],
+   "max_new_tokens": 160
+  },
+  {
+   "name": "list_planets",
+   "note": "a list",
+   "messages": [
+    {"role": "user", "content": "List the planets of the solar system in order from the Sun, one per line, each followed by a short fact."}
+   ],
+   "max_new_tokens": 160
+  },
+  {
+   "name": "reasoning_change",
+   "note": "a longer step-by-step reasoning answer",
+   "messages": [
+    {"role": "user", "content": "A shop sells pencils at 3 for $0.75 and notebooks at $2.40 each. Maya buys 12 pencils and 3 notebooks and pays with a $20 bill. How much change does she get? Explain your reasoning step by step."}
+   ],
+   "max_new_tokens": 186
+  }
+ ]
+}

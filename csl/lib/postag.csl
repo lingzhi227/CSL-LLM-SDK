@@ -1,0 +1,18 @@
+// postag.csl — the position tag of streamed verify (docs/mtp.md §4.2). Library module: no fabric, no tasks.
+//
+// A position carries one 32-bit tag from the token loop to the head:
+//   tag = [slot:4 | pass:8 | draft:1 | spare:2 | p:17]      p = the position, < 131,072
+// The layers use p only. Versioned state is indexed by p modulo the ring size (csl/lib/ring_slot.csl): a
+// position p reads what position p - 1 (or p - 3 .. p - 1) wrote and writes its own slot, so stale positions
+// after a rejected draft never overwrite what the next pass reads (ring sizes k + 1 and k + 3 for k drafts
+// in flight).
+//
+//   const pt = @import_module("../lib/postag.csl");
+//   const p = pt.pos(tag);
+const P_BITS: u32 = 17;
+const P_MASK: u32 = (1 << P_BITS) - 1;
+
+// the position field of a tag
+fn pos(tag: u32) u32 {
+  return tag & P_MASK;
+}

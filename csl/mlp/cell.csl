@@ -42,6 +42,19 @@
 // Each decoded tile serves all P positions of its layer (one decode per layer and pass).
 // Holding a block's first packet until the decode is done is what keeps a tile in use
 // from being overwritten; the packets wait in the input queues meanwhile.
+// Chunked A side (CHUNKS > 1, gen/mlp.py --chunks: the D1 prototype, docs/dataflow.md §3; P = 1, MLP layers):
+// the decoded gate/up tile is CHUNKS sub-tiles (host packing gen/weights.pack_words chunks=), sub-tile q =
+// IN_A columns x CR rows [gate rows q CR/2 .. | up rows q CR/2 ..]; got_x computes chunk 0 and starts its
+// reduce (CR partials), the task chunk_step computes the next chunk (one per run, so tree stages run between
+// them), and each chunk's reduce starts when the previous one is out. Every row keeps its column order and
+// every sum its tree order, so the values are the unchunked ones.
+// Yielding decode (DEC_YIELD, gen/mlp.py --yield-decode; off in main's programs): a_done / col_done only
+// queue the decode, and the task dec_step decodes one 128-word chunk per run, re-activating itself until
+// the tile is done (A side first), then arms the receive. Tasks are not preempted, so a packet or a
+// tree stage that becomes ready during a monolithic decode (~940 cycles for the MLP gate/up tile, ~550
+// for down) waits for all of it; between two chunks it runs first (dec_step has the cell's highest task
+// ID). With P > 1 the last position's decode otherwise lands on the next position's B gemv
+// (docs/dataflow.md §2).
 // Completion: after L * P B reductions, re-arm for the next pass (debug build: and unblock the cmd stream).
 //
 // Two builds (MEMCPY, the layout's MEMCPY_CELLS; gen/mlp.py --mcfree):
@@ -103,6 +116,22 @@ param embed;         // embedding holder role (memcpy-free cells; csl/lib/embed_
                      // .on, .ntab (tab words, appended to the load stream), .iq .oq .oq_tok .ut .t_step
 param PROF_B0: u16 = 0;   // block profile (csl/lib/prof.csl, gen/mlp.py --profile): blocks
 param PROF_NB: u16 = 0;   // PROF_B0 .. + PROF_NB - 1 (0 = off: production)
+param DEC_YIELD: bool = false;   // yielding tile decode (see the header; gen/mlp.py --yield-decode)
+param CHUNKS: u16 = 1;           // chunked A side (see the header; gen/mlp.py --chunks)
+param chunk_task: u16 = 0;       // its local task ID (CHUNKS > 1)
+param dec_task: u16 = 0;         // its local task ID (DEC_YIELD only)
+param ONE_BUF: bool = false;     // P-groups, memory (gen/mlp.py --cell-nbuf1; docs/dataflow.md §11): one partials
+                                 // buffer per side at P >= 2 (-320 B): a job's gemv waits for the previous reduce
+param SHARE_TILES: bool = false; // memory (gen/mlp.py --cell-share-tiles; docs/dataflow.md §11): the gate/up and the
+                                 // down tile in one buffer (-1,024 B); a side's next tile is decoded once the other
+                                 // side has done its gemvs on the tile it overwrites (see the header)
+param PG_DIET: bool = false;     // P-groups, code size (gen/mlp.py --cell-diet; P = 2 or 4; docs/dataflow.md §11): a job's
+                                 // position and block from its index (mask, shift) instead of four position / block
+                                 // counter pairs stepped in every job task
+param LEAN_LOAD: bool = false;   // memcpy-free cells (gen/mlp.py --cell-lean-load; docs/dataflow.md §11): the load's last
+                                 // step arms the first pass itself (no arm task, no `armed`), and the other cells'
+                                 // trailing words of the last round land in acc_a (free until then), not in a word of
+                                 // their own
 
 const sys_mod = @import_module(if (MEMCPY) "<memcpy/memcpy>" else "../lib/no_memcpy.csl", memcpy_params);
 const tsc = @import_module("<time>");
@@ -203,15 +232,21 @@ var p_packet = @zeros([1 + IN_B / 2]u32);
 // Partials of the jobs in flight. A job's buffer is busy from its gemv until its reduce has
 // sent it; reductions run one at a time and take longer than a gemv, so two buffers per side
 // keep the reductions back to back (a job's packet waits in its input queue while both are busy).
-const NBUF: u16 = if (P < 2) P else 2;
+const NBUF: u16 = if (P < 2 or ONE_BUF) 1 else 2;
 var acc_a = @zeros([NBUF * 2 * OUT_A]f32);    // A partials of buffer s at acc_a[64 s]
 var acc_d = @zeros([NBUF * OUT_B]f32);        // B partials of buffer s at acc_d[16 s]
 // decoded tiles (f16 bits): gate/up 16 columns x 64 rows at TILE_A_AT, down 32 columns x 16
 // rows at TILE_B_AT, in one buffer so one decode instance serves both
+// (SHARE_TILES: one buffer, the down tile over the gate/up tile's first half)
 const TILE_A_AT: u16 = 0;
-const TILE_B_AT: u16 = 2 * IN_A * OUT_A;           // 1024
-var tiles = @zeros([2 * IN_A * OUT_A + 2 * IN_B * (OUT_B / 2)]u16);
+const TILE_B_AT: u16 = if (SHARE_TILES) 0 else 2 * IN_A * OUT_A;           // 1024
+var tiles = @zeros([if (SHARE_TILES) 2 * IN_A * OUT_A else 2 * IN_A * OUT_A + 2 * IN_B * (OUT_B / 2)]u16);
+comptime { @comptime_assert(!SHARE_TILES or (!DEC_YIELD and CHUNKS == 1)); }
 const JOBS: u16 = L * P;
+const DIET: bool = PG_DIET and P > 1;     // (PG_DIET) block of job j = j >> LP, its position j & PM
+const LP: u16 = if (P == 4) 2 else 1;
+const PM: u16 = P - 1;
+comptime { @comptime_assert(!PG_DIET or P == 1 or P == 2 or P == 4); }
 // in-order job counters (A side: x packets, B side: p packets); no run-time divide
 var xa: u16 = 0;      // x packets processed (gemv done)
 var xa_p: u16 = 0;    // position / layer of the next x packet
@@ -317,6 +352,10 @@ noinline fn decode_gate_up(l: u16) void {
   a_gdn = gdn(l);
   if (ba_layer()) {
     widen(@ptrcast([*]u16, &tiles[TILE_A_AT]), @ptrcast([*]u16, &weights[a_off]), BA_W);
+  } else if (DEC_YIELD) {               // queued: dec_step decodes it chunk by chunk
+    dec_a_at = a_off;
+    dec_a_n = a_words(a_mix);
+    dec_a_dst = TILE_A_AT;
   } else {
     decode_tile(a_off, a_words(a_mix), TILE_A_AT);
   }
@@ -354,8 +393,39 @@ noinline fn ba_sums(acc: [*]f32) void {
 }
 noinline fn decode_down(l: u16) void {
   b_mix = mixer(l);
-  decode_tile(b_off + a_words(b_mix), layer_words(b_mix) - a_words(b_mix), TILE_B_AT);
+  if (DEC_YIELD) {                      // queued: dec_step decodes it chunk by chunk
+    dec_b_at = b_off + a_words(b_mix);
+    dec_b_n = layer_words(b_mix) - a_words(b_mix);
+    dec_b_dst = TILE_B_AT;
+  } else {
+    decode_tile(b_off + a_words(b_mix), layer_words(b_mix) - a_words(b_mix), TILE_B_AT);
+  }
   b_off += layer_words(b_mix);
+}
+
+// ---------------- yielding decode (DEC_YIELD) ----------------
+// decode_gate_up / decode_down only queue (dec_*_at: next word, dec_*_n: words left, 0 = none); one decode per
+// side at most is pending (a side's next one is queued after its block's last reduce, and its receive is
+// armed only when the tile is done). dec_step: one CHUNK per run (decode_tile of one chunk), A side first;
+// queuing activates it (an activation of a task already activated is the same activation).
+var dec_a_at: u16 = 0;
+var dec_a_n: u16 = 0;
+var dec_b_at: u16 = 0;
+var dec_b_n: u16 = 0;
+var dec_a_dst: u16 = 0;        // tiles index of the next chunk
+var dec_b_dst: u16 = 0;
+const t_dec = @get_local_task_id(if (DEC_YIELD) dec_task else arm_task);
+task dec_step() void {
+  if (dec_a_n > 0) {
+    decode_tile(dec_a_at, CHUNK, dec_a_dst);
+    dec_a_at += CHUNK; dec_a_dst += 2 * CHUNK; dec_a_n -= CHUNK;
+    if (dec_a_n == 0) { arm_x(); }
+  } else if (dec_b_n > 0) {
+    decode_tile(dec_b_at, CHUNK, dec_b_dst);
+    dec_b_at += CHUNK; dec_b_dst += 2 * CHUNK; dec_b_n -= CHUNK;
+    if (dec_b_n == 0) { arm_p(); }
+  }
+  if (dec_a_n + dec_b_n > 0) { @activate(t_dec); }
 }
 
 fn acc_a_of(job: u16) [*]f32 { return @ptrcast([*]f32, &acc_a[(job % NBUF) * 2 * OUT_A]); }
@@ -371,6 +441,25 @@ fn step(p: *u16, b: *u16) void {
 fn mid_block(p: u16) bool { return P > 1 and p != 0; }   // after a step: same block goes on
 fn block_end(p: u16) bool { return P == 1 or p == 0; }   // after a step: a block is complete
 
+// SHARE_TILES: the next tile of a side is decoded only when the other side's gemvs on the tile it
+// overwrites are done: the gate/up tile of block b + 1 after the last down gemv of block b, the down
+// tile of block b after the last gate/up gemv of block b. A waiting decode is retried when the other
+// side's reduce part ends (a_done / col_done), not right after its gemv, where the decode (~550 / ~940
+// cycles, not preempted) would hold back this cell's part of that reduce. A side whose decode waits keeps
+// its receive unarmed (the packet waits in its input queue), as during any decode.
+fn x_blk() u16 { return if (DIET) xa >> LP else xa_b; }   // block of the next gate/up gemv
+fn p_blk() u16 { return if (DIET) xb >> LP else xb_b; }   // block of the next down gemv
+var a_dec_wait: bool = false;   // the gate/up tile of block a_blk() waits for the down gemvs of a_blk() - 1
+var b_dec_wait: bool = false;   // the down tile of block b_blk() waits for the gate/up gemvs of b_blk()
+fn a_blk() u16 { return if (DIET) fa >> LP else fa_b; }   // the A side's next block (its decode)
+fn b_blk() u16 { return if (DIET) fb >> LP else fb_b; }
+noinline fn share_decode_a() void {      // (a_done at the A side's block end; col_done while it waits)
+  if (p_blk() >= a_blk()) { a_dec_wait = false; decode_gate_up(a_blk()); arm_x(); } else { a_dec_wait = true; }
+}
+noinline fn share_decode_b() void {      // (col_done at the B side's block end; a_done while it waits)
+  if (x_blk() > b_blk()) { b_dec_wait = false; decode_down(b_blk()); arm_p(); } else { b_dec_wait = true; }
+}
+
 noinline fn arm_x() void { if (BA_WORDS > 0) { amc.arm_n(&x_packet, x_len()); } else { amc.arm(&x_packet); } }
 noinline fn arm_p() void { bmc.arm_n(&p_packet, b_len()); }
 
@@ -382,8 +471,65 @@ noinline fn try_reduce_a() void {
   }
 }
 
+// ---------------- chunked A side (CHUNKS > 1) ----------------
+const CR: u16 = 2 * OUT_A / CHUNKS;   // rows of a chunk: gate CR / 2 | up CR / 2
+comptime { @comptime_assert(CHUNKS == 1 or ((CHUNKS == 2 or CHUNKS == 4) and P == 1 and MIX == 0)); }
+var cq: u16 = 0;          // chunks computed of the block in progress
+var cr: u16 = 0;          // chunk reduces started
+var cf: u16 = 0;          // chunk reduces done
+var c_sx: f32 = 0.0;      // the block's x scale
+const t_chunk = @get_local_task_id(if (CHUNKS > 1) chunk_task else arm_task);
+fn chunk_gemv(q: u16) void {
+  const acc = @ptrcast([*]f32, &acc_a[q * CR]);
+  const xs = f16_payload(&x_packet[1]);
+  if (q == 0) { gemv(TILE_A_AT, IN_A, xs, acc, CR, false); }
+  if (CHUNKS > 1) { if (q == 1) { gemv(TILE_A_AT + IN_A * CR, IN_A, xs, acc, CR, false); } }
+  if (CHUNKS > 2) {
+    if (q == 2) { gemv(TILE_A_AT + 2 * IN_A * CR, IN_A, xs, acc, CR, false); }
+    if (q == 3) { gemv(TILE_A_AT + 3 * IN_A * CR, IN_A, xs, acc, CR, false); }
+  }
+  scale_vector(acc, CR / 2, (c_sx * scale_of(3 * xa_b)) * 65536.0);
+  scale_vector(@ptrcast([*]f32, &acc[CR / 2]), CR / 2, (c_sx * scale_of(3 * xa_b + 1)) * 65536.0);
+}
+fn try_chunk_reduce() void {
+  if (cr == cf and cr < cq) { ard.start_n(@ptrcast([*]f32, &acc_a[cr * CR]), CR); cr += 1; }
+}
+fn chunk_run() void {
+  chunk_gemv(cq);
+  cq += 1;
+  try_chunk_reduce();
+  if (cq < CHUNKS) {
+    @activate(t_chunk);
+  } else {
+    stamp(5);
+    xa += 1;
+    step(&xa_p, &xa_b);
+  }
+}
+task chunk_step() void { chunk_run(); }
+fn chunk_done() void {    // a chunk's reduce part is out (a_done)
+  cf += 1;
+  if (cf < CHUNKS) {
+    try_chunk_reduce();
+  } else {
+    fa += 1;
+    step(&fa_p, &fa_b);
+    if (fa_b < L) {
+      decode_gate_up(fa_b);
+      if (DEC_YIELD) { @activate(t_dec); } else { arm_x(); }
+    }
+  }
+}
+
 task got_x() void {
-  pf.at(xa_b, PROF_X);
+  if (CHUNKS > 1) {
+    stamp(4);
+    c_sx = @bitcast(f32, x_packet[0]);
+    cq = 0; cr = 0; cf = 0;
+    chunk_run();
+    return;
+  }
+  pf.at(if (DIET) xa >> LP else xa_b, PROF_X);
   stamp(4);
   const sx = @bitcast(f32, x_packet[0]);
   const acc = acc_a_of(xa);
@@ -393,28 +539,34 @@ task got_x() void {
   } else {
     const half: u16 = if (a_mix) OUT_A / 2 else OUT_A;
     gemv(TILE_A_AT, IN_A, f16_payload(&x_packet[1]), acc, 2 * half, false);
-    scale_vector(acc, half, (sx * scale_of(3 * xa_b)) * 65536.0);
-    scale_vector(@ptrcast([*]f32, &acc[half]), half, (sx * scale_of(3 * xa_b + 1)) * 65536.0);
+    scale_vector(acc, half, (sx * scale_of(3 * (if (DIET) xa >> LP else xa_b))) * 65536.0);
+    scale_vector(@ptrcast([*]f32, &acc[half]), half, (sx * scale_of(3 * (if (DIET) xa >> LP else xa_b) + 1)) * 65536.0);
   }
   stamp(5);
-  pf.at(xa_b, PROF_XE);
+  pf.at(if (DIET) xa >> LP else xa_b, PROF_XE);
   xa += 1;
-  step(&xa_p, &xa_b);
-  if (mid_block(xa_p)) {                // next position of the same block (same tile)
+  if (!DIET) { step(&xa_p, &xa_b); }
+  if (if (DIET) (xa & PM) != 0 else mid_block(xa_p)) {   // next position of the same block (same tile)
     if (xa - fa < NBUF) { arm_x(); } else { x_waiting = true; }
   }
   try_reduce_a();
 }
 
 task a_done() void {
-  pf.at(fa_b, PROF_AD);
+  if (CHUNKS > 1) { chunk_done(); return; }
+  pf.at(if (DIET) fa >> LP else fa_b, PROF_AD);
   fa += 1;
-  step(&fa_p, &fa_b);
+  if (!DIET) { step(&fa_p, &fa_b); }
   if (P > 1 and x_waiting) { x_waiting = false; arm_x(); }   // a buffer is free again
   try_reduce_a();
-  if (block_end(fa_p) and fa_b < L) {   // the block's last A job is out: next layer's tile
-    decode_gate_up(fa_b);
-    arm_x();
+  if (SHARE_TILES) { if (b_dec_wait) { share_decode_b(); } }   // after this cell's reduce part, not in got_x
+  if (if (DIET) ((fa & PM) == 0 and (fa >> LP) < L) else (block_end(fa_p) and fa_b < L)) {   // the block's last A job is
+    if (SHARE_TILES) {
+      share_decode_a();
+    } else {
+      decode_gate_up(if (DIET) fa >> LP else fa_b);                                   // out: next layer's tile
+      if (DEC_YIELD) { if (dec_a_n == 0) { arm_x(); } else { @activate(t_dec); } } else { arm_x(); }
+    }
   }
 }
 
@@ -427,33 +579,38 @@ noinline fn try_reduce_b() void {
 }
 
 task got_p() void {
-  pf.at(xb_b, PROF_P);
+  pf.at(if (DIET) xb >> LP else xb_b, PROF_P);
   stamp(6);
   const sp = @bitcast(f32, p_packet[0]);
   const acc = acc_d_of(xb);
   gemv(TILE_B_AT, IN_B, f16_payload(&p_packet[1]), acc, OUT_B, !b_mix);   // MLP 32 columns, mixer 16
-  scale_vector(acc, OUT_B, (sp * scale_of(3 * xb_b + 2)) * 65536.0);
+  scale_vector(acc, OUT_B, (sp * scale_of(3 * (if (DIET) xb >> LP else xb_b) + 2)) * 65536.0);
   stamp(7);
-  pf.at(xb_b, PROF_PE);
+  pf.at(if (DIET) xb >> LP else xb_b, PROF_PE);
   xb += 1;
-  step(&xb_p, &xb_b);
-  if (mid_block(xb_p)) {
+  if (!DIET) { step(&xb_p, &xb_b); }
+  if (if (DIET) (xb & PM) != 0 else mid_block(xb_p)) {
     if (xb - fb < NBUF) { arm_p(); } else { p_waiting = true; }
   }
   try_reduce_b();
 }
 
 task col_done() void {
-  pf.at(fb_b, PROF_BD);
+  pf.at(if (DIET) fb >> LP else fb_b, PROF_BD);
   fb += 1;
-  step(&fb_p, &fb_b);
+  if (!DIET) { step(&fb_p, &fb_b); }
   if (P > 1 and p_waiting) { p_waiting = false; arm_p(); }
   try_reduce_b();
+  if (SHARE_TILES) { if (a_dec_wait) { share_decode_a(); } }   // after this cell's reduce part, not in got_p
   if (fb == JOBS) {
     finish();
-  } else if (block_end(fb_p)) {         // the block's last B job is out: next layer's tile
-    decode_down(fb_b);
-    arm_p();
+  } else if (if (DIET) (fb & PM) == 0 else block_end(fb_p)) {   // the block's last B job is out: next layer's tile
+    if (SHARE_TILES) {
+      share_decode_b();
+    } else {
+      decode_down(if (DIET) fb >> LP else fb_b);
+      if (DEC_YIELD) { @activate(t_dec); } else { arm_p(); }
+    }
   }
 }
 
@@ -468,13 +625,30 @@ fn finish() void {
   if (MEMCPY) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
 }
 noinline fn arm_all() void {
-  xa = 0; xa_p = 0; xa_b = 0; ra = 0; fa = 0; fa_p = 0; fa_b = 0;
-  xb = 0; xb_p = 0; xb_b = 0; rb = 0; fb = 0; fb_p = 0; fb_b = 0;
+  if (DIET) {
+    xa = 0; ra = 0; fa = 0;
+    xb = 0; rb = 0; fb = 0;
+  } else {
+    xa = 0; xa_p = 0; xa_b = 0; ra = 0; fa = 0; fa_p = 0; fa_b = 0;
+    xb = 0; xb_p = 0; xb_b = 0; rb = 0; fb = 0; fb_p = 0; fb_b = 0;
+  }
   a_off = 0; b_off = 0;
+  if (SHARE_TILES) {                    // the down tile after block 0's gate/up gemvs
+    a_dec_wait = false;
+    decode_gate_up(0);
+    arm_x();
+    b_dec_wait = true;
+    return;
+  }
   decode_gate_up(0);
   decode_down(0);
-  arm_x();
-  arm_p();
+  if (DEC_YIELD) {                      // (ba_layer: decoded at once, nothing queued)
+    if (dec_a_n == 0) { arm_x(); }
+    @activate(t_dec);                   // (the down tile is always queued)
+  } else {
+    arm_x();
+    arm_p();
+  }
 }
 
 // The launch functions run inside memcpy's RPC handler, so they stay tiny: arming (two tile
@@ -516,12 +690,15 @@ comptime { if (!MEMCPY) { @comptime_assert(load.iq == a_mc_res.iq and load.ut ==
 // memcpy's queues 0 and 1, the seventh microthread) and its local task embed.t_step. Until it starts, its
 // queues sit on color 13 (no cell routes 13 to its ramp).
 const EMBED: bool = !MEMCPY and embed.on;
-const EMBED_HW: u16 = if (EMBED) embed.ntab else 0;
+const EMBED_NRT: u16 = if (EMBED and @has_field(embed, "nrt")) embed.nrt else 0;   // run-time routes (gen/mlp.EMBED_NRT)
+const EMBED_HW: u16 = if (EMBED) embed.ntab + EMBED_NRT else 0;     // the tab: records, then the route table
 const eh = @import_module(if (EMBED) "../lib/embed_holder.csl" else "../lib/no_embed.csl",
   .{ .NTAB = if (EMBED) embed.ntab else 1, .tok_c = 13, .tok_fwd = false, .tok_out_c = 13, .up_c = 13,
      .stamp = false, .rt_cfg = true, .exports = false, .has_pass = false,
+     .NRT = EMBED_NRT, .rt_mask = if (EMBED_NRT > 0) embed.rt_mask else 0,
      .res = .{ .iq = embed.iq, .oq = embed.oq, .oq_tok = embed.oq_tok, .ut = embed.ut, .t_step = embed.t_step,
                .t_pass = embed.t_step } });
+const LEAN: bool = LEAN_LOAD and !MEMCPY;   // (LEAN_LOAD; a memcpy build arms in its own task, launched by f_init)
 var load_i: u16 = 0;          // this cell's word of each round (its row block)
 var load_ops: u16 = 0;        // receives done
 var tab_ops: u16 = 0;         // embedding tab rounds received (its own counter: &tab[load_ops - NW32] folds
@@ -529,6 +706,13 @@ var tab_ops: u16 = 0;         // embedding tab rounds received (its own counter:
 var load_junk = @zeros([1]u32);
 // one receive of n stream words, all written to dst (stride 0: the last one stays)
 fn load_recv(dst: [*]u32, n: u16) void {
+  if (EMBED) { load_recv_out(dst, n); return; }
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = dst, .extent = n, .stride = 0 }),
+         @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = load_iq }), n),
+         .{ .async = true, .ut_id = @get_ut_id(load.ut), .activate = t_lstep });
+}
+// A holder's load: the four receive sites share one out-of-line copy (~150-200 B less; the holder code diet).
+noinline fn load_recv_out(dst: [*]u32, n: u16) void {
   @mov32(@get_dsd(mem1d_dsd, .{ .base_address = dst, .extent = n, .stride = 0 }),
          @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = load_iq }), n),
          .{ .async = true, .ut_id = @get_ut_id(load.ut), .activate = t_lstep });
@@ -549,10 +733,10 @@ task lstep() void {
     load_recv(@ptrcast([*]u32, &eh.tab[tab_ops]), load.h);
     tab_ops += 1;
   } else if (load_ops == NW32 + EMBED_HW and load_i + 1 < load.h) {   // after the cell's last word: the others'
-    load_recv(&load_junk, load.h - 1 - load_i);
+    load_recv(if (LEAN) @ptrcast([*]u32, &acc_a) else @ptrcast([*]u32, &load_junk), load.h - 1 - load_i);
   } else {
     if (EMBED) { eh.start(); }
-    @activate(t_arm);
+    if (LEAN) { arm_all(); } else { @activate(t_arm); }
   }
 }
 
@@ -561,7 +745,9 @@ comptime {
   @bind_local_task(a_done, t_a_done);
   @bind_local_task(got_p, t_p);
   @bind_local_task(col_done, t_col_done);
-  @bind_local_task(arm, t_arm);
+  if (!LEAN) { @bind_local_task(arm, t_arm); }
+  if (DEC_YIELD) { @bind_local_task(dec_step, t_dec); }
+  if (CHUNKS > 1) { @bind_local_task(chunk_step, t_chunk); }
   if (MEMCPY) {
     @export_symbol(w_ptr, "weights"); @export_symbol(st_ptr, "stats"); @export_symbol(f_init); @export_symbol(f_run);
     if (STACK_PROBE > 0) { @export_symbol(canary_ptr, "canary"); }

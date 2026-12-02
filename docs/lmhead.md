@@ -1,5 +1,7 @@
 # Final RMSNorm + vocabulary head + greedy argmax
 
+> **rc3.** This note was written for the previous release, rc2: where it says "the release", it means rc2, which did not have the head's second source (the MTP region's drafts). rc3 builds it, with the corner's draft chain: see [architecture](architecture.md#11-the-mtp-region-and-its-lanes).
+
 The vocabulary head is one rectangle of 58 × 1,167 PEs in the east strip beside the 4-region program. The input
 is the final h (5,120 bf16). The output is the token id (u32) at one PE, the corner, which also runs the closed
 token loop (§7 item 5). The overview is in [architecture §4 and §6](architecture.md#4-the-vocabulary-head).

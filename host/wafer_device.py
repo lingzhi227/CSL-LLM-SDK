@@ -20,6 +20,9 @@ in one of the program's two run-control modes (plan.json wafer.handoff):
         launch      f_run            (one pass through all regions and the head)
         memcpy_d2h  1 word <- the head's corner (the token; waits for the head's pass)
     upload_head() loads the head's weights, norm gain and hand-off counts (host/lmhead_uploads.py).
+  the MTP draft layer (gen/wafer.py --mtp, docs/integrated-build.md §4.4): upload_mtp() loads its region at its
+    origin (host/mtp_uploads.region_uploads), upload_head(norm2_bits = mtp.norm) the head's second gain, and arm()
+    its heads' y counts (plan.json wafer.handoff.mtp.counts, "weights"[0]); the drafts then come from it.
   the closed token loop (gen/wafer.py --embed, docs/lmhead.md §7): the embedding table on the wafer feeds
     region 0 and the head's corner sends every next input token to it, so the host only launches
     generate_closed(prompt, max_new, eos):
@@ -74,14 +77,25 @@ class HeadRow:
 
 class WaferDevice(ClosedLoop):
     def __init__(self, runtime, dtypes, order, origins: Sequence[Tuple[int, int]], heads: HeadRow, log=None,
-                 handoff: Optional[dict] = None, head: Optional[dict] = None, embed: Optional[dict] = None):
+                 handoff: Optional[dict] = None, head: Optional[dict] = None, embed: Optional[dict] = None,
+                 mtp: Optional[dict] = None):
         """handoff: plan.json wafer.handoff (gen/handoff.plan_json) for an on-fabric hand-off
-        program, None for a host-mediated one. head: plan.json wafer.head (gen/wafer.py --head)."""
+        program, None for a host-mediated one. head: plan.json wafer.head (gen/wafer.py --head). mtp: plan.json
+        wafer.mtp (gen/wafer.py --mtp: origin, build)."""
         self.rt, self.DT, self.ORD = runtime, dtypes, order
         self.origins, self.heads = list(origins), heads
         self.handoff = handoff or None
         self.head = head or None
         self.embed = embed or None
+        self.mtp = mtp or None
+        if self.mtp:                                    # the MTP region's plan (its build dir, relative to the repo)
+            import json
+            from pathlib import Path
+
+            from gen.mtp import plan_from_json
+            root = Path(__file__).resolve().parents[1]
+            self.mtp_plan = plan_from_json(json.loads((root / self.mtp["build"] / "plan.json").read_text()))
+            self.mtp_origin = tuple(self.mtp["origin"])
         if self.head:
             from gen.lmhead import geometry_of
             self.head_g = geometry_of(self.head["spec"])
@@ -92,6 +106,7 @@ class WaferDevice(ClosedLoop):
         self.turn = 0                                   # closed loop: turns run (csl/lmhead/corner.csl)
         self.kv_capacity: Optional[int] = None          # positions the regions' KV cache holds (open_wafer)
         self.ring_override: Optional[Tuple[int, int]] = None   # tests: smaller run-time rings (loop_sizes)
+        self.window_override: Optional[int] = None      # region pipelining: the run-time window (loop_window)
         self.region_L = 0                               # blocks per region (open_wafer; stall_report)
         self.loads = {}              # region -> (seconds, bytes) of its streaming (cell) uploads
         self.upload_s = {}           # region (or "head") -> seconds of its whole upload (open_wafer)
@@ -146,9 +161,25 @@ class WaferDevice(ClosedLoop):
         for u in uploads:
             self.h2d(u.sym, u.data, ox + u.x0, oy + u.y0, u.w, u.h, u.n, u.bits)
 
-    def upload_head(self, table_bits, norm_bits, chunk: Optional[int] = 32):
+    def upload_mtp(self, tensors):
+        """The MTP region (gen/wafer.py --mtp) at its origin: the cells' weights through its loaders, the heads' and
+        row ends' constants, the pools' page words (host/mtp_uploads.region_uploads; tensors: the mtp.* tensors
+        under ref/mtp_engine's short names)."""
+        from host import mtp_uploads as MU
+        from ref.mtp_engine import rotary_inv_freq
+        (mx, my), t0 = self.mtp_origin, time.monotonic()
+        for u in MU.region_uploads(self.mtp_plan, tensors, rotary_inv_freq()):
+            if u.color is None:
+                self.h2d(u.sym, u.data, mx + u.x0, my + u.y0, u.w, u.h, u.n, u.bits)
+            else:
+                self.h2d_stream(u.color, u.data, mx + u.x0, my + u.y0, u.w, u.h, u.n)
+        self.log(f"MTP region uploaded at ({mx}, {my}) in {time.monotonic() - t0:.1f} s")
+
+    def upload_head(self, table_bits, norm_bits, chunk: Optional[int] = 32, norm2_bits=None):
         """The vocabulary head's cell tiles (from lm_head bf16 bits, `chunk` row ends per transfer; None:
-        whole quadrants), its heads' norm gain with their hand-off counts, its row ends' first indices."""
+        whole quadrants), its heads' norm gain with their hand-off counts, its row ends' first indices.
+        norm2_bits: the MTP's final norm (mtp.norm), the second gain of a two-source head (gen/wafer.py --mtp),
+        whose y-lane and g-chain counts come from the plan too."""
         from gen.weights import lmhead_tiles
         from host import lmhead_uploads as U
         g = self.head_g
@@ -156,7 +187,10 @@ class WaferDevice(ClosedLoop):
             self.upload_at(self.head_origin, [u])
             if i % 16 == 15:
                 self.log(f"head weights: {i + 1} transfers")
-        self.upload_at(self.head_origin, U.small_uploads(g, norm_bits, self.handoff["head"]["counts"]))
+        hh = self.handoff["head"]
+        assert (norm2_bits is not None) == ("counts2" in hh), "a two-source head (--mtp) takes the MTP's norm gain"
+        self.upload_at(self.head_origin, U.small_uploads(g, norm_bits, hh["counts"], norm2_bits,
+                                                         counts2=hh.get("counts2"), gcounts=hh.get("gcounts")))
 
     # ---------------------------------------------------------------- the closed token loop
     def upload_embed(self, table_bits):
@@ -202,12 +236,13 @@ class WaferDevice(ClosedLoop):
         try:
             L = self.region_L
             hr, ST = self.heads, 8 + L
+            nst = ST + 5 + int(bool(getattr(self, "stress", False)))   # stress builds: + the passes started (DBG)
             for r, (ox, oy) in enumerate(self.origins):
-                st = np.concatenate([self.d2h("stats", ox + x0, oy + hr.YH, nx, 1, ST + 5)[0] for x0, nx, _ in hr.x_runs])
+                st = np.concatenate([self.d2h("stats", ox + x0, oy + hr.YH, nx, 1, nst)[0] for x0, nx, _ in hr.x_runs])
                 st = st.astype(np.int64)
                 out[f"region {r}"] = {k: [int(st[:, i].min()), int(st[:, i].max())] for k, i in
                                       (("h_in", ST + 2), ("last_block_end", 8 + L - 1), ("send_start", ST + 3),
-                                       ("send_done", ST + 4), ("stats0", 0))}
+                                       ("send_done", ST + 4), ("stats0", 0)) + ((("passes", ST + 5),) if nst > ST + 5 else ())}
                 start = int(st[:, 0].max())          # this pass's start (heads' own clocks; stamps wrap at 2^32)
                 ends = [int(((st[:, 8 + b] - st[:, 0]) % (1 << 32) < (1 << 31)).sum()) for b in range(L)]
                 kinds = getattr(self, "region_kinds", "") or "?" * L
@@ -242,10 +277,21 @@ class WaferDevice(ClosedLoop):
         Hand-off programs: the heads' counts go first (f_init arms the receives with them)."""
         if self.handoff:
             hr = self.heads
+            e_cnt = (self.handoff.get("mtp") or {}).get("e_counts")   # --mtp: region 0's e chain (head.csl E_CNT)
             for r, (ox, oy) in enumerate(self.origins):
                 cnt = np.asarray(self.handoff["counts"][r], np.uint32).reshape(-1, 2)
+                if r == 0 and e_cnt:                  # [s, r, (stress: 3 debug words), e]
+                    e_at = 5 if getattr(self, "stress", False) else 2
+                    words = np.zeros((len(cnt), e_at + 1), np.uint32)
+                    words[:, :2], words[:, e_at] = cnt, np.asarray(e_cnt, np.uint32)
+                    cnt = words
                 for x0, nx, j0 in hr.x_runs:
-                    self.h2d("weights", cnt[j0:j0 + nx], ox + x0, oy + hr.YH, nx, 1, 2, bits=16)
+                    self.h2d("weights", cnt[j0:j0 + nx], ox + x0, oy + hr.YH, nx, 1, cnt.shape[1], bits=16)
+            if self.mtp:                              # the MTP heads x = 1 .. W: [y words forwarded, 0]
+                p, (mx, my) = self.mtp_plan, self.mtp_origin
+                ycnt = np.zeros((p.W, 2), np.uint32)
+                ycnt[:, 0] = np.asarray(self.handoff["mtp"]["counts"], np.uint32)
+                self.h2d("weights", ycnt[None], mx + 1, my, p.W, 1, 2, bits=16)
         self.rt.launch("f_init", nonblock=False)
 
     # ---------------------------------------------------------------- the device contract
@@ -259,16 +305,17 @@ class WaferDevice(ClosedLoop):
         assert not self.used, "v0 wafer device: reload the program for a new conversation"
         self.next_position = 0
 
-    def region_pass(self, region: int, h: np.ndarray) -> np.ndarray:
-        """One pass of one region: h (f32, bf16 values) in, the region's final h (f32) out."""
+    def region_pass(self, region: int, h: np.ndarray, P: int = 1) -> np.ndarray:
+        """One pass of one region: h (f32, bf16 values) in, the region's final h (f32) out. P positions per pass
+        (P-groups): h and the result are (P, hidden), position-major; a head holds its P x 16 values in order."""
         ox, oy = self.origins[region]
         hr, k = self.heads, self.heads.per_head
-        hh = np.asarray(h, np.float32).reshape(-1, k)
+        hh = np.asarray(h, np.float32).reshape(P, -1, k).transpose(1, 0, 2).reshape(-1, P * k)
         for x0, nx, j0 in hr.x_runs:
-            self.h2d("x", hh[j0:j0 + nx], ox + x0, oy + hr.YH, nx, 1, k)
+            self.h2d("x", hh[j0:j0 + nx], ox + x0, oy + hr.YH, nx, 1, P * k)
         self.rt.launch("f_run", nonblock=False)
-        out = [self.d2h("y", ox + x0, oy + hr.YH, nx, 1, k)[0] for x0, nx, _ in hr.x_runs]
-        return np.concatenate(out).reshape(-1).view(np.float32)
+        out = np.concatenate([self.d2h("y", ox + x0, oy + hr.YH, nx, 1, P * k)[0] for x0, nx, _ in hr.x_runs])
+        return out.reshape(-1, P, k).transpose(1, 0, 2).reshape(-1).view(np.float32)
 
     def heads_y(self, region: int) -> np.ndarray:
         """A region's final h of the last pass (f32), from its heads' y."""
@@ -375,34 +422,64 @@ def open_wafer(plan_path, artifact, ckpt, log=None, mode="hw"):
     plan, w = plan_from_json(plan_json), plan_json["wafer"]
     from cerebras.sdk.client import SdkRuntime  # pylint: disable=import-error
     from cerebras.appliance.pb.sdk.sdk_common_pb2 import MemcpyDataType, MemcpyOrder  # pylint: disable=import-error
+    t_load = time.monotonic()
     ctx = SdkRuntime(artifact, simulator=False, disable_version_check=True)
     rt = ctx.__enter__()
+    program_s = time.monotonic() - t_load           # the program load: the artifact's ELFs onto the system
+    log(f"program loaded in {program_s:.1f} s (SdkRuntime up; the ELF count sets it)")
     try:
         dev = WaferDevice(rt, MemcpyDataType, MemcpyOrder, origins=list(zip(w["OX"], w["OY"])), heads=head_row(plan),
                           log=log, handoff=w.get("handoff") or None, head=w.get("head") or None,
-                          embed=w.get("embed") or None)
-        plans = [plan] * w["NR"]                    # per region: its plan (every region runs the same program)
+                          embed=w.get("embed") or None, mtp=w.get("mtp") or None)
+        plans = [plan] * w["NR"]                    # per region: its plan (the far sub-pools differ by region)
+        if w.get("far"):
+            plans = [plan_from_json(dict(plan_json, attn_far=spec)) for spec in w["far"]["specs"]]
+        dev.upload_s["program"] = program_s
         dev.region_L = plan.L
         dev.plans = plans
         dev.region_kinds = plan.kinds
         if getattr(plan, "attn", None) is not None:  # a closed-loop turn must stay inside the KV cache
             dev.kv_capacity = min(pr.attn.capacity for pr in plans)
+        holder, other_tabs = {}, []
+        einfo = w.get("embed") or {}
+        if einfo.get("kind") == "cells":            # the cell holders' tabs (gen/embed_cells.tab_uploads)
+            from gen import embed_cells as EC
+            from host.vocab import EMBED
+            ROOT = Path(__file__).resolve().parents[1]
+            t0 = time.monotonic()
+            spec = json.loads((ROOT / einfo["spec"]).read_text())
+            holder, other_tabs = EC.tab_uploads(spec, ckpt.tensor(EMBED), dev.origins, plan)
+            log(f"embedding tabs packed in {time.monotonic() - t0:.1f} s: {len(holder)} regions' cells, "
+                f"{len(other_tabs)} other holders")
         for r in range(w["NR"]):
             arrays = region_arrays(ckpt, r)
             assert arrays["kinds"] == plan.kinds, (arrays["kinds"], plan.kinds)
-            ups = region_uploads(plans[r], arrays, mode)
+            ups = region_uploads(plans[r], arrays, mode, holder=holder.get(r))
             del arrays
             t = time.monotonic()
             dev.upload(r, ups)
             dev.upload_s[r] = time.monotonic() - t
             log(f"region {r}: {len(ups)} uploads done in {dev.upload_s[r]:.1f} s")
-        if dev.head:                                  # the vocabulary head: lm_head, model.norm
+        mtp_t = None
+        if dev.mtp:                                   # the MTP draft layer: its region, the head's second gain
+            from ref.mtp_engine import tensors_from_checkpoint
+            t = time.monotonic()
+            mtp_t = tensors_from_checkpoint(ckpt)
+            dev.upload_mtp(mtp_t)
+            dev.upload_s["mtp"] = time.monotonic() - t
+        if dev.head:                                  # the vocabulary head: lm_head, model.norm (and mtp.norm)
             from host.vocab import LM_HEAD, NORM
             t = time.monotonic()
-            dev.upload_head(ckpt.tensor(LM_HEAD), np.asarray(ckpt.tensor(NORM)), None if mode == "sim" else 32)
+            dev.upload_head(ckpt.tensor(LM_HEAD), np.asarray(ckpt.tensor(NORM)), None if mode == "sim" else 32,
+                            norm2_bits=None if mtp_t is None else mtp_t["norm"])
             dev.upload_s["head"] = time.monotonic() - t
             log(f"vocabulary head uploaded in {dev.upload_s['head']:.1f} s")
-        if dev.embed:                                 # the token loop's strip table
+        if other_tabs:                                # the other holders' tabs, one PE each
+            t0 = time.monotonic()
+            for x, y, words in other_tabs:
+                dev.h2d("etab", np.asarray(words, np.uint32)[None, None], x, y, 1, 1, len(words))
+            log(f"{len(other_tabs)} holder tabs uploaded in {time.monotonic() - t0:.1f} s")
+        if dev.embed and einfo.get("kind") != "cells":   # the token loop's strip table
             from host.vocab import EMBED
             t = time.monotonic()
             dev.upload_embed(ckpt.tensor(EMBED))

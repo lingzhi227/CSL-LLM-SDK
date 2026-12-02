@@ -17,6 +17,10 @@ Checks:
                   suffix-only prefill on the next turn (counted forward calls)
   http            3 concurrent SSE streams via urllib on 127.0.0.1:<random>, plus
                   non-streaming, /v1/models, /health, errors
+  reset (mock)    POST /v1/conversation/reset on a 2-slot MockDevice: both conversations forgotten
+  client          serve/client.py's per-reply table from recorded responses (fresh, resident
+                  with cached tokens and MTP E, host- and client-clock fallbacks) and from live
+                  servers (the stub session's wafer numbers, --compact, MockDevice's host clock)
   reference       the real CPU reference (only with --reference/--tensors and >= 30 GB free)
 """
 import argparse
@@ -533,6 +537,226 @@ def http_end_to_end(fmt, a):
         thread.join(timeout=5)
         sched.close()
         dev.close()
+
+
+@check
+def conversation_reset_mock(fmt, a):
+    """POST /v1/conversation/reset on a slot device (MockDevice, 2 slots): both resident conversations are
+    forgotten (the mirrors and, by ADMIT, the device's slots); the next request prefills from 0."""
+    dev = mock(fmt, slots=2)
+    sched = Scheduler(dev, fmt.detokenizer, eos_ids=fmt.eos_ids)
+    server = make_server(ChatService(sched, fmt, device_kind="mock"), "127.0.0.1", 0, quiet=True)
+    threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        for text in ("Conversation one.", "Conversation two."):
+            collect(sched.submit(fmt.prompt_ids(user(text)), max_tokens=16))
+        assert all(s.tokens for s in sched.slots)
+        status, r, _ = http(base, "/v1/conversation/reset", {})
+        assert status == 200 and r["status"] == "cleared" and r["context"]["used"] == 0, (status, r)
+        assert not any(s.tokens for s in sched.slots) and sched.snapshot()["resets"] == 1
+        end = time.monotonic() + 5
+        while any(s.history for s in dev._slots) and time.monotonic() < end:
+            time.sleep(0.01)
+        assert not any(s.history for s in dev._slots), [len(s.history) for s in dev._slots]
+        req = sched.submit(fmt.prompt_ids(user("Conversation one.")), max_tokens=16)
+        collect(req)
+        assert req.cached_tokens == 0
+        return dict(reset=r)
+    finally:
+        server.shutdown()
+        server.server_close()
+        sched.close()
+        dev.close()
+
+
+# ---- the terminal client's per-reply table -----------------------------------------------------
+
+# Recorded `final` (the merged extensions of the last chunks, as serve/server.py's metrics() sends them) and
+# usage of three turns, with the client clock (t_start, t_first, t_end): a fresh wafer turn, a resident wafer
+# turn in verify mode (cached tokens, MTP E), and an older server without the wafer's numbers (host clock).
+RECORDED = dict(
+    fresh=(dict(timings=dict(ttft_s=0.162, queue_s=0.001, total_s=0.41, host_decode_tok_s=480.2, prompt_cached=0,
+                             clock="wafer corner TSC (749 MHz)", prompt_positions=31, prefill_s=0.083,
+                             prefill_tok_s=373.494, generated=120, decode_s=0.229, decode_tok_s=519.651, finish="eos"),
+                context=dict(used=150, max=18496, left=18346), server=dict(device="wafer", hold_left_s=5400)),
+           dict(prompt_tokens=31, completion_tokens=120, total_tokens=151,
+                prompt_tokens_details=dict(cached_tokens=0)), (100.0, 100.2, 100.45)),
+    resident_mtp=(dict(timings=dict(ttft_s=0.21, queue_s=0.0, total_s=2.05, host_decode_tok_s=2135.0,
+                                    prompt_cached=5120, clock="wafer corner TSC (749 MHz)", prompt_positions=1286,
+                                    prefill_s=0.0957, prefill_tok_s=13437.827, generated=3929, decode_s=1.867,
+                                    decode_tok_s=2103.910, finish="eos", mtp_tokens_per_pass=2.667),
+                       context=dict(used=10334, max=44032, left=33698), server=dict(device="wafer", hold_left_s=1500)),
+                  dict(prompt_tokens=6406, completion_tokens=3929, total_tokens=10335,
+                       prompt_tokens_details=dict(cached_tokens=5120)), (200.0, 200.25, 202.21)),
+    host_clock=(dict(timings=dict(ttft_s=0.5, queue_s=0.1, total_s=2.4, host_decode_tok_s=52.105, prompt_cached=40),
+                     context=dict(used=239, max=4096, left=3857)),
+                dict(prompt_tokens=140, completion_tokens=100, total_tokens=240,
+                     prompt_tokens_details=dict(cached_tokens=40)), (300.0, 300.55, 302.5)),
+)
+TABLES = dict(
+    fresh=["                    INPUT   OUTPUT   TOTAL",
+           "Tokens                 31      120     151",
+           "Inference time (s)   0.08     0.23    0.31",
+           "Speed (t/s)           373      520     484",
+           "Round trip time: 0.45 s",
+           "Context: 150 of 18,496 positions used, 18,346 left"],
+    resident_mtp=["                     INPUT                  OUTPUT    TOTAL",
+                  "Tokens               6,406 (5,120 cached)    3,929   10,335",
+                  "Inference time (s)    0.10                    1.87     1.96",
+                  "Speed (t/s)         66,938                   2,104    5,266",
+                  "Round trip time: 2.21 s",
+                  "MTP: E 2.67 tokens per verify pass",
+                  "Context: 10,334 of 44,032 positions used, 33,698 left",
+                  "CS-3 hold: 25 min left"],
+    host_clock=["                                INPUT               OUTPUT   TOTAL",
+                "Tokens                            140 (40 cached)      100     240",
+                "Inference time (s, host clock)   0.40                 1.90    2.30",
+                "Speed (t/s, host clock)           350                   52     104",
+                "Round trip time: 2.50 s",
+                "Context: 239 of 4,096 positions used, 3,857 left"],
+)
+
+
+def chat_args(**kw):
+    return argparse.Namespace(**dict(dict(model="x", system=None, max_tokens=None, think=False, script=None,
+                                          transcript=None, compact=False, verbose=False), **kw))
+
+
+def chat_run(base, lines, **kw):
+    """serve/client.py's Chat over a script of lines (as --script); returns (its output, its Markdown)."""
+    import io
+    from serve.client import Chat, Client, Style
+    out = io.StringIO()
+    chat = Chat(Client(base), chat_args(**kw), Style(False), out=out)
+    chat.run(list(lines))
+    return out.getvalue(), chat.markdown()
+
+
+def tables_of(output):
+    """The per-reply tables in a chat's output: lists of lines from the INPUT header to the last footer."""
+    tables, cur = [], None
+    for line in output.splitlines():
+        if line.strip().startswith("INPUT"):
+            cur = [line]
+            tables.append(cur)
+        elif cur is not None and line and not line.startswith(("you> ", "[")):
+            cur.append(line)
+        else:
+            cur = None
+    return tables
+
+
+@check
+def client_stats_table(fmt, a):
+    """The table from recorded responses (fresh, resident with cached tokens and MTP E, host-clock fallback,
+    client-clock fallback), and the wafer's MTP field from session_device.timings through server.metrics."""
+    from types import SimpleNamespace
+    from serve.client import stats_line, stats_table
+    from serve.session_device import SessionDevice
+    out = {}
+    for name, (final, usage, (t_start, t_first, t_end)) in RECORDED.items():
+        lines = stats_table(final, usage, t_first, t_end, t_start, n_chunks=usage["completion_tokens"])
+        assert lines == TABLES[name], f"{name}:\n" + "\n".join(lines)
+        assert len({len(l) for l in lines[:4]}) == 1, f"{name}: columns not right-aligned"
+        out[name] = lines
+    # --compact: the one line as before
+    final, usage, (t_start, t_first, t_end) = RECORDED["resident_mtp"]
+    line = stats_line(final, usage, t_first, t_end, t_start, 3929)
+    assert line.startswith("[wafer 2103.9 tok/s | first token 0.25 s (prefill 1286 tok, 0.10 s, 5,120 resident)"), line
+    # no timings at all (a plain OpenAI server): this client's clock
+    lines = stats_table({}, dict(prompt_tokens=20, completion_tokens=11), 10.5, 11.5, 10.0, 11)
+    assert lines[2].startswith("Inference time (s, client clock)") and lines[2].split()[-3:] == ["0.50", "1.00", "1.50"]
+    assert lines[3].split()[-3:] == ["40", "10", "21"], lines
+    out["client_clock"] = lines
+    # a missing value (a one-token reply has no decode time) shows "-"
+    t = dict(RECORDED["fresh"][0]["timings"], generated=1, decode_s=None, decode_tok_s=None)
+    lines = stats_table(dict(timings=t), dict(prompt_tokens=31, completion_tokens=1), 100.2, 100.21, 100.0, 1)
+    assert lines[2].split()[-3:] == ["0.08", "-", "0.08"] and lines[3].split()[-3:] == ["373", "-", "386"], lines
+
+    # session_device.timings: mtp_tokens_per_pass from a verify turn's acceptance E only; metrics passes it on
+    sess = SimpleNamespace(info=dict(clock_hz=749e6, backend="stub"), capacity=44032, position=10334)
+    fake = SimpleNamespace(session=sess)
+    last = dict(n_prompt=1286, n_generated=3929, prefill_cycles=71_000_000, decode_cycles=1_398_000_000,
+                finish="eos")
+    plain = SessionDevice.timings(fake, last, 0.2, 2.0)
+    verify = SessionDevice.timings(fake, dict(last, acceptance=dict(hist=[1, 2, 3, 4], tokens_per_pass=[3, 2], E=2.667)),
+                                   0.2, 2.0)
+    assert "mtp_tokens_per_pass" not in plain and verify["mtp_tokens_per_pass"] == 2.667, verify
+    assert "mtp_tokens_per_pass" not in SessionDevice.timings(fake, dict(last, acceptance=None), 0.2, 2.0)
+    service = ChatService(None, fmt, device_kind="stub")
+    u = dict(prompt_tokens=6406, completion_tokens=3929, total_tokens=10335, prompt_tokens_details=dict(cached_tokens=5120))
+    m = service.metrics(dict(timing=dict(ttft_s=0.2, queue_s=0.0, total_s=2.0, decode_tok_s=2000.0), wafer=verify, usage=u))
+    assert m["timings"]["mtp_tokens_per_pass"] == 2.667 and m["timings"]["prompt_cached"] == 5120, m
+    m = service.metrics(dict(timing={}, wafer=plain, usage=u))
+    assert "mtp_tokens_per_pass" not in m["timings"], m
+    out["mtp_field"] = verify["mtp_tokens_per_pass"]
+    return out
+
+
+@check
+def client_stats_end_to_end(fmt, a):
+    """serve/client.py's Chat against a live server: the stub session (wafer numbers from the rc1 timing model)
+    for a fresh turn, a resident turn (cached tokens) and a /new turn, as the table and --compact; MockDevice
+    (no wafer numbers) for the host-clock fallback."""
+    from host.session import open_session
+    from serve.session_device import SessionDevice
+    script = ["Turn one from the client.", "Turn two, resident.", "/new", "A new conversation."]
+    out = {}
+    session = open_session("stub", reply=echo_reply(fmt.encode("<|im_start|>user\n"), fmt.eos_ids[0]), speed=0.0,
+                           load_s=0.0, eos_ids=fmt.eos_ids)
+    device = SessionDevice(session, heartbeat_s=0)
+    sched = Scheduler(device, fmt.detokenizer, eos_ids=fmt.eos_ids)
+    service = ChatService(sched, fmt, device_kind="stub")
+    server = make_server(service, "127.0.0.1", 0, quiet=True)
+    http_thread = threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True)
+    http_thread.start()
+    runner = threading.Thread(target=device.run, kwargs=dict(poll_s=0.02), daemon=True)   # the session's one thread
+    runner.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        text, md = chat_run(base, script)
+        tables = tables_of(text)
+        assert len(tables) == 3, text
+        for t in tables:
+            assert [l.split()[0] for l in t[:4]] == ["INPUT", "Tokens", "Inference", "Speed"], t
+            assert "clock" not in "".join(t[:4]), t              # the wafer's numbers, not a fallback
+            assert t[4].startswith("Round trip time: ") and t[-1].startswith("Context: "), t
+            assert len({len(l) for l in t[:4]}) == 1, t
+            assert not any(l.startswith("MTP:") for l in t), t   # the stub has no verify mode
+        assert "cached)" in tables[1][1] and "cached" not in tables[0][1] and "cached" not in tables[2][1], text
+        assert md.count("```") == 6 and "INPUT" in md, md
+        out["table_turn2"] = tables[1]
+        text, md = chat_run(base, script, compact=True)
+        lines = [l for l in text.splitlines() if l.startswith("[wafer")]
+        assert len(lines) == 3 and "resident" in lines[1] and "resident" not in lines[2] and not tables_of(text), text
+        assert md.count("`[wafer") == 3, md
+        out["compact_turn2"] = lines[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        sched.close()
+        device.close()
+        runner.join(timeout=10)
+        session.close()
+
+    dev = mock(fmt, slots=1)
+    sched = Scheduler(dev, fmt.detokenizer, eos_ids=fmt.eos_ids)
+    server = make_server(ChatService(sched, fmt, device_kind="mock"), "127.0.0.1", 0, quiet=True)
+    http_thread = threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True)
+    http_thread.start()
+    try:
+        text, _ = chat_run(f"http://127.0.0.1:{server.server_address[1]}", script[:2])
+        tables = tables_of(text)
+        assert len(tables) == 2 and all("Inference time (s, host clock)" in t[2] for t in tables), text
+        assert "cached)" in tables[1][1], text
+        out["host_clock_turn2"] = tables[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        sched.close()
+        dev.close()
+    return out
 
 
 # ---- real CPU reference (optional) ---------------------------------------------------------

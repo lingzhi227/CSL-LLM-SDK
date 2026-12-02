@@ -1,0 +1,135 @@
+// verdict.csl — the head corner's verdict in streamed MTP verify (docs/mtp.md §4.6, §7.5; WSE-3, SDK 2.10.1):
+// ref/verdict.py's Verdict in CSL. Library module: no fabric, no tasks. The corner (or a test harness,
+// csl/lmhead/verdict_test.csl) feeds it the events in arrival order and carries out the actions it writes.
+//
+// Tags: [slot:4 | pass:8 | draft:1 | spare:2 | p:17] (csl/lib/postag.csl).
+// Events
+//   start(n, x, limit)  decode starts after the prompt: x = x_{n+1} (already emitted), limit = the token budget
+//   draft(tag, d)       the MTP's argmax for the position tag.p of the current chain
+//   main(tag, t)        the main argmax of the token issued at position tag.p
+// Each returns the number of actions it wrote to act[3 i .. 3 i + 2] = [kind, tag, value]:
+//   ISSUE  the token `value` into region 0 at position tag.p (tag.draft 1: a draft)
+//   MTP    the MTP's next input: `value` with the head's normalized hidden of position tag.p - 1 (after d_K:
+//          the chain's fill step, its KV slot; an argmax beyond K is dropped)
+//   EMIT   a verified token (tag: its position)
+//   END    the pass `value` ends
+//   STOP   EOS emitted or the budget reached: nothing more is issued
+// Rules: a draft of the current pass enters at the next position while fewer than K are in; a main output of an
+// old pass (stale) is dropped; a main output at p is emitted, and the pass goes on only if p + 1 holds a draft
+// equal to it, else it ends at p and the next pass starts there with that token.
+//
+//   const vd = @import_module("verdict.csl", .{ .K = 3, .EOS_MAX = 4 });
+//   vd.set_eos(i, id); vd.n_eos = m;   na = vd.start(n, x, limit);   na = vd.main(tag, t);
+param K: u16;            // drafts per pass (k >= 1)
+param EOS_MAX: u16;      // EOS ids at most
+
+const P_MASK: u32 = 0x1FFFF;
+const DRAFT_BIT: u32 = 0x80000;          // bit 19
+const PASS_SHIFT: u32 = 20;
+const ISSUE: u32 = 1;
+const MTP: u32 = 2;
+const EMIT: u32 = 3;
+const END: u32 = 4;
+const STOP: u32 = 5;
+const MAX_ACT: u16 = 4;                  // per event: EMIT, END, ISSUE, MTP
+
+comptime {
+  @comptime_assert(K >= 1 and K <= 15 and EOS_MAX >= 1);
+}
+
+var act = @zeros([3 * MAX_ACT]u32);
+var n_act: u16 = 0;
+var eos = @zeros([EOS_MAX]u32);
+var n_eos: u16 = 0;
+
+var pass_id: u32 = 0;    // the current pass (8 bits)
+var n: u32 = 0;          // its last verified position
+var a: u16 = 0;          // drafts admitted in this pass
+var drafts = @zeros([K]u32);
+var emitted: u32 = 0;
+var limit: u32 = 0;
+var stopped: bool = false;
+
+fn set_eos(i: u16, id: u32) void {
+  eos[i] = id;
+}
+
+fn mk(p: u32, draft_: bool) u32 {
+  return (pass_id << PASS_SHIFT) | (if (draft_) DRAFT_BIT else 0) | p;
+}
+
+fn put(kind: u32, tg: u32, v: u32) void {
+  act[3 * n_act] = kind;
+  act[3 * n_act + 1] = tg;
+  act[3 * n_act + 2] = v;
+  n_act += 1;
+}
+
+fn is_eos(t: u32) bool {
+  var i: u16 = 0;
+  while (i < n_eos) : (i += 1) {
+    if (eos[i] == t) { return true; }
+  }
+  return false;
+}
+
+// a pass starts at n with x_{n+1}: issue it, start the MTP chain
+fn open(x: u32) void {
+  put(ISSUE, mk(n + 1, false), x);
+  put(MTP, mk(n + 2, true), x);
+}
+
+fn start(n0: u32, x: u32, budget: u32) u16 {
+  n_act = 0;
+  pass_id = 0;
+  n = n0;
+  a = 0;
+  emitted = 1;
+  limit = budget;
+  stopped = false;
+  if (is_eos(x) or budget <= 1) {
+    stopped = true;
+    put(STOP, 0, 0);
+    return n_act;
+  }
+  open(x);
+  return n_act;
+}
+
+fn draft(tg: u32, d: u32) u16 {
+  n_act = 0;
+  if (stopped or ((tg >> PASS_SHIFT) & 0xFF) != pass_id or (tg & P_MASK) != n + 2 + @as(u32, a) or a == K) {
+    return 0;                            // an old chain's, or beyond K: dropped
+  }
+  drafts[a] = d;
+  put(ISSUE, mk(n + 2 + @as(u32, a), true), d);
+  a += 1;
+  put(MTP, mk(n + 2 + @as(u32, a), true), d);                // the next depth (after d_K: the fill)
+  return n_act;
+}
+
+fn main(tg: u32, t: u32) u16 {
+  n_act = 0;
+  if (stopped or ((tg >> PASS_SHIFT) & 0xFF) != pass_id) {
+    return 0;                            // stale: a position after a rejected draft
+  }
+  const p = tg & P_MASK;
+  const j = p - (n + 1);                 // 0 .. a
+  put(EMIT, tg, t);
+  emitted += 1;
+  if (is_eos(t) or emitted >= limit) {
+    stopped = true;
+    put(END, 0, pass_id);
+    put(STOP, 0, 0);
+    return n_act;
+  }
+  if (j < @as(u32, a) and t == drafts[@as(u16, j)]) {
+    return n_act;                        // p + 1 holds the right token: the pass goes on
+  }
+  put(END, 0, pass_id);
+  pass_id = (pass_id + 1) & 0xFF;
+  n = p;
+  a = 0;
+  open(t);
+  return n_act;
+}

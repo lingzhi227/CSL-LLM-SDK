@@ -8,6 +8,18 @@ In short: the wafer's tokens agree with the reference at 98-100 % of the generat
 where they disagree in a way the gate counts is a near-tie of two or three candidates within one logit. That is the
 normal numeric variation between two correct implementations. One post-EOS position is not yet explained.
 
+**rc3** adds speculative decoding, which must not change any token. Two checks come with it: every token of a run
+with drafts must equal the plain greedy run's, and every draft the wafer issued is compared with a CPU reference of
+the MTP layer in the engine's order (`ref/mtp_engine.py`, `tools/mtp_draft_check.py`), which may differ only at a
+near-tie of the reference. The CPU-reference gate below applies to rc3's tokens as to rc2's. rc3's results (runs
+`int-run-001` and `int-run-002`): every generated token equals the build's without drafts on every input both ran;
+the gate passes the 5-turn chat (619 tokens) and four single prompts with no failure, and the 2,041-token answer of
+the long conversation with 2 near-tie failures, the same two as without drafts (at 40,494 the runner-up, 0.625
+below the top; at 42,034 the third, 0.125 below a two-way tie). Drafts: over the chat and the four single prompts, 1,041 of 1,095 equal a CPU reference of the MTP layer's, 44
+more are within 0.5 logits of its top and 10 differ by more, numerical differences at uncertain draft steps (a
+draft never changes the output). Details in
+[results](results.md). The results in sections 4 and 5 are rc2's.
+
 ## 1. The model's numerics on the wafer
 
 The checkpoint (`Qwen/Qwen3.8-27B-FP8`, revision `017b9c7a`) stores the linear layers' weights as FP8 E4M3 with one

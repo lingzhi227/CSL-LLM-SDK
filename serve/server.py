@@ -12,6 +12,12 @@ Endpoints (all need `Authorization: Bearer KEY` when an API key is set):
     POST /v1/responses          the Responses API on the same path (serve/responses.py)
     GET  /v1/models
     GET  /health                state (loading / ready / closing), hold time, scheduler and device counters
+    POST /v1/conversation/reset (an extension; no body needed) clear the conversation on the chip: the reset
+                                queues behind any reply running or queued, then the wafer's conversation is
+                                cleared (session.new_conversation; the weights stay loaded, the CS-3 stays held)
+                                and it answers {"object": "conversation.reset", "status": "cleared",
+                                "context": {used, max, left}, "waited_s", "server"}; 503 while loading or closing
+                                (code "loading" / "closing"), 500 "reset_failed" if the wafer cannot reset
 
 Greedy decoding only (the wafer's head is an argmax): temperature, top_p and the other sampling
 fields are accepted so stock clients work, and ignored; every response says so in "sampling":
@@ -20,8 +26,9 @@ fields are accepted so stock clients work, and ignored; every response says so i
 reload, prefill progress of a long prompt) come as SSE comments (": status ...", ": prefill a/b"),
 which OpenAI clients skip. The last chunk (the one with finish_reason), the usage chunk and a
 non-streamed completion carry two extensions:
-    "timings":  ttft_s / queue_s / total_s (host), and from the wafer's corner TSC (749 MHz):
-                prompt_positions, prefill_s, prefill_tok_s, generated, decode_s, decode_tok_s
+    "timings":  ttft_s / queue_s / total_s (host), prompt_cached, and from the wafer's corner TSC (749 MHz):
+                prompt_positions, prefill_s, prefill_tok_s, generated, decode_s, decode_tok_s; a verify
+                (MTP) turn adds mtp_tokens_per_pass (its acceptance E)
     "context":  used / max / left positions of the resident conversation
 and "server": the CS-3 hold time left.
 
@@ -293,6 +300,8 @@ class ChatService:
             timings.update(clock=f"{w['clock']} ({w['clock_hz'] / 1e6:.0f} MHz)", prompt_positions=w["prompt_positions"],
                            prefill_s=w["prefill_s"], prefill_tok_s=w["prefill_tok_s"], generated=w["generated"],
                            decode_s=w["decode_s"], decode_tok_s=w["decode_tok_s"], finish=w["finish"])
+            if w.get("mtp_tokens_per_pass") is not None:        # a verify (MTP) turn only
+                timings["mtp_tokens_per_pass"] = w["mtp_tokens_per_pass"]
             context = dict(used=w["context_used"], max=w["context_max"], left=w["context_left"])
         else:
             mx = self.scheduler.max_context
@@ -323,6 +332,26 @@ class ChatService:
         obj["choices"], obj["usage"] = [], info["usage"]
         obj.update(self.metrics(info))
         return obj
+
+    def reset(self):
+        """POST /v1/conversation/reset (module docstring)."""
+        self._available()
+        t0 = time.monotonic()
+        try:
+            r = self.scheduler.reset()
+        except RuntimeError as exc:
+            raise ApiError(500, str(exc), "server_error", "reset_failed")
+        if not r.wait(self.request_timeout):
+            raise ApiError(504, "the conversation reset timed out (a reply ahead of it is still running)",
+                           "timeout_error")
+        self.state.touch()
+        if r.error:
+            raise ApiError(500, f"the conversation could not be reset: {r.error}", "server_error", "reset_failed")
+        left = self.state.hold_left()
+        return dict(object="conversation.reset", status="cleared", context=r.result["context"],
+                    waited_s=round((r.t_start or t0) - t0, 3),
+                    server=dict(device=self.device_kind, idle_release_s=self.state.idle_release_s or None,
+                                hold_left_s=None if left is None else round(max(0.0, left))))
 
     def models(self):
         mx = self.scheduler.max_context if self.scheduler else self.state.info.get("capacity")
@@ -415,6 +444,24 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             return
         path = self.path.split("?", 1)[0].rstrip("/")
+        if path == "/v1/conversation/reset":
+            try:
+                if int(self.headers.get("Content-Length") or 0):
+                    self._body()                     # read and ignored: the reset has no fields
+                answer = self.service.reset()
+            except ApiError as exc:
+                answer = exc
+            except Exception as exc:                 # a bug: answer anyway
+                log(f"reset failed: {exc!r}")
+                answer = ApiError(500, f"internal error: {exc!r}", "server_error")
+            try:
+                if isinstance(answer, ApiError):
+                    self._error(answer)
+                else:
+                    self._json(200, answer)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True         # the client left (a second Ctrl-C): the reset ran anyway
+            return
         if path not in ("/v1/chat/completions", "/v1/responses"):
             self._error(ApiError(404, f"no route {self.path}", "not_found_error"))
             return
@@ -585,6 +632,8 @@ class Handler(BaseHTTPRequestHandler):
         if w.get("decode_tok_s"):
             wafer = (f", wafer {w['decode_tok_s']:.1f} tok/s decode, prefill {w['prompt_positions']} in "
                      f"{w['prefill_s'] or 0:.3f} s, context {w['context_used']}/{w['context_max']}")
+            if w.get("mtp_tokens_per_pass") is not None:
+                wafer += f", MTP E {w['mtp_tokens_per_pass']:.2f}"
         log(f"request {req.id}: {info['finish_reason']}, prompt {u['prompt_tokens']} "
             f"(cached {u['prompt_tokens_details']['cached_tokens']}), completion {u['completion_tokens']}, "
             f"ttft {t.get('ttft_s', float('nan')):.3f} s{wafer}")

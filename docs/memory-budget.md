@@ -1,5 +1,7 @@
 # Wafer memory budget (analysis)
 
+> **rc3.** This note was written for the previous release, rc2: where it says "the release", it means rc2, which did not have streamed MTP verify. rc3 builds it: see [architecture](architecture.md#11-the-mtp-region-and-its-lanes).
+
 **Status.** This is an analysis made before the release program was built: what the wafer's 43.42 GB can hold,
 which contexts fit, and which levers would raise them. Its numbers come from a budget model in the development tree
 (not in this release), with every constant labelled measured, plan, estimate or assumption; the speeds below are
