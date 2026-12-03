@@ -1,0 +1,107 @@
+// fill.csl — which page and slot a position has, and what a page holds (docs/design.md section 6). No fabric, no tasks.
+//
+// Full layers: positions fill segments one after the other. Segment s covers page rows r0 .. r1 - 1 (45 pages each) and
+// n slots per page, breadth first: position u of the segment is on page u mod N, slot u div N, N = 45 (r1 - r0).
+// Window layers: a ring of RING positions on the first page rows, position t on page t mod RING, slot 0; the WIN newest are visible. The
+// ring is longer than the window so that a few wrong positions (tokens fed on a guess) overwrite nothing that is needed again.
+//
+// State for one position t, moved on by next() and back by back(); set(t) starts anywhere (a test at a late position); save() and load()
+// keep one position to return to. set costs a few divisions by subtraction, once per start, never per step.
+param GW: u16;                     // pages per page row
+param WIN: u16;
+param RING: u16;                    // <= GW W_ROWS
+param W_ROWS: u16;                 // page rows of the ring
+param NSEG: u16;
+param seg_r0: [NSEG]u16;
+param seg_r1: [NSEG]u16;
+param seg_n: [NSEG]u16;            // slots per page of the segment
+
+var row: u16 = 0;                  // this PE's page: page row and column
+var col: u16 = 0;
+
+var t: u32 = 0;                    // the position
+var seg: u16 = 0;                  // its segment
+var um: u16 = 0;                   // page and slot of the position within the segment
+var ud: u16 = 0;
+var wm: u16 = 0;                   // t mod RING
+var active: u16 = 0;               // page rows in use by the full layers at t
+
+fn pages(s: u16) u16 { return GW * (seg_r1[s] - seg_r0[s]); }
+
+fn reach() void {                  // the farthest page row any position up to t is on
+  active = 0;
+  var s: u16 = 0;
+  while (s <= seg) : (s += 1) { if (seg_r1[s] > active) { active = seg_r1[s]; } }
+}
+
+fn set(p: u32) void {
+  t = p;
+  var rest = p;
+  seg = 0;
+  while (true) {
+    const size = @as(u32, pages(seg)) * @as(u32, seg_n[seg]);
+    if (rest < size or seg == NSEG - 1) { break; }
+    rest -= size;
+    seg += 1;
+  }
+  const n = @as(u32, pages(seg));
+  ud = 0;
+  while (rest >= n) { rest -= n; ud += 1; }
+  um = @as(u16, rest);
+  var w = p;
+  while (w >= @as(u32, RING)) { w -= @as(u32, RING); }
+  wm = @as(u16, w);
+  reach();
+}
+
+fn next() void {
+  t += 1;
+  um += 1;
+  if (um == pages(seg)) {
+    um = 0; ud += 1;
+    if (ud == seg_n[seg] and seg < NSEG - 1) { ud = 0; seg += 1; reach(); }
+  }
+  wm += 1;
+  if (wm == RING) { wm = 0; }
+}
+
+fn back() void {                   // the inverse of next()
+  t -= 1;
+  wm = if (wm == 0) RING - 1 else wm - 1;
+  if (um > 0) { um -= 1; return; }
+  if (ud == 0) { seg -= 1; ud = seg_n[seg]; reach(); }
+  ud -= 1;
+  um = pages(seg) - 1;
+}
+
+var s_t: u32 = 0;
+var s_v = @zeros([5]u16);
+fn save() void { s_t = t; s_v[0] = seg; s_v[1] = um; s_v[2] = ud; s_v[3] = wm; s_v[4] = active; }
+fn load() void { t = s_t; seg = s_v[0]; um = s_v[1]; ud = s_v[2]; wm = s_v[3]; active = s_v[4]; }
+
+// ---- this PE's page at position t (t included) ----
+fn my_page(s: u16) u16 { return GW * (row - seg_r0[s]) + col; }      // valid if the row is in the segment
+fn in_seg(s: u16) bool { return row >= seg_r0[s] and row < seg_r1[s]; }
+
+// filled slots of a layer of this kind; slots are used in order, so they are 0 .. filled - 1
+fn filled(full: bool) u16 {
+  if (!full) {
+    const me = GW * row + col;
+    if (me >= RING) { return 0; }
+    const age = if (me <= wm) wm - me else wm + RING - me;
+    return if (age < WIN and @as(u32, age) <= t) 1 else 0;
+  }
+  var n: u16 = 0;
+  var s: u16 = 0;
+  while (s < seg) : (s += 1) { if (in_seg(s)) { n += seg_n[s]; } }
+  if (in_seg(seg)) { n += ud; if (my_page(seg) <= um) { n += 1; } }
+  return n;
+}
+// does this page store position t, and where
+fn owns(full: bool) bool {
+  if (!full) { return GW * row + col == wm; }
+  return in_seg(seg) and my_page(seg) == um;
+}
+fn slot(full: bool) u16 { return if (full) filled(true) - 1 else 0; }
+// page rows that take part in a step
+fn rows(full: bool) u16 { return if (full) active else W_ROWS; }

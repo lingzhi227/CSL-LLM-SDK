@@ -1,0 +1,475 @@
+// Row end (row-end column XR, see gen/mlp.py): owns intermediate block p[32i .. 32i+32).
+//
+// Jobs j = b * P + p (block b, position p) are processed strictly in order; the work is
+// the same for every layer (the SiLU table and the quantizer do not depend on it):
+//   1. receive the job's 64 sums (32 gate, 32 up) of the row (ard: A.reduce root, no
+//      partial of its own); folded RMSNorm: also the job's factor r from the norm root
+//      (rmc: row-end column multicast) and sums *= r (64 f32 products)
+//   2. original BF16 boundaries: g = bf16(gate), u = bf16(up),
+//      p = bf16( bf16(silu(g)) * u ), and max |p|   (lookup table, lib/lut.csl silu_mul;
+//      the table is this PE's `weights`, host-loaded); the A receive is re-armed here.
+//      Split row end (link.split): values 0..15 are done here, values 16..31 by the
+//      helper PE one hop east (csl/mlp/rowhelp.csl), which gets [gate 16..31 | up 16..31]
+//      and returns its max |p| and, after the scale, its 8 packed words.
+//   3. 128-group FP8 scale over 4 row ends: max chain south (qk: position and colors
+//      from gen/mlp.py; on the CE, csl/lib/reduce_op.csl) of max(own, helper); the group's last row end multicasts the
+//      scale north to the others of the group and uses it itself; split: each row end
+//      forwards the scale to its helper
+//   4. quantize p (vector, exact: lib/fp8.csl) into one of two packet slots, multicast
+//      [scale, 16 f16 pairs] along the row (bmc: B.mcast root; sends in job order);
+//      split: packet words 1..8 from here, 9..16 from the helper
+// A job whose sums arrive while the previous job is still in steps 3-4 waits (p is
+// single-buffered); its data already sits in `sums`.
+// GDN layers (link.gdn, bit l of link.mask set; gen/mlp.py --gdn): steps 2-4 are replaced by
+// the GDN band role on the band column one hop east (csl/gdn/region_*.csl): the row end sends
+// its first link.n_fwd sums there and, for a v/z row (link.n_up = 9), receives [scale, 8 packed
+// words] back into the packet slot (words 9..16 zero: the out-projection takes 16 inputs per
+// row end); other rows send a zero packet (scale 1).
+// Attention layers (link.attn, bit l of link.amask set): the same with the attention band role on
+// the attention band column XA east of the GDN area (csl/attn/region_band.csl) over its own link
+// (queues oq_adown / iq_aup, colors c_adown / c_aup, routed through the GDN area): link.a_fwd = 32
+// sums down on the band rows of a KV group, link.a_up = 9 words back on its q and gate rows.
+// Rows with link.mlp_idle (rows beyond the last whole 128-group) send the zero packet in MLP
+// layers too.
+// Folded norm in a region with attention layers (link.share_up): the GDN and the attention band replies
+// share L.up's input queue, rebound to the block's reply color when the sums go down (it is empty then: the
+// previous reply has been taken); the freed queue receives r.
+// Chunked A side (CHUNKS > 1, gen/mlp.py --chunks, the D1 prototype; P = 1, MLP layers): the job's sums
+// arrive in CHUNKS chunks of CR = 64 / CHUNKS [gate CR/2 | up CR/2] (csl/mlp/cell.csl); each chunk is
+// SiLU*mul'ed as it lands (into p[q CR/2 ..]) while the next one is reduced, and step 3 starts after the
+// last one. The receive of chunk q + 1 is armed as chunk q lands (sums[q CR ..] are distinct buffers).
+// Collectives (csl/lib/collectives.csl), the quantization queues, microthreads and
+// task IDs (struct q), the helper link (struct link) and all colors come from gen/mlp.py.
+// Completion: after L * P jobs, unblock the cmd stream.
+param memcpy_params;
+param L: u16;          // layers = blocks per run
+param P: u16;          // positions per pass
+param NR: u16;         // regions in the program; R = this PE's (csl/lib/runctl.csl)
+param R: u16;
+param a_rd;            // A.reduce cfg / res (root)
+param a_rd_res;
+param b_mc;            // B.mcast cfg / res (root)
+param b_mc_res;
+param r_mc;            // folded RMSNorm: factor multicast cfg / res (receiver); inert otherwise
+param r_mc_res;
+param q;               // 128-group chain + scale: .iq_max .oq_max .iq_scale .oq_scale .ut_max .ut_scale .t_max .t_scale
+param qk;              // group role: .first .last .c_send .c_recv .c_scale (color IDs)
+param link;            // helper link: .split .gdn, and if either .c_down .c_up .oq_down .iq_up .ut_up .t_up;
+                       // gdn: .mask (GDN layers) .n_fwd .n_up .mlp_idle .attn; attn: .amask (attention
+                       // layers) .a_fwd .a_up .c_adown .c_aup .oq_adown .iq_aup (ut_up / t_up shared)
+param PROF_B0: u16 = 0;   // block profile (csl/lib/prof.csl, gen/mlp.py --profile): blocks
+param PROF_NB: u16 = 0;   // PROF_B0 .. + PROF_NB - 1 (0 = off: production)
+param DSR_DIET: bool = false;   // vector chains with explicit DSRs (gen/mlp.py --dsr-diet; docs/dataflow.md §10)
+param CHUNKS: u16 = 1;    // chunked A side (see the header; gen/mlp.py --chunks)
+param DBG: bool = false;  // gen/mlp.py --band-stress (tests only; docs/dataflow.md §11): x[0] (a dummy here) holds two
+                          // run-time delays in 16-cycle units, low half first, spun per mixer job: 0 before its sums
+                          // go down to the band (L.down), 1 after that, before its reply's receive is armed (L.up)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+var t_buf = @zeros([tsc.tsc_size_words]u16);
+fn now() u32 {
+  tsc.get_timestamp(&t_buf);
+  return @as(u32, t_buf[0]) | (@as(u32, t_buf[1]) << 16);
+}
+// DBG: spin delay field i of x[0] (see the DBG param; call sites are `if (DBG)`)
+fn dly(comptime i: u16) void {
+  const w = @bitcast(u32, x[0]);
+  const n: u32 = (if (i == 0) (w & 0xFFFF) else (w >> 16)) << 4;
+  const t0 = now();
+  while (now() - t0 < n) {}
+}
+const fp8 = @import_module("../lib/fp8.csl", .{ .max_n = 32 });
+
+const N: u16 = 32;                   // values of this row end's block
+const SPLIT: bool = link.split;
+const GDN: bool = link.gdn;
+const LINKED: bool = SPLIT or GDN;
+const GDN_MASK: u32 = if (GDN) @as(u32, link.mask) else 0;   // bit l: layer l is a GDN (mixer) layer
+const ATTN: bool = if (GDN) link.attn else false;
+const ATT_MASK: u32 = if (ATTN) @as(u32, link.amask) else 0;  // bit l: layer l is an attention layer
+fn mixer(l: u16) bool { return (((GDN_MASK | ATT_MASK) >> @as(u32, l)) & 1) == 1; }
+fn attention(l: u16) bool { return ((ATT_MASK >> @as(u32, l)) & 1) == 1; }
+// mixer layers have the real GDN / attention tile shapes: 32 A sums, a 9-word B packet
+fn a_len(l: u16) u16 { return if (mixer(l)) N else 2 * N; }
+fn b_len(l: u16) u16 { return if (mixer(l)) 1 + N / 4 else PKT; }
+// arm the A receive of job j + 1 (its layer: the next position, or the next layer's first)
+fn arm_next_sums() void {
+  if (job + 1 < JOBS) { ard.start_n(&sums, a_len(if (lp + 1 == P) lay + 1 else lay)); }
+}
+const NL: u16 = if (SPLIT) N / 2 else N;    // values done on this PE
+const PKT: u16 = 1 + N / 2;
+const JOBS: u16 = L * P;
+const FOLD: bool = r_mc.recv;
+const vm = @import_module("../../../../framework/csl/lib/vecmath.csl", .{ .N = N });
+const lut = @import_module("../lib/lut.csl", .{ .N = N, .LO = vm.SILU_LO_WIDE });   // the wide table
+const ard = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = a_rd, .res = a_rd_res });
+const bmc = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = b_mc, .res = b_mc_res });
+const rmc = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = r_mc, .res = r_mc_res });
+
+const first: bool = qk.first;
+const last: bool = qk.last;
+
+const q_scale_out = @get_output_queue(q.oq_scale);
+const q_scale_in = @get_input_queue(q.iq_scale);
+const q_down = @get_output_queue(if (LINKED) link.oq_down else 0);   // unused queue = 0, never touched
+const q_up = @get_input_queue(if (LINKED) link.iq_up else 0);
+const q_adown = @get_output_queue(if (ATTN) link.oq_adown else 0);  // attention link (unused: 0)
+const q_aup = @get_input_queue(if (ATTN) link.iq_aup else 0);
+const SHARE_UP: bool = ATTN and link.iq_aup == link.iq_up;   // folded norm: rebound per mixer block
+const tile_config = @import_module("<tile_config>");
+
+const t_row = @get_local_task_id(a_rd_res.done);
+const t_max = @get_local_task_id(q.t_max);
+const t_scale = @get_local_task_id(q.t_scale);
+const t_p_sent = @get_local_task_id(b_mc_res.done);
+const t_up = @get_local_task_id(if (LINKED) link.t_up else q.t_scale);
+
+var x = @zeros([1]f32); var weights = @zeros([2 * (vm.SILU_HI - vm.SILU_LO_WIDE)]u16);   // wide SiLU table (ref/silu_table.py LO_WIDE)
+var y = @zeros([P * 2 * N]f32);      // block 0's 64 f32 row sums per position (order check)
+// profile stamps of block b's job (P = 1) at stats[8 + PROF_K (b - PROF_B0) + k]: A sums in, step
+// start, MLP SiLU*mul done / mixer sums sent to the band, MLP quantize start / mixer band reply in,
+// B send started, B send done
+const PROF_K: u16 = 6;
+const PROF_IN: u16 = 0;
+const PROF_ST: u16 = 1;
+const PROF_MID: u16 = 2;
+const PROF_Q: u16 = 3;
+const PROF_S: u16 = 4;
+const PROF_SD: u16 = 5;
+var scales = @zeros([1]f32); var stats = @zeros([8 + PROF_K * PROF_NB]u32);
+const pf = @import_module("../../../../framework/csl/lib/prof.csl", .{ .B0 = PROF_B0, .NB = PROF_NB, .K = PROF_K, .AT = 8, .stats = &stats });
+var sums = @zeros([2 * N]f32);
+var gu = @zeros([2 * NL]f32);        // split: [gate 0..15 | up 0..15] of this PE
+var gu_hi = @zeros([N]f32);          // split: [gate 16..31 | up 16..31] for the helper
+var p = @zeros([N]f32);
+var packet = @zeros([2 * PKT]u32);   // packets of jobs j (slot j % 2)
+// the group max chain (gen/mlp.py EQ.chain: first row end out, middle in + out, last in) as a
+// one-element max reduce on the CE; its done task is got_max
+const eq_cfg = .{ .n = 1, .acc = false, .c_acc = 0, .fwd = !first, .c_fwd = qk.c_recv, .out = !last, .c_out = qk.c_send };
+const eq_res = .{ .iq_acc = 0, .iq_fwd = q.iq_max, .oq = q.oq_max, .ut = q.ut_max, .done = q.t_max, .step = 0 };
+const eqm = @import_module("../../../../framework/csl/lib/reduce_op.csl", .{ .cfg = eq_cfg, .res = eq_res });
+var eq_y = @zeros([1]f32);
+var scale_in = @zeros([1]f32);
+var rbuf = @zeros([1]u32);
+var up_word = @zeros([1]u32);        // split: the helper's max |p|
+var own_max: f32 = 0.0;
+
+var job: u16 = 0;          // job in (or next for) steps 1-4
+var lay: u16 = 0;          // its layer (job / P, counted)
+var lp: u16 = 0;           // its position
+var s_lay: u16 = 0;        // layer / position of the next packet to send
+var s_lp: u16 = 0;
+var busy: bool = false;    // a job is in steps 2-4
+var have_sums: bool = false;
+var have_r: bool = false;
+var lo_done: bool = false; // split: own half of step 2 done
+var up_state: u16 = 0;     // split: 0 waiting for the helper's max, 1 for its packed words
+var to_send: u16 = 0;      // packets quantized
+var sent: u16 = 0;         // packet sends completed
+var send_busy: bool = false;
+
+var x_ptr: [*]f32 = &x; var y_ptr: [*]f32 = &y; var w_ptr: [*]u16 = &weights;
+var s_ptr: [*]f32 = &scales; var st_ptr: [*]u32 = &stats;
+
+fn send_word(comptime oq: output_queue, value: f32) void {
+  const out = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = oq });
+  @mov32(out, @bitcast(u32, value));
+}
+
+// distinct microthreads for ops that can overlap (see head.csl); the collectives'
+// microthreads are in their res structs; gen/mlp.py allocates all
+const UT_SCALE = @get_ut_id(q.ut_scale);
+const UT_UP = @get_ut_id(if (LINKED) link.ut_up else q.ut_scale);
+
+fn arm_word(comptime iq: input_queue, dst: *[1]f32, comptime done: local_task_id, comptime ut: ut_id) void {
+  const mem = @get_dsd(mem1d_dsd, .{ .base_address = dst, .extent = 1 });
+  const in = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = iq });
+  @mov32(mem, in, .{ .async = true, .activate = done, .ut_id = ut });
+}
+
+fn rt(ptr: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = ptr, .extent = n }); }
+fn v(comptime a: [*]f32, comptime off: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, off);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[o + i] });
+}
+
+task got_row() void {
+  if (CHUNKS > 1) {
+    chunk_row();
+  } else {
+    pf.at(lay, PROF_IN);
+    have_sums = true;
+    try_start();
+  }
+}
+
+// ---------------- chunked A side (CHUNKS > 1) ----------------
+const CR: u16 = 2 * N / CHUNKS;      // sums per chunk: gate CR / 2 | up CR / 2
+const CN: u16 = N / CHUNKS;          // p values per chunk
+comptime { @comptime_assert(CHUNKS == 1 or ((CHUNKS == 2 or CHUNKS == 4) and P == 1 and !LINKED and !FOLD)); }
+var gu_c = @zeros([if (CHUNKS > 1) CR else 1]f32);   // the chunk being SiLU*mul'ed
+var p_c = @zeros([if (CHUNKS > 1) CN else 1]f32);
+var cq: u16 = 0;                     // chunks of the job landed
+fn chunk_row() void {
+  const q = cq;
+  if (q == 0) { stats[4] = now(); }
+  if (q + 1 < CHUNKS) { ard.start_n(@ptrcast([*]f32, &sums[(q + 1) * CR]), CR); }
+  if (job < P) {                     // block 0's row sums in [gate 32 | up 32] order (the order check)
+    @fmovs(rt(@ptrcast([*]f32, &y[job * 2 * N + q * CN]), CN), rt(@ptrcast([*]f32, &sums[q * CR]), CN));
+    @fmovs(rt(@ptrcast([*]f32, &y[job * 2 * N + N + q * CN]), CN), rt(@ptrcast([*]f32, &sums[q * CR + CN]), CN));
+  }
+  @fmovs(rt(&gu_c, CR), rt(@ptrcast([*]f32, &sums[q * CR]), CR));
+  const m = lut.silu_mul(&weights, &gu_c, &p_c, CN);
+  @fmovs(rt(@ptrcast([*]f32, &p[q * CN]), CN), rt(&p_c, CN));
+  if (q == 0 or m > own_max) { own_max = m; }
+  cq = q + 1;
+  if (cq == CHUNKS) {
+    cq = 0;
+    busy = true;
+    stats[5] = now();
+    if (job + 1 < JOBS) { ard.start_n(&sums, CR); }   // the next job's chunk 0 (chunk 0 is consumed)
+    start_chain();
+  }
+}
+
+task got_r() void {
+  have_r = true;
+  try_start();
+}
+
+// steps 1-2 of `job` once its inputs are in and the previous job has left steps 3-4
+fn try_start() void {
+  if (busy or !have_sums or (FOLD and !have_r) or to_send >= sent + 2) { return; }
+  busy = true;
+  have_sums = false;
+  pf.at(lay, PROF_ST);
+  if (job < P) { @fmovs(rt(@ptrcast([*]f32, &y[job * 2 * N]), 2 * N), rt(&sums, 2 * N)); }   // raw sums
+  if (FOLD) {
+    have_r = false;
+    @fmuls(v(&sums, 0, 2 * N), v(&sums, 0, 2 * N), @bitcast(f32, rbuf[0]));     // RMSNorm factor
+    if (job + 1 < JOBS) { rmc.arm(&rbuf); }
+  }
+  stats[4] = now();
+  if (GDN and mixer(lay)) {
+    if (ATTN) {
+      if (attention(lay)) { band_start(true); } else { band_start(false); }
+    } else {
+      band_start(false);
+    }
+  } else if (GDN and link.mlp_idle) {
+    arm_next_sums();
+    zero_packet();
+  } else if (SPLIT) {
+    // the helper's half first (sync: the scale follows on the same queue later)
+    @fmovs(v(&gu_hi, 0, NL), v(&sums, NL, NL));
+    @fmovs(v(&gu_hi, NL, NL), v(&sums, N + NL, NL));
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = N, .output_queue = q_down }), v(&gu_hi, 0, N));
+    @fmovs(v(&gu, 0, NL), v(&sums, 0, NL));
+    @fmovs(v(&gu, NL, NL), v(&sums, N, NL));
+    arm_next_sums();         // the next job's sums may land now
+    up_state = 0;
+    arm_word(q_up, @ptrcast(*[1]f32, &up_word), t_up, UT_UP);
+    own_max = lut.silu_mul(&weights, &gu, &p, NL);
+    lo_done = true;
+    stats[5] = now();
+    try_chain();
+  } else {
+    own_max = lut.silu_mul(&weights, &sums, &p, N);
+    stats[5] = now();
+    pf.at(lay, PROF_MID);
+    arm_next_sums();
+    start_chain();
+  }
+}
+
+// mixer layer: forward the role's sums to the band PE (GDN band, or the attention band if A); the
+// quantized out-projection input of the row ([scale, 8 packed words]) comes back
+fn band_start(comptime A: bool) void {
+  if (GDN) {
+    if (DBG) { dly(0); }
+    const n_fwd: u16 = if (A) link.a_fwd else link.n_fwd;
+    const n_up: u16 = if (A) link.a_up else link.n_up;
+    if (SHARE_UP) {                     // before the sums go down, so no reply can be on its way yet
+      tile_config.input_queue_config.encode_input_queue(link.iq_up, @as(i16, if (A) link.c_aup else link.c_up), false);
+    }
+    if (n_fwd > 0) {
+      @mov32(@get_dsd(fabout_dsd, .{ .extent = n_fwd, .output_queue = if (A) q_adown else q_down }), v(&sums, 0, n_fwd));
+    }
+    pf.at(lay, PROF_MID);
+    arm_next_sums();
+    if (DBG) { dly(1); }
+    if (n_up > 0) {
+      const base = (job & 1) * PKT;
+      for (@range(u16, PKT - n_up)) |k| { packet[base + n_up + k] = 0; }
+      const words = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &packet[base]), .extent = n_up });
+      const in = @get_dsd(fabin_dsd, .{ .extent = n_up, .input_queue = if (A) q_aup else q_up });
+      @mov32(words, in, .{ .async = true, .activate = t_up, .ut_id = UT_UP });
+    } else {
+      zero_packet();
+    }
+  }
+}
+
+// a packet of zeros (scale 1): rows without a value in this layer
+fn zero_packet() void {
+  const base = (job & 1) * PKT;
+  packet[base] = @bitcast(u32, @as(f32, 1.0));
+  for (@range(u16, PKT - 1)) |k| { packet[base + 1 + k] = 0; }
+  stats[5] = now();
+  stats[6] = now();
+  packet_done();
+}
+
+// split: the helper's max |p| (state 0) or its 8 packed words (state 1); GDN: the v/z packet
+task got_up() void {
+  if (!SPLIT) {
+    pf.at(lay, PROF_Q);
+    packet_done();
+  } else if (up_state == 0) {
+    const hm = @bitcast(f32, up_word[0]);
+    if (hm > own_max) { own_max = hm; }
+    up_state = 1;
+    try_chain();
+  } else {
+    packet_done();
+  }
+}
+
+fn try_chain() void {
+  if (lo_done and up_state == 1) {
+    lo_done = false;
+    start_chain();
+  }
+}
+
+fn start_chain() void {
+  if (!last) { arm_word(q_scale_in, &scale_in, t_scale, UT_SCALE); }
+  if (first and last) { finish_max(own_max); } else { eq_y[0] = own_max; eqm.start(&eq_y, true); }
+}
+
+// group's last row end: the FP8 scale, sent to the others of the group and used here
+fn finish_max(m: f32) void {
+  var maximum: f32 = 0.0000000001;
+  if (m > maximum) { maximum = m; }
+  scale_in[0] = maximum * 0.002232142857142857;
+  if (!first) { send_word(q_scale_out, scale_in[0]); }
+  quantize_and_send();
+}
+
+task got_max() void {                     // this row end's part of the max chain is done
+  if (last) { finish_max(eq_y[0]); }      // the group's last row end: eq_y = the group max
+}
+
+task got_scale() void {
+  quantize_and_send();
+}
+
+fn quantize_and_send() void {
+  pf.at(lay, PROF_Q);
+  stats[6] = now();
+  const slot = job & 1;
+  const s = scale_in[0];
+  packet[slot * PKT] = @bitcast(u32, s);
+  if (SPLIT) {
+    send_word(q_down, s);                              // the helper quantizes its half with it
+    // exact E4M3 codes of p / s as kernel f16 operands (lib/fp8.csl); words 1..8 here
+    fp8.quantize_f16(&p, NL, s, @ptrcast([*]f16, &packet[slot * PKT + 1]));
+    const words = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &packet[slot * PKT + 1 + NL / 2]),
+                                         .extent = NL / 2 });
+    const in = @get_dsd(fabin_dsd, .{ .extent = NL / 2, .input_queue = q_up });
+    @mov32(words, in, .{ .async = true, .activate = t_up, .ut_id = UT_UP });   // words 9..16
+  } else {
+    // exact E4M3 codes of p / s as kernel f16 operands (lib/fp8.csl), written in place
+    // as the packet payload: word q = elements 2q (low half) and 2q+1 (high half)
+    if (DSR_DIET) {                                   // the same codes, explicit DSRs (the scale is the group's)
+      fp8.quantize_f16_dsr(&p, N, s, @ptrcast([*]f16, &packet[slot * PKT + 1]));
+    } else {
+      fp8.quantize_f16(&p, N, s, @ptrcast([*]f16, &packet[slot * PKT + 1]));
+    }
+    packet_done();
+  }
+}
+
+fn packet_done() void {
+  to_send += 1;
+  issue_send();
+  stats[7] = now();
+  job += 1;
+  lp += 1;
+  if (lp == P) { lp = 0; lay += 1; }
+  busy = false;
+  if (job < JOBS) { try_start(); }
+}
+
+fn issue_send() void {
+  if (send_busy or sent >= to_send) { return; }
+  send_busy = true;
+  pf.at(s_lay, PROF_S);
+  bmc.send_n(@ptrcast([*]u32, &packet[(sent & 1) * PKT]), b_len(s_lay));
+}
+
+task p_sent() void {
+  pf.at(s_lay, PROF_SD);
+  send_busy = false;
+  sent += 1;
+  s_lp += 1;
+  if (s_lp == P) { s_lp = 0; s_lay += 1; }
+  issue_send();
+  if (sent == JOBS) {
+    finish();
+  } else {
+    try_start();
+  }
+}
+
+
+// Entry points (passes and launches: csl/lib/runctl.csl). f_init arms the first pass (tests:
+// a host barrier follows); each f_run is one pass. At the end of a pass the PE re-arms
+// itself for the next one (job counters reset, A.reduce root and the norm factor receive re-armed).
+const rc = @import_module("../../../../framework/csl/lib/runctl.csl", .{ .NR = NR, .R = R });
+var armed: bool = false;
+fn finish() void {
+  arm_all();
+  if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); }
+}
+fn arm_all() void {
+  job = 0; lay = 0; lp = 0; busy = false; have_sums = false; have_r = false; lo_done = false; up_state = 0;
+  to_send = 0; sent = 0; send_busy = false; s_lay = 0; s_lp = 0;
+  ard.start_n(&sums, if (CHUNKS > 1) CR else a_len(0));
+  if (FOLD) { rmc.arm(&rbuf); }
+}
+
+fn f_init() void {
+  if (!armed) { tsc.enable_tsc(); arm_all(); }
+  armed = true;
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void {
+  if (!rc.mine()) { sys_mod.unblock_cmd_stream(); return; }
+  if (!armed) { tsc.enable_tsc(); arm_all(); }
+  armed = true;
+  if (rc.run()) { sys_mod.unblock_cmd_stream(); }
+}
+
+comptime {
+  @bind_local_task(got_row, t_row);
+  @bind_local_task(got_max, t_max);
+  @bind_local_task(got_scale, t_scale);
+  @bind_local_task(p_sent, t_p_sent);
+  if (FOLD) { @bind_local_task(got_r, @get_local_task_id(r_mc_res.done)); }
+  if (LINKED) {
+    @bind_local_task(got_up, t_up);
+    @initialize_queue(q_down, .{ .color = @get_color(link.c_down) });
+    @initialize_queue(q_up, .{ .color = @get_color(link.c_up) });
+  }
+  if (ATTN) {
+    @initialize_queue(q_adown, .{ .color = @get_color(link.c_adown) });
+    if (!SHARE_UP) { @initialize_queue(q_aup, .{ .color = @get_color(link.c_aup) }); }
+  }
+  if (last and !first) { @initialize_queue(q_scale_out, .{ .color = @get_color(qk.c_scale) }); }
+  if (!last) { @initialize_queue(q_scale_in, .{ .color = @get_color(qk.c_scale) }); }
+  @export_symbol(x_ptr, "x"); @export_symbol(y_ptr, "y"); @export_symbol(w_ptr, "weights");
+  @export_symbol(s_ptr, "scales"); @export_symbol(st_ptr, "stats"); @export_symbol(f_init); @export_symbol(f_run);
+}

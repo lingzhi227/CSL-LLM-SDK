@@ -1,0 +1,138 @@
+// P2: cycles of scores = K q and acc = V^T p on one cache PE: D = 16 dims, NH = 8 heads, S slots (docs/design.md section 6).
+// today: slot-major K[j][i], for every slot 16 @fmachs over the 8 heads. Alternatives: dim-major K[i][j], vectors over the slots.
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const D: u16 = 16;
+const NH: u16 = 8;
+const S: u16 = 64;
+const DI: i16 = 16;
+const SI: i16 = 64;
+const HI: i16 = 8;
+
+var kv: [S * D]u16 align(16) = @zeros([S * D]u16);        // f16 bits; K[j][i] or, transposed by the host, K[i][j]
+var q: [NH * D]u16 align(16) = @zeros([NH * D]u16);        // q[i][h]
+var sc: [S * NH]f32 align(16) = @zeros([S * NH]f32);
+var acc: [D * NH]f32 align(16) = @zeros([D * NH]f32);
+var ps: [S * NH]f16 align(16) = @zeros([S * NH]f16);       // p[j][h] or p[h][j]
+var cycles = @zeros([24]u32);
+var kv_p: [*]u16 = &kv; var q_p: [*]u16 = &q; var out_p: [*]f32 = &sc; var cycles_p: [*]u32 = &cycles;
+
+var t_buf = @zeros([tsc.tsc_size_words]u16);
+fn now() u32 {
+  tsc.get_timestamp(&t_buf);
+  return @as(u32, t_buf[0]) | (@as(u32, t_buf[1]) << 16);
+}
+var n_t: u16 = 0;
+var last: u32 = 0;
+fn lap() void { const t = now(); cycles[n_t] = t - last; n_t += 1; last = now(); }
+
+const dd = @get_dsr(dsr_dest, 1);
+const d0 = @get_dsr(dsr_src0, 1);
+const d1 = @get_dsr(dsr_src1, 1);
+fn mac(x: f16) void { @fmachs(dd, d0, d1, x); }
+fn f32v(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn f16v(p: [*]f16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn kf() [*]f16 { return @ptrcast([*]f16, &kv); }
+fn qf() [*]f16 { return @ptrcast([*]f16, &q); }
+
+// 0: today's score loop
+fn score_today() void {
+  var sd = f32v(&sc, NH);
+  var kd = f16v(kf(), D);
+  for (@range(u16, S)) |_| {
+    @load_to_dsr(dd, sd, .{ .save_address = false });
+    @load_to_dsr(d0, sd, .{ .save_address = false });
+    @load_to_dsr(d1, f16v(qf(), NH), .{ .save_address = true });
+    @map(mac, kd);
+    sd = @increment_dsd_offset(sd, NH, f32);
+    kd = @increment_dsd_offset(kd, D, f16);
+  }
+}
+// 1: one vector of S per (h, i): S[h][j] += K[i][j] q[i][h]
+fn score_dim() void {
+  var sd = f32v(&sc, S);
+  for (@range(u16, NH)) |h| {
+    @load_to_dsr(dd, sd, .{ .save_address = false });
+    @load_to_dsr(d0, sd, .{ .save_address = false });
+    @load_to_dsr(d1, f16v(kf(), S), .{ .save_address = true });
+    @map(mac, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &q[h]), .extent = D, .stride = HI }));
+    sd = @increment_dsd_offset(sd, SI, f32);
+  }
+}
+// 2: the same on today's slot-major K (stride D) into slot-major scores (stride NH)
+fn score_strided() void {
+  for (@range(u16, NH)) |h| {
+    const sd = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &sc[h]), .extent = S, .stride = HI });
+    for (@range(u16, D)) |i| {
+      const qp = qf();
+      const x = qp[i * NH + h];
+      @fmachs(sd, sd, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &kv[i]), .extent = S, .stride = DI }), x);
+    }
+  }
+}
+// 3: today's value loop: acc[i][:] += V[j][i] p[j][:]
+fn value_today() void {
+  var pd = f16v(&ps, NH);
+  var vd = f16v(kf(), D);
+  for (@range(u16, S)) |_| {
+    @load_to_dsr(dd, f32v(&acc, NH), .{ .save_address = true });
+    @load_to_dsr(d0, f32v(&acc, NH), .{ .save_address = true });
+    @load_to_dsr(d1, pd, .{ .save_address = false });
+    @map(mac, vd);
+    pd = @increment_dsd_offset(pd, NH, f16);
+    vd = @increment_dsd_offset(vd, D, f16);
+  }
+}
+// 4: acc[h][:] += p[j][h] V[j][:], vectors of 16
+fn value_16() void {
+  var pd = f16v(&ps, NH);
+  var vd = f16v(kf(), D);
+  for (@range(u16, S)) |_| {
+    @load_to_dsr(dd, f32v(&acc, D), .{ .save_address = true });
+    @load_to_dsr(d0, f32v(&acc, D), .{ .save_address = true });
+    @load_to_dsr(d1, vd, .{ .save_address = false });
+    @map(mac, pd);
+    pd = @increment_dsd_offset(pd, NH, f16);
+    vd = @increment_dsd_offset(vd, D, f16);
+  }
+}
+// 5: acc[h][:] += p[h][j] V[j][:], per head one @map over all slots (no per-slot setup)
+fn value_16_heads() void {
+  for (@range(u16, NH)) |h| {
+    const a = f32v(@ptrcast([*]f32, &acc[h * D]), D);
+    @load_to_dsr(dd, a, .{ .save_address = false });
+    @load_to_dsr(d0, a, .{ .save_address = false });
+    @load_to_dsr(d1, f16v(kf(), D), .{ .save_address = true });
+    @map(mac, f16v(@ptrcast([*]f16, &ps[h * S]), S));
+  }
+}
+// single vectors: n elements contiguous, strided; f16 only
+fn one(comptime n: u16) void { @fmachs(f32v(&sc, n), f32v(&sc, n), f16v(kf(), n), @as(f16, 0.5)); }
+
+fn f_run() void {
+  tsc.enable_tsc();
+  n_t = 0;
+  last = now();
+  lap();                              // 0: overhead of a lap
+  score_today(); lap();               // 1
+  score_dim(); lap();                 // 2
+  score_strided(); lap();             // 3
+  value_today(); lap();               // 4
+  value_16(); lap();                  // 5
+  value_16_heads(); lap();            // 6
+  one(8); lap();                      // 7
+  one(16); lap();                     // 8
+  one(64); lap();                     // 9
+  one(128); lap();                    // 10
+  @fmachs(f32v(&sc, 64), f32v(&sc, 64), @get_dsd(mem1d_dsd, .{ .base_address = kf(), .extent = 64, .stride = DI }), @as(f16, 0.5)); lap();   // 11: strided source
+  @fmach(f16v(&ps, 128), f16v(&ps, 128), f16v(kf(), 128), @as(f16, 0.5)); lap();                                                                // 12: all f16
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(kv_p, "kv");
+  @export_symbol(q_p, "q");
+  @export_symbol(out_p, "out");
+  @export_symbol(cycles_p, "cycles");
+  @export_symbol(f_run);
+}

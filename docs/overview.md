@@ -1,81 +1,67 @@
-# Overview: Qwen3.8-27B-FP8 on one Cerebras CS-3 (release rc3)
+# How the SDK is organized
 
-This repository is an inference engine for **Qwen3.8-27B-FP8**, written by hand in CSL, that runs the whole model
-on **one WSE-3 wafer** of a Cerebras CS-3 at ALCF: all 64 decoder layers (48 Gated DeltaNet and 16 full-attention
-layers) with their FP8 weights, the final norm, the vocabulary head (248,320 x 5,120) with a greedy argmax, the
-token embedding table, and the checkpoint's MTP layer, which drafts tokens for speculative decoding.
+CSL-LLM-SDK is a way to write LLM inference for the Cerebras WSE-3 in CSL, and two models written that way. It is not a compiler: every model has its own
+PE programs and its own layout on the wafer. What the models share is the material underneath them and the way they are built and proven.
 
-The token loop is closed on the wafer. The host writes a turn's prompt once and launches the program once; the
-wafer feeds every token it makes back into its own embedding table, verifies 3 drafts per pass, and the host only
-reads the tokens from a log. The KV cache is paged and stored in FP8, with room for **44,352 positions** per
-conversation. Around the engine there is a small service: a multi-turn session that stays on the wafer between
-turns, a new conversation reset on the chip, an OpenAI-compatible HTTP server with SSE streaming, terminal chat
-clients for the ALCF user node and for a Mac, and a launcher that releases the CS-3 after 30 minutes without use.
+## From a checkpoint to a chat
 
-It is a research prototype: greedy decoding only, one conversation at a time, text only, no tool calls.
+```
+ checkpoint (unchanged weights)
+      |                                   models/<model>/gen      Python, no SDK needed: places the model on the wafer, gives every PE its role,
+      |                                                           allocates colors, queues, microthreads; writes layout.csl and plan.json
+      |                                   models/<model>/csl      the PE programs, one per role; shared modules from framework/csl/lib
+      |                                   framework/tools         link check without a full compile, route checks, program identity
+      v
+ cluster compile (once) ---> artifact
+      |                                   models/<model>/ref      numpy models of the PE programs in the same order of operations (bit for bit),
+      |                                                           and a CPU reference of the model itself
+      v                                   models/<model>/tests    simulator tests against ref/, CS-3 runs, the token gate
+ models/<model>/host: reads plan.json, uploads the weights, starts turns, reads tokens
+      |
+      v
+ service: OpenAI-compatible API on the cluster's user node, one conversation resident on the wafer, terminal chat, released after 30 minutes without use
+```
 
-* What it does and how to use it: the [README](../README.md) and [running on ALCF](running-on-alcf.md), with the
-  known limits in its section 8.
-* Speed, start-up and the service as measured: [results](results.md).
-* Quality: [numerics and quality](numerics-and-quality.md).
-* How it works: [architecture](architecture.md).
+Everything that happens once per token happens on the wafer: embedding, layers, KV cache, vocabulary head, the choice of the next token and its way back to the
+first layer. The host does what happens once per request.
 
-The previous release, rc2 (18,496 positions, no speculative decoding), is this repository's first commit.
+## `framework/`: what does not depend on the model
 
-## Documentation
+| | | used by |
+|---|---|---|
+| `csl/lib/collectives.csl` | multicast, chain and two-level tree reductions along a line of PEs, with run-time lengths | both models, every block |
+| `csl/lib/reduce_op.csl` | reductions with a sum or a maximum chosen per call | both |
+| `csl/lib/runctl.csl` | launches and passes | both |
+| `csl/lib/vecmath.csl`, `prof.csl` | vector math, stage time stamps | Qwen3.8 |
+| `csl/lib/rope_math.csl` | rotary angles at a position, f32 | GPT-OSS |
+| `gen/collectives.py` | the color registry, line collectives with their routes, and a cost model fitted to CS-3 measurements | both |
+| `gen/emit.py` | layout text of O(width + height), a route map that traces a stream through every router and rejects a PE that uses a color twice | GPT-OSS |
+| `tools/mini_link.py` | links one PE of every program class in minutes and reports the stack room: what a full compile would find at its end | both |
+| `tools/elf_model.py`, `route_check.py`, `sram_classes.py`, `elf_inventory.py` | number of PE programs before compiling; routes of a layout; memory per program | both |
+| `tools/compile_key.py`, `compile.py` | a program's identity; its compile on the cluster from a checkout | both |
+| `tools/compare_artifacts.py` | whether two compiled programs load the same bytes into every PE | both |
+| `tools/alcf_job.py` | jobs on ALCF's CS-3 cluster from a development machine: compile with an artifact cache, run, watchdog, fetch; simulations | both |
+| `serve/bpe.py` | a checkpoint's `tokenizer.json` in plain Python (the cluster's user node has no `tokenizers`) | GPT-OSS |
+| `serve/session.py`, `server.py`, `client.py` | the resident conversation, the OpenAI-compatible server, the terminal client | GPT-OSS |
+| `serve/cs3-tunnel` | the SSH port forward from a laptop | both |
 
-Start with these:
+Qwen3.8 has its own service in `models/qwen38/serve`, written and accepted before the framework's. Both are kept as they were tested; one service for all models
+is on the [roadmap](roadmap.md).
 
-| Document | What it covers |
+## `models/<model>/`
+
+| Directory | Holds |
 |---|---|
-| [architecture](architecture.md) | the wafer map, a region's 16 layers, hand-offs, the vocabulary head, the embedding table, the closed token loop, the paged FP8 KV cache, the conversation reset, the host side |
-| [numerics and quality](numerics-and-quality.md) | where the numerics differ from the official model, the FP8 KV cache, the CPU-reference gate and its results, the open post-EOS item |
-| [results](results.md) | speed against context, start-up, sessions and the service, the gates |
-| [running on ALCF](running-on-alcf.md) | the packaged release, the launcher, the Mac scripts, the API, the hold policy, limits |
-| [developer guide](developer-guide.md) | the source map, generating, link-checking, compiling and running the program, the tests, compile-cost lessons |
-| [future work](future-work.md) | the ~44K-position build, speculative decoding with the MTP layer, dataflow speed, serving |
-| [evidence](../evidence/README.md) | the CS-3 run records and gate results behind the numbers |
+| `program.json` | the model's program: how to generate it, its compile flags, and its recorded identity (`framework/tools/compile_key.py models/<model>` checks it) |
+| `csl/`, `gen/`, `host/`, `ref/`, `serve/`, `tests/`, `tools/` | as above |
+| `docs/`, `evidence/` | design, results, how to run it; records of the CS-3 runs and the gate |
 
-**Design notes.** The source comments cite these notes by name and section (`docs/lmhead.md §7`). They are the
-development notes, edited for outside readers; they go deeper than the documents above and record how each part
-was measured and verified.
+Generated programs (`hw/`, `models/qwen38/debug/`), compiled artifacts (`artifacts/`), weights and the Cerebras SDK are not in the repository.
 
-| Note | Topic |
-|---|---|
-| [region](region.md), [layer-plan](layer-plan.md) | one region's 16 layers: roles, the two phase orientations, how every block maps onto it |
-| [collectives](collectives.md) | multicasts, chain and tree reductions, the color registry, the cost model |
-| [fp8-quantizer](fp8-quantizer.md) | the FP8 activation quantizer and the weight decode |
-| [gdn-band](gdn-band.md), [gdn-state](gdn-state.md) | the Gated DeltaNet band and state PEs |
-| [attn-band](attn-band.md), [attn-core](attn-core.md), [kv-pages](kv-pages.md) | the attention band, the attention kernels, the paged FP8 KV cache |
-| [region-handoff](region-handoff.md) | the hand-off of h between regions and to the head |
-| [lmhead](lmhead.md) | the vocabulary head, the closed token loop and its CS-3 runs |
-| [embedding](embedding.md) | the on-wafer embedding table and its packing |
-| [host](host.md), [emulator](emulator.md) | the host device contract, the engine emulator, the gate |
-| [session](session.md), [serve](serve.md), [serving](serving.md) | the resident session, the HTTP service, the host-wafer protocol |
-| [debugging](debugging.md) | diagnosing simulator stalls and wrong values with the SDK tools |
-| [context-max](context-max.md), [memory-budget](memory-budget.md), [floorplan](floorplan.md) | memcpy-free cells (used by the release), the memory budget and the larger-context floorplans (not built into the release) |
-| [mtp](mtp.md), [speed-path](speed-path.md) | speculative decoding with the MTP layer and the speed plan (future work; the position tag the release uses is described in mtp.md §7.3-7.4) |
+## How a result is proven
 
-## Layout of the repository
-
-| Path | Contents |
-|---|---|
-| `csl/` | the device programs (PE code) that the release program compiles, and nothing else: `mlp/` the region's heads, cells and row ends; `gdn/` the Gated DeltaNet band and state PEs; `attn/` the attention band and the paged KV cache; `lmhead/` the vocabulary head and the loop corner; `mtp/` the MTP region's cells, loaders and row ends; `lib/` shared modules (FP8, vector math, collectives, run control, hand-off, the embedding holders and decoder) |
-| `gen/` | Python generators: geometry, colors, routes and parameters of every program, emitted as a CSL layout plus a `plan.json` (no SDK needed) |
-| `host/` | the host side: checkpoint reader, weight packing and uploads, the wafer device, the closed-loop protocol, the resident session, the emulator and the CPU-reference device |
-| `ref/` | numpy references of the device programs in the engine's exact operation order (bit-exact models) |
-| `serve/` | the OpenAI-compatible server, the scheduler, the tokenizer, the terminal client, the launcher (`serve/bin/qwen38`) and the Mac scripts (`serve/mac/`) |
-| `tests/` | tests without hardware (session, serving, service, tokenizer, dry load), the region simulator test, the CS-3 session test and the CPU-reference gate |
-| `tools/` | the release build and its checks (`build_rc3.sh`), the compile from a checkout, the link check, the ALCF job tool (compile, run, artifact cache) and the release packager |
-| `evidence/` | the CS-3 run records, the gate results and the demo transcript of this release |
-| `docs/` | the documentation and the design notes (above) |
-
-## What is and is not published
-
-The source here is the code of the release `rc3` with comments edited for outside readers. The CSL programs are
-byte-identical to the ones the release's artifact was compiled from; `SOURCE_EXPORT.json` lists every file with
-its source path, both hashes and what changed. Model weights, the tokenizer files, compiled artifacts, ELF files
-and the Cerebras SDK are not included. The checkpoint is Hugging Face `Qwen/Qwen3.8-27B-FP8` at revision
-`017b9c7af6b5689d5dd426a76e0bc077eb5ca20a`, under its publisher's license. The code is under the
-[MIT license](../LICENSE). The CPU reference that the quality gate uses is published separately in
-[`models/qwen38-singlewse/reference`](https://github.com/lingzhi227/csl-llm-sdk/tree/main/models/qwen38-singlewse/reference) of the csl-llm-sdk repository.
+1. **Every PE program has a numpy twin** that does the same operations in the same order. The simulator, and on the CS-3 a whole region, must agree with it bit for bit.
+2. **The twin is compared with the model.** A CPU reference runs the checkpoint; experiments show how far the wafer's arithmetic is from it before any kernel is written.
+3. **The gate judges the wafer's own tokens.** The reference reads the prompt and what the wafer wrote; at every step the wafer's token must be the reference's first
+   choice, or a near-tie (its second choice, at most 0.5 logits below). The rule and the counts are in each model's results.
+4. **A program has an identity.** A layout and its sources hash to a key, so a claim is always about one exact program.

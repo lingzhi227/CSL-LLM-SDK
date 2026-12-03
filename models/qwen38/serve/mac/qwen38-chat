@@ -1,0 +1,55 @@
+#!/bin/sh
+# qwen38-chat [client options]: chat from your Mac with the Qwen3.8 service on the CS-3.
+#
+# It opens a tunnel to the service over the ALCF session (`sh ~/bin/alcf-session.sh start`), fetches the API key and
+# the release's client, and starts a new conversation: type right away. Ctrl-C (during a reply or at the prompt),
+# /quit or Ctrl-D ends the chat: the reply finishes (in MTP mode to its token limit), then the conversation is
+# cleared on the chip, and the tunnel closes. The service keeps running with the weights loaded until qwen38-stop or 30 min without use; the
+# next qwen38-chat starts a fresh conversation. A second Ctrl-C while the chat ends exits at once (the next
+# qwen38-chat clears the conversation when it starts).
+# Client options, e.g. --max-tokens 4000, --think, --system "...", --transcript chat.md (all: --help of client.py).
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/qwen38-env.sh"
+case "${1:-}" in -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;; esac
+need_session
+[ -n "$QWEN38_SSH_SOCKET" ] && [ -n "$GATEWAY_LOGIN" ] || { echo "qwen38-chat: no ControlMaster socket (QWEN38_SSH_SOCKET)" >&2; exit 2; }
+
+st=$(on_node "$QWEN38_REL/bin/qwen38 status --json" 2>/dev/null || echo '{}')
+line=$(printf '%s' "$st" | $HELPER phase) && rc=0 || rc=$?
+case $rc in
+    0) ;;
+    3) echo "The service is still loading ($line). qwen38-start shows its progress; chat when it is ready." >&2
+       exit 1 ;;
+    5) echo "$line" >&2                 # released after 30 min without use: the plain message
+       exit 1 ;;
+    *) echo "The service is not running ($line). Run qwen38-start to load it." >&2
+       exit 1 ;;
+esac
+port=$(printf '%s' "$st" | $HELPER port)
+
+W=$(mktemp -d "${TMPDIR:-/tmp}/qwen38-chat.XXXXXX")
+chmod 700 "$W"
+T=""
+cleanup() {
+    [ -n "$T" ] && { kill "$T" 2>/dev/null || true; wait "$T" 2>/dev/null || true; }
+    rm -rf "$W"
+    echo "Tunnel closed. The service stays up until qwen38-stop or 30 min without use."
+}
+trap cleanup EXIT
+trap 'exit 143' TERM HUP
+trap ':' INT                    # Ctrl-C belongs to the client (it ends the chat); the shell waits for it to exit,
+                                # then the EXIT trap closes the tunnel
+
+(umask 077; on_node "cat ~/.qwen38/api_key" > "$W/key")
+on_node "cat $QWEN38_REL/client.py" > "$W/client.py"
+# the tunnel ignores Ctrl-C (it would close it in the middle of the chat); the cleanup stops it with TERM
+(trap '' INT; exec env CS3_SSH_SOCKET="$QWEN38_SSH_SOCKET" CS3_GATEWAY="${GATEWAY_LOGIN#*@}" \
+    sh "$HERE/cs3-tunnel" "$port" "${GATEWAY_LOGIN%%@*}") > "$W/tunnel.log" 2>&1 < /dev/null &
+T=$!
+if ! $HELPER wait-local "$port" "$W/key" 30; then
+    echo "qwen38-chat: the tunnel to port $port did not come up:" >&2
+    sed 's/^/  /' "$W/tunnel.log" >&2
+    exit 1
+fi
+python3 "$W/client.py" --url "http://127.0.0.1:$port" --api-key-file "$W/key" "$@"

@@ -1,0 +1,4 @@
+// none.csl — stands in for a module a program variant does not use (same entry points, no code, no resources).
+param cfg;
+param res;
+fn start(y: [*]f32, op_max: bool) void {}

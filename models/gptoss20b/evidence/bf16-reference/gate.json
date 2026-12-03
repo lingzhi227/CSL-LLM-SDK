@@ -1,0 +1,375 @@
+{
+ "chat_lisbon": {
+  "tokens": 500,
+  "equal": 494,
+  "ties": 5,
+  "fails": 1,
+  "close_calls": 74,
+  "differences": [
+   {
+    "step": 15,
+    "wafer": 966,
+    "golden": 21126,
+    "below": 0.0674,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 57,
+    "wafer": 1604,
+    "golden": 18338,
+    "below": 0.1143,
+    "runner_up": false,
+    "ok": false
+   },
+   {
+    "step": 209,
+    "wafer": 8309,
+    "golden": 8655,
+    "below": 0.0977,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 264,
+    "wafer": 355,
+    "golden": 12578,
+    "below": 0.1161,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 348,
+    "wafer": 15430,
+    "golden": 63773,
+    "below": 0.1417,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 411,
+    "wafer": 41168,
+    "golden": 168694,
+    "below": 0.0381,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ },
+ "chinese_history": {
+  "tokens": 483,
+  "equal": 476,
+  "ties": 7,
+  "fails": 0,
+  "close_calls": 58,
+  "differences": [
+   {
+    "step": 37,
+    "wafer": 11372,
+    "golden": 32890,
+    "below": 0.0171,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 211,
+    "wafer": 2070,
+    "golden": 23985,
+    "below": 0.1551,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 267,
+    "wafer": 4628,
+    "golden": 51746,
+    "below": 0.0931,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 365,
+    "wafer": 1616,
+    "golden": 10130,
+    "below": 0.0298,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 378,
+    "wafer": 156024,
+    "golden": 27709,
+    "below": 0.0341,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 413,
+    "wafer": 37447,
+    "golden": 107135,
+    "below": 0.1053,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 480,
+    "wafer": 28407,
+    "golden": 103441,
+    "below": 0.0193,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ },
+ "code_lru": {
+  "tokens": 1200,
+  "equal": 1192,
+  "ties": 7,
+  "fails": 1,
+  "close_calls": 86,
+  "differences": [
+   {
+    "step": 49,
+    "wafer": 10691,
+    "golden": 199182,
+    "below": 0.0268,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 53,
+    "wafer": 2973,
+    "golden": 3490,
+    "below": 0.0546,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 104,
+    "wafer": 13847,
+    "golden": 11,
+    "below": 0.3596,
+    "runner_up": false,
+    "ok": false
+   },
+   {
+    "step": 235,
+    "wafer": 15907,
+    "golden": 4730,
+    "below": 0.0429,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 281,
+    "wafer": 451,
+    "golden": 2655,
+    "below": 0.0129,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 699,
+    "wafer": 11956,
+    "golden": 35118,
+    "below": 0.1041,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 1031,
+    "wafer": 656,
+    "golden": 50005,
+    "below": 0.0483,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 1034,
+    "wafer": 16,
+    "golden": 31639,
+    "below": 0.1172,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ },
+ "json_tool": {
+  "tokens": 241,
+  "equal": 238,
+  "ties": 3,
+  "fails": 0,
+  "close_calls": 15,
+  "differences": [
+   {
+    "step": 3,
+    "wafer": 2167,
+    "golden": 976,
+    "below": 0.0527,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 35,
+    "wafer": 13,
+    "golden": 30,
+    "below": 0.0608,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 44,
+    "wafer": 4824,
+    "golden": 11540,
+    "below": 0.0502,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ },
+ "math_trains": {
+  "tokens": 1200,
+  "equal": 1183,
+  "ties": 16,
+  "fails": 1,
+  "close_calls": 172,
+  "differences": [
+   {
+    "step": 50,
+    "wafer": 1416,
+    "golden": 3253,
+    "below": 0.0826,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 99,
+    "wafer": 41021,
+    "golden": 50557,
+    "below": 0.2268,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 186,
+    "wafer": 9979,
+    "golden": 15256,
+    "below": 0.0075,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 199,
+    "wafer": 623,
+    "golden": 34679,
+    "below": 0.0632,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 273,
+    "wafer": 5299,
+    "golden": 8923,
+    "below": 0.0542,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 378,
+    "wafer": 656,
+    "golden": 1261,
+    "below": 0.0466,
+    "runner_up": false,
+    "ok": false
+   },
+   {
+    "step": 392,
+    "wafer": 382,
+    "golden": 1481,
+    "below": 0.0811,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 403,
+    "wafer": 623,
+    "golden": 3072,
+    "below": 0.0273,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 431,
+    "wafer": 9324,
+    "golden": 1058,
+    "below": 0.0929,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 613,
+    "wafer": 13,
+    "golden": 540,
+    "below": 0.0428,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 755,
+    "wafer": 623,
+    "golden": 2632,
+    "below": 0.0098,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 765,
+    "wafer": 1225,
+    "golden": 34679,
+    "below": 0.0685,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 799,
+    "wafer": 13,
+    "golden": 30,
+    "below": 0.024,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 925,
+    "wafer": 290,
+    "golden": 581,
+    "below": 0.0216,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 1046,
+    "wafer": 1217,
+    "golden": 1309,
+    "below": 0.0335,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 1089,
+    "wafer": 290,
+    "golden": 1058,
+    "below": 0.1121,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 1120,
+    "wafer": 13,
+    "golden": 364,
+    "below": 0.0236,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ }
+}

@@ -1,0 +1,15 @@
+#!/bin/sh
+# csl-llm: the supported models' services under one name (each model keeps its own launcher).
+#
+#   csl-llm models                                  the supported models
+#   csl-llm gptoss20b start|status|chat|stop|...    models/gptoss20b/serve/bin/gptoss; settings in serve.env beside this repository's README
+#   csl-llm qwen38 start|status|chat|stop|...       bin/qwen38 of the release directory $QWEN38_HOME (models/qwen38/docs/running-on-alcf.md, section 1)
+set -eu
+root=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+m=${1:-help}; [ $# -gt 0 ] && shift
+case $m in
+  models) for p in "$root"/models/*/program.json; do printf '%-12s %s\n' "$(basename "$(dirname "$p")")" "$(sed -n 's/^ *"name": "\(.*\)",$/\1/p' "$p")"; done ;;
+  gptoss20b) exec sh "$root/models/gptoss20b/serve/bin/gptoss" "$@" ;;
+  qwen38) exec sh "${QWEN38_HOME:?set it to your release directory (models/qwen38/docs/running-on-alcf.md, section 1)}/bin/qwen38" "$@" ;;
+  *) sed -n 2,6p "$0" | sed 's/^# \{0,1\}//' ;;
+esac

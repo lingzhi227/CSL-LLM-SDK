@@ -1,0 +1,116 @@
+{
+ "request 1": {
+  "tokens": 59,
+  "equal": 59,
+  "ties": 0,
+  "fails": 0,
+  "close_calls": 6,
+  "differences": []
+ },
+ "request 2": {
+  "tokens": 348,
+  "equal": 348,
+  "ties": 0,
+  "fails": 0,
+  "close_calls": 19,
+  "differences": []
+ },
+ "request 3": {
+  "tokens": 347,
+  "equal": 347,
+  "ties": 0,
+  "fails": 0,
+  "close_calls": 39,
+  "differences": []
+ },
+ "request 4": {
+  "tokens": 249,
+  "equal": 249,
+  "ties": 0,
+  "fails": 0,
+  "close_calls": 28,
+  "differences": []
+ },
+ "request 5": {
+  "tokens": 107,
+  "equal": 107,
+  "ties": 0,
+  "fails": 0,
+  "close_calls": 7,
+  "differences": []
+ },
+ "request 6": {
+  "tokens": 260,
+  "equal": 258,
+  "ties": 2,
+  "fails": 0,
+  "close_calls": 22,
+  "differences": [
+   {
+    "step": 163,
+    "wafer": 4066,
+    "golden": 1843,
+    "below": 0.0589,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 241,
+    "wafer": 1617,
+    "golden": 480,
+    "below": 0.0315,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ },
+ "request 7": {
+  "tokens": 38,
+  "equal": 38,
+  "ties": 0,
+  "fails": 0,
+  "close_calls": 3,
+  "differences": []
+ },
+ "request 8": {
+  "tokens": 93,
+  "equal": 93,
+  "ties": 0,
+  "fails": 0,
+  "close_calls": 9,
+  "differences": []
+ },
+ "request 9": {
+  "tokens": 31,
+  "equal": 31,
+  "ties": 0,
+  "fails": 0,
+  "close_calls": 0,
+  "differences": []
+ },
+ "request 10": {
+  "tokens": 38,
+  "equal": 38,
+  "ties": 0,
+  "fails": 0,
+  "close_calls": 2,
+  "differences": []
+ },
+ "request 11": {
+  "tokens": 6000,
+  "equal": 5999,
+  "ties": 1,
+  "fails": 0,
+  "close_calls": 78,
+  "differences": [
+   {
+    "step": 411,
+    "wafer": 2054,
+    "golden": 7,
+    "below": 0.1566,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ }
+}

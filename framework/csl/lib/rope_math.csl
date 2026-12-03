@@ -1,0 +1,104 @@
+// rope_math.csl — cos and sin of N rotary angles at a position (WSE-3, SDK 2.10.1). Synchronous f32 vector ops on the
+// caller's thread; no fabric, tasks or queues. The model's ref/rope.py reproduces every op.
+//
+//   theta = inv t;  k = rne(theta 2/pi) (magic add and subtract);  r = theta - k P1 - k P2 - k P3 - k P4
+//     (Cody-Waite; P1..P3 have 7 significant bits, so the first three steps are exact for k < 2^17: t < 131,072 if inv <= 1)
+//   s = r + r z (S1 + z (S2 + z S3)),  c = (1 - z/2) + z z (C1 + z (C2 + z C3)),  z = r^2
+//   quadrant k mod 4 from two exact floor steps (floor(h) = rne(h - 1/4) for h a multiple of 1/2):
+//   A = (1 - q0)(1 - 2 q1),  B = q0 (2 q1 - 1);  cos = (c A + s B) conc,  sin = (s A - c B) conc
+//
+// Output layout for rotating a 2N-vector [a | b] (pairs a[i], b[i]):  cs = [cos | cos],  sn = [-sin | sin]
+// Params: N; c = .{ .p1 .p2 .p3 .p4 .two_over_pi .magic .s1 .s2 .s3 .c1 .c2 .c3 .conc } (f32).
+param N: u16;
+param c;
+
+var th = @zeros([N]f32);
+var kf = @zeros([N]f32);
+var r = @zeros([N]f32);
+var z = @zeros([N]f32);
+var ps = @zeros([N]f32);
+var pc = @zeros([N]f32);
+var w = @zeros([N]f32);
+var u = @zeros([N]f32);
+var fl = @zeros([N]f32);
+var q0 = @zeros([N]f32);
+var q1 = @zeros([N]f32);
+var qa = @zeros([N]f32);
+var qb = @zeros([N]f32);
+
+fn v(comptime a: [*]f32) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> a[i] });
+}
+
+fn vo(comptime a: [*]f32, comptime off: u16) mem1d_dsd {
+  const o = @as(i16, off);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> a[o + i] });
+}
+
+// x := rne(x) (|x| < 2^22)
+fn rne(comptime x: [*]f32) void {
+  @fadds(v(x), v(x), c.magic);
+  @fsubs(v(x), v(x), c.magic);
+}
+
+// cs (2N) = [cos, cos], sn (2N) = [-sin, sin] of theta = inv t, concentration included
+fn cos_sin(t: f32, comptime inv: [*]f32, comptime cs: [*]f32, comptime sn: [*]f32) void {
+  @fmuls(v(&th), v(inv), t);
+  @fmuls(v(&kf), v(&th), c.two_over_pi);
+  rne(&kf);
+  @fmuls(v(&w), v(&kf), c.p1);
+  @fsubs(v(&r), v(&th), v(&w));
+  @fmuls(v(&w), v(&kf), c.p2);
+  @fsubs(v(&r), v(&r), v(&w));
+  @fmuls(v(&w), v(&kf), c.p3);
+  @fsubs(v(&r), v(&r), v(&w));
+  @fmuls(v(&w), v(&kf), c.p4);
+  @fsubs(v(&r), v(&r), v(&w));
+  @fmuls(v(&z), v(&r), v(&r));
+  // s
+  @fmuls(v(&ps), v(&z), c.s3);
+  @fadds(v(&ps), v(&ps), c.s2);
+  @fmuls(v(&ps), v(&ps), v(&z));
+  @fadds(v(&ps), v(&ps), c.s1);
+  @fmuls(v(&ps), v(&ps), v(&z));
+  @fmuls(v(&ps), v(&ps), v(&r));
+  @fadds(v(&ps), v(&ps), v(&r));
+  // c
+  @fmuls(v(&pc), v(&z), c.c3);
+  @fadds(v(&pc), v(&pc), c.c2);
+  @fmuls(v(&pc), v(&pc), v(&z));
+  @fadds(v(&pc), v(&pc), c.c1);
+  @fmuls(v(&pc), v(&pc), v(&z));
+  @fmuls(v(&pc), v(&pc), v(&z));
+  @fmuls(v(&w), v(&z), 0.5);
+  @fsubs(v(&w), 1.0, v(&w));
+  @fadds(v(&pc), v(&w), v(&pc));
+  // quadrant: q0 = k mod 2, q1 = floor(k/2) mod 2
+  @fmuls(v(&fl), v(&kf), 0.5);
+  @fsubs(v(&fl), v(&fl), 0.25);
+  rne(&fl);
+  @fadds(v(&w), v(&fl), v(&fl));
+  @fsubs(v(&q0), v(&kf), v(&w));
+  @fmuls(v(&u), v(&fl), 0.5);
+  @fsubs(v(&u), v(&u), 0.25);
+  rne(&u);
+  @fadds(v(&u), v(&u), v(&u));
+  @fsubs(v(&q1), v(&fl), v(&u));
+  @fadds(v(&q1), v(&q1), v(&q1));                // 2·q1
+  @fsubs(v(&w), 1.0, v(&q0));
+  @fsubs(v(&qa), 1.0, v(&q1));
+  @fmuls(v(&qa), v(&w), v(&qa));                 // A
+  @fsubs(v(&qb), v(&q1), 1.0);
+  @fmuls(v(&qb), v(&q0), v(&qb));                // B
+  // cos = c·A + s·B -> cs[0..N); sin = s·A − c·B -> sn[N..2N)
+  @fmuls(v(&w), v(&pc), v(&qa));
+  @fmuls(v(&u), v(&ps), v(&qb));
+  @fadds(vo(cs, 0), v(&w), v(&u));
+  @fmuls(v(&w), v(&ps), v(&qa));
+  @fmuls(v(&u), v(&pc), v(&qb));
+  @fsubs(vo(sn, N), v(&w), v(&u));
+  @fmuls(vo(cs, 0), vo(cs, 0), c.conc);
+  @fmuls(vo(sn, N), vo(sn, N), c.conc);
+  @fmovs(vo(cs, N), vo(cs, 0));
+  @fmuls(vo(sn, 0), vo(sn, N), -1.0);
+}

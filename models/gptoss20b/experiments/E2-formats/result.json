@@ -1,0 +1,140 @@
+{
+ "per_layer_tensors": {
+  "self_attn.q_proj.weight": {
+   "inexact": 0,
+   "of": 283115520,
+   "worst": 0.0,
+   "absmax": 1.375,
+   "k": [
+    15,
+    18
+   ],
+   "all_zero_layers": 0
+  },
+  "self_attn.q_proj.bias": {
+   "inexact": 0,
+   "of": 98304,
+   "worst": 0.0,
+   "absmax": 4.375,
+   "k": [
+    13,
+    15
+   ],
+   "all_zero_layers": 0
+  },
+  "self_attn.k_proj.weight": {
+   "inexact": 0,
+   "of": 35389440,
+   "worst": 0.0,
+   "absmax": 8.5,
+   "k": [
+    12,
+    17
+   ],
+   "all_zero_layers": 0
+  },
+  "self_attn.k_proj.bias": {
+   "inexact": 0,
+   "of": 12288,
+   "worst": 0.0,
+   "absmax": 0.0,
+   "k": [
+    0,
+    0
+   ],
+   "all_zero_layers": 24
+  },
+  "self_attn.v_proj.weight": {
+   "inexact": 0,
+   "of": 35389440,
+   "worst": 0.0,
+   "absmax": 5.75,
+   "k": [
+    13,
+    17
+   ],
+   "all_zero_layers": 0
+  },
+  "self_attn.v_proj.bias": {
+   "inexact": 0,
+   "of": 12288,
+   "worst": 0.0,
+   "absmax": 3.34375,
+   "k": [
+    14,
+    17
+   ],
+   "all_zero_layers": 0
+  },
+  "self_attn.o_proj.weight": {
+   "inexact": 0,
+   "of": 283115520,
+   "worst": 0.0,
+   "absmax": 197.0,
+   "k": [
+    8,
+    14
+   ],
+   "all_zero_layers": 0
+  },
+  "self_attn.o_proj.bias": {
+   "inexact": 0,
+   "of": 69120,
+   "worst": 0.0,
+   "absmax": 44.25,
+   "k": [
+    10,
+    15
+   ],
+   "all_zero_layers": 0
+  },
+  "mlp.router.weight": {
+   "inexact": 0,
+   "of": 2211840,
+   "worst": 0.0,
+   "absmax": 0.2353515625,
+   "k": [
+    18,
+    19
+   ],
+   "all_zero_layers": 0
+  },
+  "mlp.router.bias": {
+   "inexact": 0,
+   "of": 768,
+   "worst": 0.0,
+   "absmax": 0.5859375,
+   "k": [
+    16,
+    19
+   ],
+   "all_zero_layers": 0
+  }
+ },
+ "model.embed_tokens.weight": {
+  "absmax": 118.5,
+  "k": 9,
+  "inexact": 77,
+  "of": 579133440,
+  "largest_error_over_absmax": 4.912038895651258e-13
+ },
+ "lm_head.weight": {
+  "absmax": 0.08203125,
+  "k": 19,
+  "inexact": 1,
+  "of": 579133440,
+  "largest_error_over_absmax": 6.929483442079453e-13
+ },
+ "exponents gate_up_proj": {
+  "min": 115,
+  "max": 128,
+  "widest_spread_in_a_layer": 13,
+  "widest_spread_in_16_rows": 11
+ },
+ "exponents down_proj": {
+  "min": 117,
+  "max": 136,
+  "widest_spread_in_a_layer": 16,
+  "widest_spread_in_16_rows": 12
+ }
+}

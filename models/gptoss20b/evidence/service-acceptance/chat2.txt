@@ -1,0 +1,47 @@
+gpt-oss-20b on a CS-3, 131,072 positions. /quit to leave, /new for a new conversation.
+
+> @/projects/AgenticCSL/gptoss20b-wse3/data/user_32000.txt
+We need list rooms with codes: north laboratory 7319-KESTREL, archive room 2846-JUNIPER, observatory 9053-MARLIN. Summarise with in 4 sentences.
+
+**Rooms and their access codes**
+
+| Room | Access code |
+|------|-------------|
+| North laboratory | 7319‑KESTREL |
+| Archive room | 2846‑JUNIPER |
+| Observatory | 9053‑MARLIN |
+
+**Summary of the `with` statement (four sentences)**  
+The `with` statement wraps a block of code with a context manager, automatically calling the manager’s `__enter__()` before the block and `__exit__()` after it, even if an exception occurs.  
+If an `as` target is supplied, the value returned by `__enter__()` is assigned to that target; any error during assignment is treated like an error inside the block.  
+Multiple context expressions are processed as nested `with` statements, and the syntax allows grouping parentheses for multiline lists of managers.  
+The statement guarantees that `__exit__()` is always invoked, and its return value determines whether an exception raised in the block is suppressed or re‑raised.
+
+                             INPUT  OUTPUT   TOTAL
+Tokens          31,998 (0 on chip)     260  32,258
+Wafer time (s)               4.217   0.134   4.351
+Speed (tok/s)                7,588   1,927
+Round trip: 4.74 s.  Context: 32,257 of 131,072 positions used, 98,815 left
+
+> Which of the three codes belongs to the archive room? Answer with the code only.
+We need to answer with the code only. The archive room code is 2846-JUNIPER.
+
+2846-JUNIPER
+
+                                  INPUT  OUTPUT   TOTAL
+Tokens          32,230 (31,997 on chip)      38  32,268
+Wafer time (s)                    0.034   0.015   0.049
+Speed (tok/s)                     6,845   2,515
+Round trip: 0.39 s.  Context: 32,267 of 131,072 positions used, 98,805 left
+
+> And what does the text say about `async with`? Two sentences.
+Need two sentences summarizing async with.
+
+The `async with` statement is the asynchronous counterpart of `with`, invoking the context manager’s `__aenter__()` and `__aexit__()` coroutine methods to enter and exit the context. It guarantees that `__aexit__()` is awaited and called even if an exception occurs, and its return value determines whether the exception is suppressed or re‑raised.
+
+                                  INPUT  OUTPUT   TOTAL
+Tokens          32,261 (32,229 on chip)      93  32,354
+Wafer time (s)                    0.005   0.041   0.047
+Speed (tok/s)                     5,872   2,231
+Round trip: 0.38 s.  Context: 32,353 of 131,072 positions used, 98,719 left
+conversation cleared on the chip; the server keeps running

@@ -1,0 +1,247 @@
+// lut.csl — table lookups of functions of bf16 values (WSE-3, SDK 2.10.1). Library module:
+// no fabric, no tasks, no queues.
+//
+// Both tables are indexed like csl/lib/vecmath.csl silu_bits: for bf16 bits h with magnitude
+// m = h & 0x7FFF inside [LO, SILU_HI) (|x| in [2^-9, 96) for the default LO = SILU_LO),
+// idx = (m - LO) + SPAN if h < 0, SPAN = SILU_HI - LO. The bf16 SiLU table may start lower
+// (LO = SILU_LO_WIDE, 2^-24: ref/silu_table.py LO_WIDE), which makes the x / 2 rule a table entry.
+//   silu16(tab, x, dst, n)   dst[i] = bf16(silu(x[i])) from the bf16 table (exact vs the
+//                            original, ref/silu_table.py); outside the range vecmath.silu_bits:
+//                            x / 2 for 2^-125 <= |x| < 2^-9, +-0 below, x for x >= 96, -0 for x <= -96
+//   gate32(gtab, x, dst, n)  dst[i] = silu(x[i]) in f32 from the f32 table (ref/gdn.py gate_table);
+//                            outside: x (1/2 + x/4) for 2^-125 <= |x| < 2^-9, +-0 below,
+//                            x for x >= 96, -0 for x <= -96 (ref/gdn.py gate_f32)
+//   silu_mul(tab, gu, p, n)  the MLP row ends' SiLU*mul (csl/mlp/rowend.csl, rowhelp.csl):
+//                            g = bf16(gu[0:n]), u = bf16(gu[n:2n]) (gu rounded in place),
+//                            p = bf16( silu16(g) * u ); returns max |p|
+// Method (E10 + tests/test_gdn_lut.py): a gather loop with a branch costs ~45 cycles/element, a
+// bare gather ~9 (in groups of 16, see gang), a vector op ~25. So: indices from 6 vector u16 ops on the high halves (bf16 bits)
+// of x, assuming every value is in range; a bare gather; one vector range check (max of
+// [|x|, -|x|] by a halving tree = max |x| and -min |x|). Values outside [2^-9, 96) are then fixed
+// with vector ops, by class (each class only if the call has one): below 2^-9 (frequent in real
+// activations) the rule is one exact f32 op (silu: x * 0.5, gate: its f32 formula) put in through a
+// mask of the class; from 96 it is max(x, -0). Only a call with a value below 2^-125, where the
+// bit rule's +-0 differs from the f32 op (results there are subnormal, not flushed), takes the
+// exact scalar loop (never seen in activations). The fixes are out of line (one copy per program).
+// Every index is masked to 12 bits, so reads of out-of-range elements stay within 4096 entries of
+// the table start (the table has 3968; the over-read is at most 128 entries, i.e. <= 512 B, which
+// the >= 512 B stack room above all data keeps inside the PE's memory) and are then overwritten.
+// x holds bf16 values as f32 (low halves zero); n <= N, n in {8, 16, 32}; no zero-stride accumulation.
+param N: u16;
+param LO: u16 = 0x3B00;              // table start (bf16 magnitude bits): vecmath SILU_LO or SILU_LO_WIDE
+
+// (cslc resolves a relative import against the tile program's directory, csl/<block>/, not this file's)
+const vm = @import_module("../../../../framework/csl/lib/vecmath.csl", .{ .N = N });
+const SPAN: u16 = vm.SILU_HI - LO;   // entries per sign
+comptime { @comptime_assert(LO <= vm.SILU_LO and LO >= 0x0100 and 2 * SPAN <= 8192); }
+
+const MAG16: u16 = 0x7FFF;
+const SIGN_SHIFT: u16 = 15;
+const IDX_MASK: u16 = if (2 * SPAN <= 4096) 0x0FFF else 0x1FFF;   // the next power of two of the table
+const SMALL_MIN: u16 = 0x0100;       // |x| < 2^-125: x (1/2 + x/4) leaves the normal range -> +-0
+const SIGN16: u16 = 0x8000;
+const NEG_ZERO: f32 = -0.0;
+const LO_F: f32 = @bitcast(f32, @as(u32, LO) << 16);   // the table's low end as f32 (2^-9, or 2^-24)
+const HI_F: f32 = 96.0;              //         bf16 SILU_HI
+const SMALL_F: f32 = 2.350988701644575e-38;   // 2^-125 = bf16 SMALL_MIN
+// out-of-range classes present in a call (range())
+const C_LO: u16 = 1;                 // some |x| < LO (2^-9 or 2^-24)
+const C_HI: u16 = 2;                 // some |x| >= 96
+const C_SMALL: u16 = 4;              // some |x| < 2^-125
+
+var mg = @zeros([N]u16);             // table index
+var sm = @zeros([N]u16);             // SPAN where x < 0
+var w = @zeros([2 * N]f32);          // range check: [|x|, -|x|], halving tree
+var mk = @zeros([2 * N]u16);         // class mask (odd words; gate32: both halves of the f32)
+var alt = @zeros([N]f32);            // out-of-range values of the class being fixed
+
+fn d16(p: [*]u16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn d32(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+// high halves (bf16 bits) of x[0:n] as a stride-2 u16 view
+fn hi(x: [*]f32, n: u16) mem1d_dsd {
+  const all = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, x), .extent = n, .stride = 2 });
+  return @increment_dsd_offset(all, 1, u16);
+}
+fn mk_even(n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = &mk, .extent = n, .stride = 2 }); }
+fn mk_odd(n: u16) mem1d_dsd { return @increment_dsd_offset(mk_even(n), 1, u16); }
+
+// mg[i] := table index of x[i] assuming |x[i]| in [LO, 96), masked to the table's power of two.
+fn index(x: [*]f32, n: u16) void {
+  const h = hi(x, n);
+  const dm = d16(&mg, n);
+  const ds = d16(&sm, n);
+  @and16(dm, h, MAG16);
+  @sub16(dm, dm, LO);
+  @sar16(ds, h, SIGN_SHIFT);
+  @and16(ds, ds, SPAN);
+  @add16(dm, dm, ds);
+  @and16(dm, dm, IDX_MASK);
+}
+
+// out-of-range classes of x[0:n] (C_* bits): w[2i] = |x_i|, w[2i+1] = -|x_i|, then halving levels
+// w[0:h] = max(w[0:h], w[h:2h]) for h = n, n/2, .., 2 (h even, so the two interleaved maxima never
+// mix; no aliasing); at the end w[0] = max |x| and w[1] = -min |x|. n in {8, 16, 32}.
+fn level(comptime h: u16) void {
+  const h_i = @as(i16, h);
+  const lo = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{h} -> w[i] });
+  const up = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{h} -> w[h_i + i] });
+  @fmaxs(lo, lo, up);
+}
+
+fn range(x: [*]f32, comptime n: u16) u16 {
+  @comptime_assert(n == 8 or n == 16 or n == 32);
+  const xa = @get_dsd(mem1d_dsd, .{ .base_address = x, .extent = n });
+  const ev = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> w[2 * i] });
+  const od = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> w[2 * i + 1] });
+  @fabss(ev, xa);
+  @fnegs(od, ev);
+  if (n >= 32) { level(32); }
+  if (n >= 16) { level(16); }
+  level(8);
+  level(4);
+  level(2);
+  var c: u16 = 0;
+  if (-w[1] < LO_F) { c |= C_LO; }
+  if (-w[1] < SMALL_F) { c |= C_SMALL; }
+  if (w[0] >= HI_F) { c |= C_HI; }
+  return c;
+}
+
+// odd words of mk := 0xFFFF where |x| < bound (bf16 bits `bound`), else 0 (the sign of m - bound)
+fn below(x: [*]f32, n: u16, bound: u16) void {
+  const m = mk_odd(n);
+  @and16(m, hi(x, n), MAG16);
+  @sub16(m, m, bound);
+  @sar16(m, m, SIGN_SHIFT);
+}
+
+// dv := mask ? av : dv, word by word (u16 views of equal length; mask words 0 or 0xFFFF), as
+// dv ^ ((dv ^ av) & mask); av is clobbered
+fn put(dv: mem1d_dsd, av: mem1d_dsd, mv: mem1d_dsd) void {
+  @xor16(av, av, dv);
+  @and16(av, av, mv);
+  @xor16(dv, dv, av);
+}
+
+// dv := mask ? dv : av, as av ^ ((dv ^ av) & mask)
+fn keep(dv: mem1d_dsd, av: mem1d_dsd, mv: mem1d_dsd) void {
+  @xor16(dv, dv, av);
+  @and16(dv, dv, mv);
+  @xor16(dv, dv, av);
+}
+
+// The out-of-range fixes (classes c from range(); one out-of-line copy each, shared by every call
+// site, n at run time). bf16: silu16's rules on dst's high halves.
+noinline fn fix_bf16(tab: [*]u16, x: [*]f32, dst: [*]f32, n: u16, c: u16) void {
+  if ((c & C_SMALL) != 0) {                              // exact scalar rules (subnormal range)
+    const x16 = @ptrcast([*]u16, x);
+    const d16v = @ptrcast([*]u16, dst);
+    var i: u16 = 0;
+    while (i < n) : (i += 1) {
+      const h = x16[2 * i + 1];
+      const m = h & MAG16;
+      var r: u16 = h;                                    // x >= 96: x
+      if (m >= LO and m < vm.SILU_HI) {
+        r = tab[(m - LO) + (if (h >= SIGN16) SPAN else 0)];
+      } else if (m < LO) {                               // x / 2, +-0 below the normal range
+        r = if (m >= SMALL_MIN) h - 0x0080 else h & SIGN16;
+      } else if (h >= SIGN16) {
+        r = SIGN16;                                      // x <= -96: -0
+      }
+      d16v[2 * i + 1] = r;
+    }
+    return;
+  }
+  if ((c & C_LO) != 0) {                                 // |x| < LO: x / 2 (exact, normal)
+    below(x, n, LO);
+    @fmuls(d32(&alt, n), d32(x, n), 0.5);
+    put(hi(dst, n), hi(&alt, n), mk_odd(n));
+  }
+  if ((c & C_HI) != 0) {                                 // x >= 96: x, x <= -96: -0
+    below(x, n, vm.SILU_HI);
+    @fmaxs(d32(&alt, n), d32(x, n), NEG_ZERO);
+    keep(hi(dst, n), hi(&alt, n), mk_odd(n));
+  }
+}
+
+// f32: gate32's rules on whole words (the masks cover both halves)
+noinline fn fix_f32(gtab: [*]f32, x: [*]f32, dst: [*]f32, n: u16, c: u16) void {
+  @comptime_assert(LO == vm.SILU_LO);                    // the f32 gate table is never wide
+  if ((c & C_SMALL) != 0) {                              // exact scalar rules (subnormal range)
+    const x16 = @ptrcast([*]u16, x);
+    var i: u16 = 0;
+    while (i < n) : (i += 1) {
+      const h = x16[2 * i + 1];
+      const m = h & MAG16;
+      const z = x[i];
+      if (m >= vm.SILU_LO and m < vm.SILU_HI) {
+        dst[i] = gtab[(m - vm.SILU_LO) + (if (h >= SIGN16) vm.SILU_SPAN else 0)];
+      } else if (m < vm.SILU_LO) {
+        if (m < SMALL_MIN) {
+          dst[i] = if (h >= SIGN16) NEG_ZERO else 0.0;
+        } else {
+          const s = 0.25 * z;
+          const cc = 0.5 + s;
+          dst[i] = z * cc;
+        }
+      } else {
+        dst[i] = if (h >= SIGN16) NEG_ZERO else z;
+      }
+    }
+    return;
+  }
+  const w2 = 2 * n;
+  const all_d = d16(@ptrcast([*]u16, dst), w2);
+  const all_a = d16(@ptrcast([*]u16, &alt), w2);
+  if ((c & C_LO) != 0) {                                 // |x| < 2^-9: x (1/2 + x/4) in gate_f32's order
+    below(x, n, vm.SILU_LO);
+    @mov16(mk_even(n), mk_odd(n));
+    const av = d32(&alt, n);
+    @fmuls(av, d32(x, n), 0.25);
+    @fadds(av, av, 0.5);
+    @fmuls(av, av, d32(x, n));
+    put(all_d, all_a, d16(&mk, w2));
+  }
+  if ((c & C_HI) != 0) {                                 // x >= 96: x, x <= -96: -0
+    below(x, n, vm.SILU_HI);
+    @mov16(mk_even(n), mk_odd(n));
+    @fmaxs(d32(&alt, n), d32(x, n), NEG_ZERO);
+    keep(all_d, all_a, d16(&mk, w2));
+  }
+}
+
+// The gathers run in groups of at most 16 elements: a 16-trip comptime loop compiles to bare
+// gathers (~8.5 cycles per element), a 32-trip one costs ~27 per element (bench_lut, simulator).
+fn gang(comptime n: u16) u16 { return if (n < 16) n else 16; }
+
+fn silu16(comptime tab: [*]u16, x: [*]f32, dst: [*]f32, comptime n: u16) void {
+  index(x, n);
+  const lo = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, dst), .extent = n, .stride = 2 });
+  @mov16(lo, @as(u16, 0));
+  const d16v = @ptrcast([*]u16, dst);
+  for (@range(u16, n / gang(n))) |b| {
+    for (@range(u16, gang(n))) |k| { d16v[2 * (gang(n) * b + k) + 1] = tab[mg[gang(n) * b + k]]; }
+  }
+  const c = range(x, n);
+  if (c != 0) { fix_bf16(tab, x, dst, n, c); }
+}
+
+fn gate32(comptime gtab: [*]f32, x: [*]f32, dst: [*]f32, comptime n: u16) void {
+  @comptime_assert(LO == vm.SILU_LO);                    // index / range use LO
+  index(x, n);
+  for (@range(u16, n / gang(n))) |b| {
+    for (@range(u16, gang(n))) |k| { dst[gang(n) * b + k] = gtab[mg[gang(n) * b + k]]; }
+  }
+  const c = range(x, n);
+  if (c != 0) { fix_f32(gtab, x, dst, n, c); }
+}
+
+fn silu_mul(comptime tab: [*]u16, comptime gu: [*]f32, comptime p: [*]f32, comptime n: u16) f32 {
+  vm.round_bf16(gu, 0, 2 * n);
+  silu16(tab, gu, p, n);
+  const pv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> p[i] });
+  const uv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> gu[@as(i16, n) + i] });
+  @fmuls(pv, pv, uv);
+  vm.round_bf16(p, 0, n);
+  return vm.absmax(p, 0, n);
+}

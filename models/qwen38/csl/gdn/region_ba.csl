@@ -1,0 +1,220 @@
+// region_ba.csl — region version of csl/gdn/rowend_ba.csl (GDN band row role on the band column XB = XR + 1,
+// gen/mlp.py --gdn; csl/gdn so that its modules resolve). Differences from the band test program: the step's in-projection sums
+// arrive from the region row end one hop west (the go receive, n = the role's sum count, lands
+// in `sums`; no start delay); f_init (or f_run) arms the first step, f_init + host barrier + f_run.
+// Per-layer parameters: par holds [A_log, dt_bias] of every GDN layer (step t = layer t, P = 1).
+//
+// rowend_ba.csl — b/a row end of a GDN key-head band (WSE-3, SDK 2.10.1).
+//
+// What the PE does (per token step, started by the band's go word)
+//   Holds the in-projection outputs b[0:NH], a[0:NH] of the band's NH value heads (host-loaded
+//   f32 sums in this test) and the per-head parameters A_log, dt_bias (bf16 values, par).
+//     1. beta_h  = bf16(sigmoid(bf16 b_h))
+//        g_h     = -exp(A_log_h) * softplus(bf16 a_h + dt_bias_h);  decay_h = exp(g_h)
+//        (division-free scalar functions of csl/gdn/gates.csl; exp(A_log) once at f_init with
+//        qwen_math.csl exp_f32)
+//     2. root of the q/k 3-field reduce (band.qk_red): [sum k^2, sum q^2, sum k*q] over the
+//        key head; r_k = rsqrt(sum k^2 + EPS), r_q = rsqrt(sum q^2 + EPS),
+//        s_q = r_q * INV_SQRT_KD, kq = (sum k*q * s_q) * r_k
+//     3. multicast the band scalars [r_k, s_q, kq, beta[NH], decay[NH]] (band.scal) north to
+//        the v/z row ends (the q/k row ends pass them through)
+//
+// Colors and queues (from gen/gdn_band.py)
+//   band.go     go / go_res     step start (collectives multicast receive)
+//   band.qk_red red / red_res   reduce root (collectives, n = 3)
+//   band.scal   scal / scal_res multicast root (spk.n words)
+//
+// Dataflow order and completion signal
+//   go -> wait START -> start the reduce root, compute beta/decay; when both are done send the
+//   scalars. After the last step unblock the cmd stream. fts[t][BS_*]: start, beta/decay done,
+//   reduce total in, scalars sent.
+param memcpy_params;
+param T: u16;
+param PG: u16 = 1;       // P-groups (streamed-verify band, gen/mlp.py --positions with --mtp-k): step k is layer k / PG
+param NR: u16;         // regions in the program; R = this PE's (csl/lib/runctl.csl)
+param R: u16;
+param N_FTS: u16;
+param NH: u16;           // value heads of the band (3)
+param START: u32;
+param EPS: f32;
+param RSQRT_MAGIC: u32;
+param NEWTON: u16;
+param INV_SQRT_KD: f32;  // f32(1 / sqrt(128))
+param spk;               // scalar packet offsets: .rk .sq .kq .beta .decay .n
+param go;
+param go_res;
+param red;
+param red_res;
+param scal;
+param scal_res;
+param DBG: bool = false;  // gen/mlp.py --band-stress (tests only; docs/dataflow.md §11): run-time delays in
+                          // 16-cycle units, field i = half i % 2 of the host symbol pkts[i / 2] (a dummy
+                          // here; 4 words in DBG builds), low half first, spun at:
+                          //   0: the step start (its sums are in)
+                          //   1: before the band scalars are sent (band.scal)
+                          //   2: after the scalars are sent, before the next step's go receive is armed
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const qm = @import_module("../mlp/qwen_math.csl");      // exp(A_log) once at f_init
+const gt = @import_module("gates.csl");
+const sc = @import_module("scalar.csl", .{ .RSQRT_MAGIC = RSQRT_MAGIC, .NEWTON = NEWTON });
+const gom = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = go, .res = go_res });
+const rred = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = red, .res = red_res });
+const scm = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = scal, .res = scal_res });
+
+const NIN: u16 = 2 * NH;             // [b NH, a NH]
+const F_K2: u16 = 0;                 // fields of the q/k reduce (csl/gdn/rowend_qk.csl)
+const F_Q2: u16 = 1;
+const F_KQ: u16 = 2;
+const BS_START: u16 = 0;
+const BS_GATES: u16 = 1;
+const BS_TOTAL: u16 = 2;
+const BS_SENT: u16 = 3;
+comptime {
+  @comptime_assert(N_FTS > BS_SENT and red.n == 3 and scal.n == spk.n);
+}
+
+var sums = @zeros([T * NIN]f32);     // host: in-projection f32 sums per step, [b NH, a NH]
+var par = @zeros([T * 2 * NH]f32);   // host: per GDN layer t: [A_log NH, dt_bias NH] (bf16 values)
+var neg_a = @zeros([T * NH]f32);     // -exp(A_log) per layer
+var part = @zeros([3]f32);
+var spkb = @zeros([spk.n]f32);
+var fts = @zeros([T * N_FTS]u32);
+var dbg = @zeros([T * spk.n]f32);
+var gobuf = @zeros([1]u32);
+// symbols of the other programs (uniform host API)
+var S = @zeros([1]f32); var wgt = @zeros([1]f32); var o = @zeros([1]f32); var on = @zeros([1]f32);
+var ts = @zeros([1]u32); var pkts = @zeros([NPKTS]u32); var cw = @zeros([1]f32); var hist = @zeros([1]f32);
+var tab = @zeros([1]u16); var gtab = @zeros([1]f32); var q16 = @zeros([1]u16); var scl = @zeros([1]f32);
+
+var S_ptr: [*]f32 = &S; var wgt_ptr: [*]f32 = &wgt; var o_ptr: [*]f32 = &o; var on_ptr: [*]f32 = &on;
+var ts_ptr: [*]u32 = &ts; var pkts_ptr: [*]u32 = &pkts; var fts_ptr: [*]u32 = &fts;
+var sums_ptr: [*]f32 = &sums; var cw_ptr: [*]f32 = &cw; var hist_ptr: [*]f32 = &hist; var tab_ptr: [*]u16 = &tab;
+var gtab_ptr: [*]f32 = &gtab; var par_ptr: [*]f32 = &par; var q16_ptr: [*]u16 = &q16; var scl_ptr: [*]f32 = &scl;
+var dbg_ptr: [*]f32 = &dbg;
+
+var step: u16 = 0;
+fn layer_of() u16 { return if (PG > 1) step / PG else step; }   // the step's GDN layer
+var left: u16 = 0;
+var t_buf = @zeros([tsc.tsc_size_words]u16);
+fn now() u32 {
+  tsc.get_timestamp(&t_buf);
+  return @as(u32, t_buf[0]) | (@as(u32, t_buf[1]) << 16);
+}
+fn stamp(comptime slot: u16) void {
+  fts[step * N_FTS + slot] = now();
+}
+fn wait(cycles: u32) void {
+  const t0 = now();
+  while (now() - t0 < cycles) {}
+}
+const NPKTS: u16 = if (DBG) 4 else 1;   // pkts: a dummy, or DBG's delay fields
+// DBG: spin delay field i (see the DBG param); the call sites are `if (DBG)`, so production builds are unchanged
+fn dly(comptime i: u16) void {
+  const w = pkts[i / 2];
+  wait((if (i % 2 == 0) (w & 0xFFFF) else (w >> 16)) << 4);
+}
+
+task go_done() void {
+  wait(START);
+  if (DBG) { dly(0); }
+  stamp(BS_START);
+  left = 2;
+  part[F_K2] = 0.0; part[F_Q2] = 0.0; part[F_KQ] = 0.0;
+  rred.start(&part);
+  for (@range(u16, NH)) |h| {
+    const b = sc.round_bf16(sums[step * NIN + h]);
+    const a = sc.round_bf16(sums[step * NIN + NH + h]);
+    spkb[spk.beta + h] = sc.round_bf16(gt.sigmoid_f(b));
+    const sp = gt.softplus_f(a + par[layer_of() * 2 * NH + NH + h]);
+    const g = neg_a[layer_of() * NH + h] * sp;             // <= 0
+    spkb[spk.decay + h] = gt.exp_neg(g);
+  }
+  stamp(BS_GATES);
+  part_done();
+}
+
+task red_done() void {
+  stamp(BS_TOTAL);
+  const rk = sc.rsqrt(part[F_K2] + EPS);
+  const rq = sc.rsqrt(part[F_Q2] + EPS);
+  const sq = rq * INV_SQRT_KD;
+  const kq_s = part[F_KQ] * sq;
+  spkb[spk.rk] = rk;
+  spkb[spk.sq] = sq;
+  spkb[spk.kq] = kq_s * rk;
+  part_done();
+}
+
+fn part_done() void {
+  left -= 1;
+  if (left == 0) {
+    if (DBG) { dly(1); }
+    scm.send(@ptrcast([*]u32, &spkb));
+    stamp(BS_SENT);
+    for (@range(u16, spk.n)) |f| { dbg[step * spk.n + f] = spkb[f]; }
+  }
+}
+
+task scal_sent() void {
+  step += 1;
+  if (step < T) {
+    if (DBG) { dly(2); }
+    gom.arm(@ptrcast([*]u32, &sums[step * NIN]));
+  } else {
+    finish();
+  }
+}
+
+// f_init: precompute -exp(A_log), arm the first go, unblock (host barrier follows); f_run: nothing.
+fn arm_pass() void {
+  step = 0;
+  gom.arm(@ptrcast([*]u32, &sums[step * NIN]));
+}
+fn arm_first() void {
+  tsc.enable_tsc();
+  for (@range(u16, T)) |t| {
+    for (@range(u16, NH)) |h| { neg_a[t * NH + h] = -qm.exp_f32(par[t * 2 * NH + h]); }
+  }
+  arm_pass();
+}
+
+
+// Entry points (passes and launches: csl/lib/runctl.csl). f_init arms the first pass (tests: a
+// host barrier follows); each f_run is one pass = one step per GDN layer of the region, for one
+// position. At the end of a pass the PE re-arms itself for the next position (step 0 = GDN
+// layer 0 swapped in); the per-layer state stays.
+const rc = @import_module("../../../../framework/csl/lib/runctl.csl", .{ .NR = NR, .R = R });
+var armed: bool = false;
+fn finish() void {
+  arm_pass();
+  if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); }
+}
+
+fn f_init() void {
+  if (!armed) { arm_first(); }
+  armed = true;
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void {
+  if (!rc.mine()) { sys_mod.unblock_cmd_stream(); return; }
+  if (!armed) { arm_first(); }
+  armed = true;
+  if (rc.run()) { sys_mod.unblock_cmd_stream(); }
+}
+
+comptime {
+  @bind_local_task(go_done, @get_local_task_id(go_res.done));
+  @bind_local_task(red_done, @get_local_task_id(red_res.done));
+  @bind_local_task(scal_sent, @get_local_task_id(scal_res.done));
+  @export_symbol(S_ptr, "S"); @export_symbol(wgt_ptr, "wgt"); @export_symbol(o_ptr, "o");
+  @export_symbol(on_ptr, "on"); @export_symbol(ts_ptr, "ts"); @export_symbol(pkts_ptr, "pkts");
+  @export_symbol(fts_ptr, "fts"); @export_symbol(sums_ptr, "sums"); @export_symbol(cw_ptr, "cw");
+  @export_symbol(hist_ptr, "hist"); @export_symbol(tab_ptr, "tab"); @export_symbol(gtab_ptr, "gtab");
+  @export_symbol(par_ptr, "par"); @export_symbol(q16_ptr, "q16"); @export_symbol(scl_ptr, "scl");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

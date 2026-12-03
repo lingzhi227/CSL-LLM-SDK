@@ -1,0 +1,216 @@
+// band.csl — band PE: between a mid PE and the KV pool (docs/design.md section 6). One per mid PE, on the band row.
+//
+// Roles within a KV group (role.kind): 0 q of head role.head, slice role.slice; 1 k, 2 v of slice role.slice; 3 spare.
+// Per step (one attention layer at one position):
+//   [r, 16 sums, back] from the mid PE (link down); back counts in the first step of a pass: go back so many positions first
+//   x = sums r c + bias;  q, k: rotated, pairs (x[i], x[8 + i]), i = 0..7 (dims 8 slice + i and 32 + 8 slice + i);  f16
+//   gather chain of the slice group q0 .. q7, k, v: send the own 8 words, then pass the 8 role.up upstream words on.
+//     The last PE (v) sends into the slice's packet tree: [v | k | q7 .. q0 | back], 81 words (the first PE, q0, adds back to its own).
+//   q only: acc[i][h] (128 f32) and l[h] (8 f32) come back from the pool as router multicasts;
+//     o[i] = acc[i][head] / (l[head] + SINK), f16, 8 words to the mid PE (link up). The other roles send zeros at once, so the
+//     mid PE treats all its columns alike.
+//
+// cos, sin of position t are computed when the previous position's last layer is done, off the critical path; those of the last 4
+// positions are kept for going back.
+// Host symbols: c32 (f32): inv_freq[8] of the slice, then per layer [c | bias 16]; ctl (u32): [position, -], read by f_init(0); f_init(1): position 0; (2), (3): remember the position / go back to it;
+//   dbg (f32): the last step's 16 values sent into the chain.
+param memcpy_params;
+param LOOP: bool;                   // the passes are not tied to launches (closed token loop)
+param NL: u16;
+param SINK: f32;                    // the sink's own weight in the pool's common scale
+param L_MAX: f32;                   // larger sums of weights are counted in stats[4]: the values' sums may have overflowed
+param rope_c;                       // framework/csl/lib/rope_math.csl constants
+param role;                         // .kind .slice .head .up (upstream PEs of the chain)
+param c;                            // colors: .down .up .ch_in .ch_out .ret .l
+param res;                          // .iq_down .oq_up .iq_ch .oq_ch .iq_ret .iq_l, .ut_* and .t_* of each
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const rope = @import_module("../../../framework/csl/lib/rope_math.csl", .{ .N = 8, .c = rope_c });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+
+const Q: bool = role.kind == 0;
+const ROT: bool = role.kind <= 1;
+const CHAIN: bool = role.kind <= 2;
+const D: u16 = 16;
+const NH: u16 = 8;
+
+var c32: [8 + NL * 17]f32 align(8) = @zeros([8 + NL * 17]f32);
+var ctl = @zeros([2]u32);
+var dbg = @zeros([D]f32);
+var stats = @zeros([8]u32);         // last step: 0 sums in, 1 own segment out, 2 acc in, 3 o out; 4: steps with l beyond L_MAX since the start
+var c32_ptr: [*]f32 = &c32; var ctl_ptr: [*]u32 = &ctl; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
+
+var inp: [2 + D]f32 = @zeros([2 + D]f32);            // r, sums, back
+var x: [D]f32 align(8) = @zeros([D]f32);
+var yr: [D]f32 align(8) = @zeros([D]f32);
+var cs: [D]f32 align(8) = @zeros([D]f32);            // [cos | cos], [-sin | sin]
+var sn: [D]f32 align(8) = @zeros([D]f32);
+const KEPT: u16 = if (ROT) 4 * 2 * D else 1;
+var ang: [KEPT]f32 align(8) = @zeros([KEPT]f32);     // [position mod 4][cs, sn]
+var seg: [D + 2]f16 align(8) = @zeros([D + 2]f16);   // the segment (and, q0, the word back)
+const OWN: u16 = D / 2 + (if (role.kind == 0 and role.up == 0) @as(u16, 1) else 0);
+var acc: [if (Q) D * NH else 1]f32 = @zeros([if (Q) D * NH else 1]f32);
+var lv: [NH]f32 = @zeros([NH]f32);
+var o16: [D]f16 align(8) = @zeros([D]f16);
+
+var t: u32 = 0;
+var step: u16 = 0;
+var have_acc: bool = false;
+var have_l: bool = false;
+var chain_out: bool = false;
+var up_out: bool = false;
+
+var t_words = @zeros([2]u32);
+noinline fn now() u32 {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+  return t_words[0];
+}
+fn v(comptime a: [*]f32, comptime n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[i] }); }
+fn words(p: [*]u32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+
+const iq_down = @get_input_queue(res.iq_down);
+const oq_up = @get_output_queue(res.oq_up);
+const t_down = @get_local_task_id(res.t_down);
+const t_up = @get_local_task_id(res.t_up);
+const t_seg = @get_local_task_id(res.t_seg);
+const t_fwd = @get_local_task_id(res.t_fwd);
+const t_acc = @get_local_task_id(res.t_acc);
+const t_l = @get_local_task_id(res.t_l);
+const iq_ch = @get_input_queue(res.iq_ch);
+const oq_ch = @get_output_queue(res.oq_ch);
+const iq_ret = @get_input_queue(res.iq_ret);
+const iq_l = @get_input_queue(res.iq_l);
+
+fn start_step() void {
+  have_acc = false; have_l = false; chain_out = !CHAIN; up_out = false;
+  @mov32(words(@ptrcast([*]u32, &inp), 2 + D), @get_dsd(fabin_dsd, .{ .extent = 2 + D, .input_queue = iq_down }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_down), .activate = t_down });
+  if (Q) {
+    @mov32(words(@ptrcast([*]u32, &acc), D * NH), @get_dsd(fabin_dsd, .{ .extent = D * NH, .input_queue = iq_ret }),
+           .{ .async = true, .ut_id = @get_ut_id(res.ut_ret), .activate = t_acc });
+    @mov32(words(@ptrcast([*]u32, &lv), NH), @get_dsd(fabin_dsd, .{ .extent = NH, .input_queue = iq_l }),
+           .{ .async = true, .ut_id = @get_ut_id(res.ut_l), .activate = t_l });
+  }
+}
+
+task sums_in() void {
+  stats[0] = now();
+  const back = @bitcast(u32, inp[1 + D]);
+  if (step == 0) { t -= back; }
+  if (CHAIN) {
+    const xv = v(&x, D);
+    const at = 8 + step * 17;
+    @fmuls(xv, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> inp[1 + i] }), inp[0] * c32[at]);
+    @fadds(xv, xv, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &c32[at + 1]), .extent = D }));
+    if (ROT) {                                       // [a | b] -> [a cos - b sin | b cos + a sin]
+      const yv = v(&yr, D);
+      const a = (@as(u16, t) & 3) * 2 * D;
+      @fmuls(yv, @get_dsd(mem4d_dsd, .{ .tensor_access = |p, i|{2, 8} -> x[8 - 8 * p + i] }),
+             @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &ang[a + D]), .extent = D }));
+      @fmuls(xv, xv, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &ang[a]), .extent = D }));
+      @fadds(xv, xv, yv);
+    }
+    const sv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> seg[i] });
+    @fs2h(sv, xv);
+    stats[1] = now();
+    if (OWN > D / 2) { const sw = @ptrcast([*]u32, &seg); sw[D / 2] = back; }
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = OWN, .output_queue = oq_ch }), words(@ptrcast([*]u32, &seg), OWN),
+           .{ .async = true, .ut_id = @get_ut_id(res.ut_ch), .activate = t_seg });
+    @fh2s(v(&dbg, D), sv);
+  }
+  if (!Q) { send_up(); }
+}
+
+task seg_out() void {                                // the own segment has left: pass the upstream ones on
+  if (role.up > 0) {
+    const n = role.up * D / 2 + 1;
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = n, .output_queue = oq_ch }), @get_dsd(fabin_dsd, .{ .extent = n, .input_queue = iq_ch }),
+           .{ .async = true, .ut_id = @get_ut_id(res.ut_ch), .activate = t_fwd });
+  } else {
+    chain_out = true; done();
+  }
+}
+task fwd_out() void { chain_out = true; done(); }
+
+task acc_in() void { stats[2] = now(); have_acc = true; result(); }
+task l_in() void { have_l = true; result(); }
+fn result() void {
+  if (!have_acc or !have_l) { return; }
+  const lh = lv[role.head];
+  if (lh < L_MAX) {} else { stats[4] += 1; }         // (NaN too)
+  const inv = 1.0 / (lh + SINK);
+  const xv = v(&yr, D);
+  const h: i16 = @as(i16, role.head);
+  if (Q) {
+    @fmuls(xv, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> acc[8 * i + h] }), inv);
+    @fs2h(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> o16[i] }), xv);
+  }
+  send_up();
+}
+fn send_up() void {
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = D / 2, .output_queue = oq_up }), words(@ptrcast([*]u32, &o16), D / 2),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_up), .activate = t_up });
+  stats[3] = now();
+}
+task up_sent() void { up_out = true; done(); }
+
+fn done() void {
+  if (!chain_out or !up_out) { return; }
+  step += 1;
+  if (step < NL) { start_step(); return; }
+  step = 0;
+  t += 1;
+  start_step();                                      // armed first: cos and sin take ~2k cycles, off the critical path
+  angles();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+fn angles() void { if (ROT) { angles_of(t); } }
+fn angles_of(p: u32) void {
+  rope.cos_sin(@as(f32, p), &c32, &cs, &sn);
+  const a = (@as(u16, p) & 3) * 2 * D;
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &ang[a]), .extent = D }), v(&cs, D));
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &ang[a + D]), .extent = D }), v(&sn, D));
+}
+
+var armed: bool = false;
+var t_kept: u32 = 0;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (op == 0) { t = ctl[0]; }
+  if (op == 1) { t = 0; }
+  if (op == 2) { t_kept = t; }
+  if (op == 3) { t = t_kept; }
+  if (ROT) {                                         // this position's and the three before it
+    var k: u32 = 0;
+    while (k < 4) : (k += 1) { if (k <= t) { angles_of(t - k); } }
+  }
+  if (!armed) { armed = true; start_step(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(sums_in, t_down);
+  @bind_local_task(up_sent, t_up);
+  @initialize_queue(iq_down, .{ .color = @get_color(c.down) });
+  @initialize_queue(oq_up, .{ .color = @get_color(c.up) });
+  if (CHAIN) {
+    @bind_local_task(seg_out, t_seg);
+    @bind_local_task(fwd_out, t_fwd);
+    @initialize_queue(oq_ch, .{ .color = @get_color(c.ch_out) });
+    if (role.up > 0) { @initialize_queue(iq_ch, .{ .color = @get_color(c.ch_in) }); }
+  }
+  if (Q) {
+    @bind_local_task(acc_in, t_acc);
+    @bind_local_task(l_in, t_l);
+    @initialize_queue(iq_ret, .{ .color = @get_color(c.ret) });
+    @initialize_queue(iq_l, .{ .color = @get_color(c.l) });
+  }
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

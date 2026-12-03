@@ -1,0 +1,262 @@
+// cell.csl — weight cell of a region (docs/design.md sections 3-5).
+//
+// What the PE does, block after block (bit b of MOE: block b is a mixture-of-experts block, else attention; EMB: block 0 is the
+// embedding lookup; HEAD: the last block is the vocabulary head):
+//   A phase  x packet from the row (stream PE) -> products of the A tile -> partial sums into the column reduce
+//   B phase  packet from the column (mid PE)   -> products of the B tile -> partial sums into the row reduce
+// In a MoE block the x packet ends with one word of four expert ids; the cell expands those experts' tiles. The
+// selection changes addresses only: lengths, routes and order are the same for every token.
+// Embedding: only the B phase. The packet is one word, the slot of the token in this column's table, or a value >= VC in
+// the columns that do not own it; the cell puts its 8 values of that token, or zeros, into the row reduce.
+// Head: only the A phase, with VC outputs (the logits of this column's tokens).
+//
+// Weights (host symbol w, u16), layer after layer of each kind; MoE layers first:
+//   MoE layer (MW = 1,760 words): 32 A slices of 36 words, then 32 B slices of 19 words
+//     A slice: 32 words of codes, 4 words of exponents.  B slice: 16 words of codes, 3 words of exponents.
+//     codes: E2M1 nibbles, four per word, nibble k counted from the top:
+//       A, word 4c + q, nibble k: input c (8), output r = 4k + q (r: gate 0..7, then up 0..7)
+//       B, word 8c' + r, nibble k: input c = 2k + c' (8), output r (8)
+//     A exponents: 4 bits per output; word q, nibble n (from the top): output 4n + q; its sum is multiplied by 2^value
+//     B exponents: 5 bits per output in bits 14..10, 9..5, 4..0; word q, field n: output 3n + q; the field is the f16
+//       exponent of the multiplier of that output's weights
+// Orders on the fabric (chosen so that the expanded tiles are contiguous):
+//   the 64 sums of a MoE A phase: [n][e][q], n = 0, 1 gate, 2, 3 up, channel 4 (n & 1) + q, e = rank of the expert
+//   the 32 activations of the B packet: [k][e][c'], channel 2k + c'
+//   attention layer (AW = 256 words): A tile 8 columns x 16 rows, then B tile 16 columns x 8 rows, f16 bits
+//   EMB: embedding table [VC tokens][8], f16 2^k.  HEAD: head weights [input 8][VC tokens], f16 2^k
+// An expanded code is the f16 value * 2^-14 (exact, code subnormals included); the factor 2^14 and the layer's base
+// exponents are applied by the mid and stream PEs.
+//
+// Colors, queues and tasks: four collectives instances (framework/csl/lib/collectives.csl), all from the generator.
+// Every queue is bound once. Order within a block: got_x, a_done, got_p, b_done; nothing overlaps on this PE.
+// Completion: after the last block the PE re-arms for the next pass, then unblocks the command stream.
+param memcpy_params;
+param NB: u16;             // blocks per pass
+param MOE: u16;            // bit b: block b is MoE
+param LM: u16;             // number of MoE blocks
+param EMB: bool;
+param HEAD: bool;
+param VC: u16;             // tokens per column (EMB, HEAD)
+param LOOP: bool;          // the passes are not tied to launches (closed token loop)
+param a_mc; param a_mc_res;
+param a_rd; param a_rd_res;
+param b_mc; param b_mc_res;
+param b_rd; param b_rd_res;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const amc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = a_mc, .res = a_mc_res });
+const ard = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = a_rd, .res = a_rd_res });
+const bmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = b_mc, .res = b_mc_res });
+const brd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = b_rd, .res = b_rd_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+
+const E: u16 = 32;                                   // experts
+const K: u16 = 4;                                    // selected per token
+const X: u16 = 8;                                    // inputs per cell (both phases, per expert)
+const OA: u16 = 16;                                  // A outputs per expert: gate 8, up 8
+const OB: u16 = 8;                                   // B outputs
+const AC: u16 = 32; const AS: u16 = 36;              // A slice: code words, all words
+const BC: u16 = 16; const BS: u16 = 19;              // B slice
+const MW: u16 = E * (AS + BS);
+const AW: u16 = X * OA + 2 * X * OB;                 // attention: A 8 x 16, B 16 x 8
+const LA: u16 = NB - LM - (if (EMB) @as(u16, 1) else 0) - (if (HEAD) @as(u16, 1) else 0);
+const AT_E: u16 = LM * MW + LA * AW;
+const AT_H: u16 = AT_E + (if (EMB) VC * OB else 0);
+const NW: u16 = AT_H + (if (HEAD) VC * X else 0);
+const AN: u16 = if (HEAD and VC > K * OA) VC else K * OA;       // longest A partial
+
+var w: [NW]u16 align(4) = @zeros([NW]u16);
+var w_ptr: [*]u16 = &w;
+var stats = @zeros([8]u32);                          // TSC: 0 x in, 1 A products done, 2 p in, 3 B products done (last block)
+var stats_ptr: [*]u32 = &stats;
+
+var x_packet = @zeros([5]u32);                       // 8 f16, then the ids word (MoE)
+var p_packet = @zeros([16]u32);                      // 32 f16 (MoE) or 16 f16
+var sel = @zeros([K]u16);
+var acc_a: [AN]f32 align(8) = @zeros([AN]f32);
+var acc_b: [OB]f32 align(8) = @zeros([OB]f32);
+var buf: [K * AS]u16 align(8) = @zeros([K * AS]u16); // the selected slices, contiguous
+var tile: [K * X * OA]u16 align(16) = @zeros([K * X * OA]u16);   // the expanded A tile, then the B tile
+var kk: [K * OA]u16 align(8) = @zeros([K * OA]u16);  // A: exponents << 7, in the order of the sums
+var mult: [K * 9]f16 align(8) = @zeros([K * 9]f16);  // B: the rows' power-of-two multipliers, [e][9] (8 used)
+
+var b: u16 = 0;                                      // block
+var moe: bool = false;                               // its kind
+fn emb() bool { return EMB and b == 0; }
+fn head() bool { return HEAD and b == NB - 1; }
+var skip: bool = false;
+var at_m: u16 = 0;                                   // word offset of the current / next MoE layer
+var at_a: u16 = 0;                                   // and attention layer
+
+var t_words = @zeros([2]u32);
+noinline fn now() u32 {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+  return t_words[0];
+}
+
+// ---------------------------------------------------------------- expert tiles
+const SH4 = [4]u16 { 0, 4, 8, 12 };                  // brings nibble k to the top
+const SH5 = [3]u16 { 0, 5, 10 };                     // brings field n to the f16 exponent
+var sh4 = SH4;
+var sh5 = SH5;
+const AS_I: i16 = @as(i16, AS);
+const BS_I: i16 = @as(i16, BS);
+const AC_I: i16 = @as(i16, AC);
+const BC_I: i16 = @as(i16, BC);
+
+fn select(at: u16, comptime n: u16) void {           // buf[e] = slice sel[e] of the 32 slices at w[at ..]
+  const d0 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> buf[i] });
+  for (@range(u16, K)) |e| {
+    @mov16(@increment_dsd_offset(d0, @as(i16, e * n), u16),
+           @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &w[at + sel[e] * n]), .extent = n }));
+  }
+}
+
+fn expand(comptime n: u16) void {                    // shifted codes -> f16 bits of value * 2^-14
+  const t = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> tile[i] });
+  @sar16(t, t, @as(u16, 3));                         // the sign fills bits 14..12
+  @and16(t, t, @as(u16, 0x8E00));                    // sign, and the three code bits at 11..9
+}
+
+fn expand_a() void {                                 // tile[c][k][e][q]: 8 columns of 64
+  select(at_m, AS);
+  @sll16(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{K * X * OA} -> tile[i] }),
+         @get_dsd(mem4d_dsd, .{ .tensor_access = |c, k, e, q|{X, 4, K, 4} -> buf[AS_I * e + 4 * c + q] }),
+         @get_dsd(mem4d_dsd, .{ .tensor_access = |c, k, e, q|{X, 4, K, 4} -> sh4[k] }));
+  expand(K * X * OA);
+  const kv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{K * OA} -> kk[i] });
+  @sll16(kv, @get_dsd(mem4d_dsd, .{ .tensor_access = |n, e, q|{4, K, 4} -> buf[AS_I * e + AC_I + q] }),
+         @get_dsd(mem4d_dsd, .{ .tensor_access = |n, e, q|{4, K, 4} -> sh4[n] }));
+  @and16(kv, kv, @as(u16, 0xF000));
+  @slr16(kv, kv, @as(u16, 5));                       // k << 7: the f32 exponent field in the high half
+}
+
+// acc_a[r] *= 2^k[r]: an integer add to the exponent (a zero sum becomes a value below 2^-110, harmless and reproducible)
+fn scale_a() void {
+  const all = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &acc_a), .extent = K * OA, .stride = 2 });
+  const hi = @increment_dsd_offset(all, 1, u16);
+  @add16(hi, hi, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{K * OA} -> kk[i] }));
+}
+
+fn expand_b() void {                                 // tile[k][e][c'][r]: 32 columns of 8. Runs while the A reduce is under way
+  select(at_m + E * AS, BS);
+  @sll16(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{K * X * OB} -> tile[i] }),
+         @get_dsd(mem4d_dsd, .{ .tensor_access = |k, e, c, r|{4, K, 2, OB} -> buf[BS_I * e + 8 * c + r] }),
+         @get_dsd(mem4d_dsd, .{ .tensor_access = |k, e, c, r|{4, K, 2, OB} -> sh4[k] }));
+  expand(K * X * OB);
+  const mw = @ptrcast([*]u16, &mult);                // the multipliers' bits
+  const mv = @get_dsd(mem1d_dsd, .{ .base_address = mw, .extent = K * 9 });
+  @sll16(@set_dsd_base_addr(@get_dsd(mem4d_dsd, .{ .tensor_access = |n, e, q|{3, K, 3} -> kk[9 * e + 3 * n + q] }), mw),
+         @get_dsd(mem4d_dsd, .{ .tensor_access = |n, e, q|{3, K, 3} -> buf[BS_I * e + BC_I + q] }),
+         @get_dsd(mem4d_dsd, .{ .tensor_access = |n, e, q|{3, K, 3} -> sh5[n] }));
+  @and16(mv, mv, @as(u16, 0x7C00));
+  const t = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &tile), .extent = K * X * OB });
+  @fmulh(t, t, @get_dsd(mem4d_dsd, .{ .tensor_access = |k, e, c, r|{4, K, 2, OB} -> mult[9 * e + r] }));
+}
+
+// ---------------------------------------------------------------- products
+// acc[0 .. rows) = sum over columns c of tile column c * xs[c], f16 x f16 exact, one f32 rounding per add, in column order.
+// The accumulator and the walking column live in DSRs loaded once (about 10 cycles per 16-row column).
+const acc_dst = @get_dsr(dsr_dest, 1);
+const acc_src = @get_dsr(dsr_src0, 1);
+const col_src = @get_dsr(dsr_src1, 1);
+fn load_gemv(t: [*]u16, acc: [*]f32, rows: u16) void {
+  const out = @get_dsd(mem1d_dsd, .{ .base_address = acc, .extent = rows });
+  @fmovs(out, 0.0);
+  @load_to_dsr(acc_dst, out, .{ .save_address = false });
+  @load_to_dsr(acc_src, out, .{ .save_address = false });
+  @load_to_dsr(col_src, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, t), .extent = rows }), .{ .save_address = true });
+}
+fn columns(xs: [*]f16, comptime at: u16, comptime n: u16) void {
+  for (@range(u16, n)) |c| { @fmachs(acc_dst, acc_src, col_src, xs[at + c]); }
+}
+
+// ---------------------------------------------------------------- the block
+task got_x() void {
+  stats[0] = now();
+  const xs = @ptrcast([*]f16, &x_packet);
+  if (moe) {
+    const ids = @ptrcast([*]u16, &x_packet[4]);
+    if (HEAD) { skip = (ids[0] & 0x80) != 0; }       // (csl/router.csl: no result is needed, the head block is left out)
+    sel[0] = ids[0] & 0x1F; sel[1] = ids[0] >> 8; sel[2] = ids[1] & 0xFF; sel[3] = ids[1] >> 8;
+    expand_a();
+    load_gemv(&tile, &acc_a, K * OA);
+  } else {
+    load_gemv(@ptrcast([*]u16, &w[if (head()) AT_H else LM * MW + at_a]), &acc_a, if (head()) VC else OA);
+  }
+  columns(xs, 0, X);
+  if (moe) { scale_a(); }
+  stats[1] = now();
+  ard.start_n(&acc_a, if (moe) K * OA else if (head()) VC else OA);
+}
+
+task a_done() void {                                 // this cell's part of the column reduce is out
+  if (head()) { next_block(); return; }
+  if (moe) { expand_b(); }
+  bmc.arm_n(&p_packet, if (moe) 16 else 8);          // (an early packet waits in the queue)
+}
+
+task got_p() void {
+  stats[2] = now();
+  const ps = @ptrcast([*]f16, &p_packet);
+  if (moe) {
+    load_gemv(&tile, &acc_b, OB);
+    columns(ps, 0, 16);
+    columns(ps, 16, 16);
+  } else if (emb()) {
+    const slot = @as(u16, p_packet[0] & 0xFFFF);
+    const out = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{OB} -> acc_b[i] });
+    if (slot < VC) {
+      @fh2s(out, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &w[AT_E + slot * OB]), .extent = OB }));
+    } else {
+      @fmovs(out, 0.0);
+    }
+  } else {
+    load_gemv(@ptrcast([*]u16, &w[LM * MW + at_a + X * OA]), &acc_b, OB);
+    columns(ps, 0, 16);
+  }
+  stats[3] = now();
+  brd.start(&acc_b);
+}
+
+task b_done() void { next_block(); }
+fn next_block() void {
+  if (moe) { at_m += MW; } else if (!emb() and !head()) { at_a += AW; }
+  b += 1;
+  if (b < NB and !(skip and head())) { arm_block(); } else { finish(); }
+}
+
+fn arm_block() void {
+  moe = ((MOE >> b) & 1) == 1;
+  if (emb()) { bmc.arm_n(&p_packet, 1); return; }
+  amc.arm_n(&x_packet, if (moe) 5 else 4);
+}
+
+fn finish() void {                                   // end of a pass: ready for the next one
+  arm_pass();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+fn arm_pass() void { b = 0; at_m = 0; at_a = 0; arm_block(); }
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) { armed = true; arm_pass(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void {
+  if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); }
+}
+
+comptime {
+  @comptime_assert(NB <= 16 and LM <= NB);
+  @bind_local_task(got_x, @get_local_task_id(a_mc_res.done));
+  @bind_local_task(a_done, @get_local_task_id(a_rd_res.done));
+  @bind_local_task(got_p, @get_local_task_id(b_mc_res.done));
+  @bind_local_task(b_done, @get_local_task_id(b_rd_res.done));
+  @export_symbol(w_ptr, "w");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

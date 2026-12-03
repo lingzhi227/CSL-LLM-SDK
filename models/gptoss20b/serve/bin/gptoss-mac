@@ -1,0 +1,30 @@
+#!/bin/sh
+# gptoss-mac: the GPT-OSS-20B service from a Mac, over the ALCF session opened with `sh ~/bin/alcf-session.sh start`.
+#
+#   gptoss-mac start | status | stop    the same commands as `gptoss` on the node
+#   gptoss-mac chat [client options]    chat here: opens a tunnel, runs the client on this machine, closes the tunnel
+#   gptoss-mac tunnel                   keep the tunnel open for other OpenAI clients (prints the base URL and the key's place)
+# GPTOSS_HOME: the repository's directory on ALCF.
+set -eu
+: "${GPTOSS_HOME:?set it to the directory on ALCF}"
+here=$(cd "$(dirname "$0")" && pwd)
+session=${ALCF_SESSION:-$HOME/bin/alcf-session.sh}
+node() { sh "$session" host "$1"; }
+remote=$GPTOSS_HOME/models/gptoss20b/serve/bin/gptoss
+cmd=${1:-help}; [ $# -gt 0 ] && shift
+case $cmd in
+  start|status|stop) node "$remote $cmd $*" ;;
+  chat|tunnel)
+    eval "$(grep -E '^alcf_(gateway|control_dir|socket)=' "$session")"
+    port=$(node "$remote port")
+    w=$(mktemp -d); chmod 700 "$w"
+    (umask 077; node "$remote key" > "$w/key")
+    (trap '' INT; exec env CS3_SSH_SOCKET="$alcf_socket" CS3_GATEWAY="${alcf_gateway#*@}" sh "$here/../../../../framework/serve/cs3-tunnel" "$port" "${alcf_gateway%%@*}") \
+      > "$w/tunnel.log" 2>&1 < /dev/null &
+    t=$!
+    trap 'kill $t 2>/dev/null || true; wait $t 2>/dev/null || true; rm -rf "$w"' EXIT
+    i=0; until curl -s -m 2 -o /dev/null "http://127.0.0.1:$port/health"; do i=$((i + 1)); [ $i -gt 30 ] && { cat "$w/tunnel.log" >&2; exit 1; }; sleep 1; done
+    if [ "$cmd" = tunnel ]; then echo "http://127.0.0.1:$port/v1, key: $w/key (Ctrl-C closes the tunnel)"; wait $t
+    else trap ':' INT; python3 "$here/../../../../framework/serve/client.py" --url "http://127.0.0.1:$port" --key-file "$w/key" "$@"; fi ;;
+  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

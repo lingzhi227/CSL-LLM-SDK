@@ -1,0 +1,35 @@
+#!/bin/sh
+# cs3-tunnel PORT [USER] [NODE]: on your laptop, forward 127.0.0.1:PORT to 127.0.0.1:PORT on an ALCF Cerebras
+# user node (default cer-usn-01), where the service runs. Ctrl-C closes it. Two hops: laptop -> gateway
+# (cerebras.alcf.anl.gov, MFA) -> the node (ALCF's internal keys); each hop forwards the same port on loopback.
+#
+#   cs3-tunnel 29846 myuser                              # a new connection (asks for the MFA passcode)
+#   CS3_SSH_SOCKET=~/.ssh/cm-alcf cs3-tunnel 29846     # ride on an open ssh ControlMaster: no new login
+#
+# Then: python3 client.py --url http://127.0.0.1:PORT (key: the launcher's `key` command on the node).
+# Nothing outlives the tunnel: the gateway's hop runs on a pty and dies when the session hangs up, and a forward added to
+# a ControlMaster is cancelled when this script ends.
+set -eu
+[ $# -ge 1 ] || { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+PORT=$1
+USER_NAME=${2:-$(id -un)}
+NODE=${3:-cer-usn-01}
+GATEWAY=${CS3_GATEWAY:-cerebras.alcf.anl.gov}
+FWD="127.0.0.1:$PORT:127.0.0.1:$PORT"
+# On the gateway: the second hop in the background, watched; it ends when this session's shell is orphaned
+# (its parent, the session's sshd, has gone) or when the hop itself fails.
+HOP="ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L $FWD $NODE & H=\$!; \
+P=\$PPID; trap 'kill \$H 2>/dev/null' EXIT HUP INT TERM; \
+while kill -0 \$P 2>/dev/null && kill -0 \$H 2>/dev/null; do sleep 5; done"
+echo "forwarding 127.0.0.1:$PORT -> $GATEWAY -> $NODE:127.0.0.1:$PORT (Ctrl-C to close)" >&2
+if [ -n "${CS3_SSH_SOCKET:-}" ]; then
+    ssh -tt -S "$CS3_SSH_SOCKET" -o ControlMaster=no -o BatchMode=yes -o ProxyCommand=false \
+        -o ExitOnForwardFailure=yes -L "$FWD" "$USER_NAME@$GATEWAY" "$HOP" &
+    S=$!
+    # `wait` returns at a signal (a foreground command would delay the trap until it ends)
+    trap 'kill $S 2>/dev/null; ssh -S "$CS3_SSH_SOCKET" -O cancel -L "$FWD" "$USER_NAME@$GATEWAY" 2>/dev/null; exit 0' INT TERM HUP
+    trap 'ssh -S "$CS3_SSH_SOCKET" -O cancel -L "$FWD" "$USER_NAME@$GATEWAY" 2>/dev/null || true' EXIT
+    wait $S
+    exit $?
+fi
+exec ssh -tt -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L "$FWD" "$USER_NAME@$GATEWAY" "$HOP"

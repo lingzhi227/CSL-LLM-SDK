@@ -12,3 +12,12 @@ simconfig.json
 .DS_Store
 __pycache__/
 *.pyc
+/hw/
+/artifacts/
+/serve.env
+.gptoss/
+
+# written by the SDK client and the compile beside them
+run_meta.json
+wsjob-*-cluster-details.json
+/compile*.log

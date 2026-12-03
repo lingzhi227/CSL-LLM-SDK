@@ -1,0 +1,5 @@
+Hi! Who are you, and what can you help me with? Keep it short.
+Write a Python function that merges two sorted lists into one sorted list, with a short explanation.
+Now turn it into a generator that merges any number of sorted iterables, and add type hints.
+What is the time and memory complexity of your last version?
+Summarise our conversation so far in two sentences.

@@ -1,0 +1,71 @@
+#!/bin/sh
+# gptoss: the GPT-OSS-20B service of one CS-3, on an ALCF Cerebras user node.
+#
+#   gptoss start [server options]   take a CS-3 through the cluster's queue, load the model, serve (detached). Loading takes about 13 min
+#                                   after the queue. The CS-3 is released after 30 min without use, by `gptoss stop`, or on an error.
+#   gptoss status                   the server's state (JSON), its cluster jobs, the last log lines
+#   gptoss chat [client options]    chat here (framework/serve/client.py)
+#   gptoss stop                     stop the server; waits until its CS-3 job has ended
+#   gptoss logs | port | key        follow the log | print the port | print the API key
+# Server options: --idle-release SECONDS, --max-hold SECONDS (models/gptoss20b/serve/main.py --help), or --stub TRANSCRIPTS (no CS-3).
+# Paths in server options must be absolute (the server runs in its state directory).
+#
+# Settings, from the file `serve.env` beside the repository's root or the environment:
+#   GPTOSS_MODEL     the checkpoint (safetensors, tokenizer.json, chat_template.jinja)
+#   GPTOSS_ARTIFACT  the compiled program (cs_*.tar.gz)
+#   GPTOSS_WAFER     the directory with its plan.json [hw/gptoss20b]
+#   GPTOSS_PYTHON    Python with the Cerebras SDK client, numpy and jinja2
+#   GPTOSS_STATE     log, key, port, pid [~/.gptoss]
+set -eu
+root=$(cd "$(dirname "$(readlink -f "$0")")/../../../.." && pwd)
+[ -f "$root/serve.env" ] && . "$root/serve.env"
+S=${GPTOSS_STATE:-$HOME/.gptoss}
+port=${GPTOSS_PORT:-$((21000 + $(id -u) % 9000))}
+log=$S/server.log; pidf=$S/pid; keyf=$S/key
+die() { echo "gptoss: $*" >&2; exit 1; }
+alive() { [ -s "$pidf" ] && kill -0 "$(cat "$pidf")" 2>/dev/null && tr '\0' ' ' < "/proc/$(cat "$pidf")/cmdline" | grep -q serve/main.py; }
+get() { printf 'header = "Authorization: Bearer %s"\n' "$(cat "$keyf")" | curl -s -m 10 -K - "http://127.0.0.1:$port$1"; }     # (the key not on the command line)
+
+cmd=${1:-help}; [ $# -gt 0 ] && shift
+case $cmd in
+  start)
+    alive && die "a server is running already (gptoss status)"
+    mkdir -p "$S/run"; chmod 700 "$S"
+    [ -s "$keyf" ] || (umask 077; head -c 24 /dev/urandom | base64 | tr -d '/+=\n' > "$keyf")
+    case " $* " in
+      *" --stub "*) ;;
+      *) w=${GPTOSS_WAFER:-hw/gptoss20b}; case $w in /*) ;; *) w=$root/$w ;; esac
+         set -- --wafer "$w" --artifact "${GPTOSS_ARTIFACT:?}" "$@" ;;
+    esac
+    rm -f "$S"/run/wsjob-* "$S"/run/run_meta.json          # (the jobs of earlier servers)
+    cd "$S/run"                                        # the SDK writes its job files here
+    nohup setsid "${GPTOSS_PYTHON:?}" -u "$root/models/gptoss20b/serve/main.py" --model "${GPTOSS_MODEL:?}" --port "$port" --key-file "$keyf" "$@" \
+      > "$log" 2>&1 < /dev/null &
+    echo $! > "$pidf"
+    sleep 3
+    alive || { tail -5 "$log" >&2; die "the server did not start"; }
+    echo "server starting (pid $(cat "$pidf"), port $port, log $log)" ;;
+  status)
+    if alive; then get /health; echo; else echo '{"status": "not running"}'; fi
+    command -v csctl > /dev/null && csctl get jobs --my-jobs 2>/dev/null | cut -c1-110
+    [ -f "$log" ] && tail -3 "$log" | cut -c1-300 ;;
+  chat) alive || die "no server is running"; exec python3 "$root/framework/serve/client.py" --url "http://127.0.0.1:$port" --key-file "$keyf" "$@" ;;
+  stop)
+    if alive; then
+      p=$(cat "$pidf"); kill -TERM "$p"
+      i=0; while kill -0 "$p" 2>/dev/null; do i=$((i + 1)); [ $i -gt 300 ] && die "pid $p still runs after 5 min"; sleep 1; done
+      tail -2 "$log"
+    else echo "no server is running"; fi
+    for j in $(cat "$S/run/run_meta.json" 2>/dev/null | grep -o '"wsjob-[a-z0-9]*"' | tr -d '"' | sort -u); do      # the SDK lists this server's jobs there
+      i=0
+      while row=$(csctl get jobs --my-jobs 2>/dev/null | grep "$j"); do
+        case $row in *QUEUED*) csctl cancel job "$j" ;; esac             # a job still in the queue does not end with the server
+        i=$((i + 1)); [ $i -gt 60 ] && die "job $j is still listed: csctl cancel job $j"; sleep 5
+      done
+      echo "job $j has ended"
+    done ;;
+  logs) exec tail -n 40 -f "$log" ;;
+  port) echo "$port" ;;
+  key) cat "$keyf"; echo ;;
+  *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

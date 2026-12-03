@@ -1,0 +1,10 @@
+{
+  "name": "Qwen3.8-27B-FP8, release rc3",
+  "build": "sh models/qwen38/tools/build_rc3.sh",
+  "layout": "models/qwen38/debug/ib/wafer/layout.csl",
+  "flags": "--arch=wse3 --fabric-dims=762,1172 --fabric-offsets=4,1 --memcpy --channels=1 --params=MEMCPYH2D_DATA_1_ID:10",
+  "compile_mem_gb": 48,
+  "compile_hours": 1.5,
+  "key": "2107f05798d079edcbda36728bdf054b",
+  "content": "92bde4a0039deb868414b91437a52826824b7f41cdcd80a11543f8f10dc4fb8b"
+}

@@ -1,0 +1,12 @@
+// chunks.csl — how the n filled slots of a page are cut into chunks (csl/cache.csl, csl/softmax.csl; ref/pool_engine.py chunk_len).
+//
+// The cache PEs send the scores chunk by chunk and go on computing while the softmax PE turns the earlier ones into weights, so its
+// work overlaps theirs. Per chunk the softmax PE spends about 500 cycles and the cache PEs about 300 whatever its length (and about 100 and 230
+// per slot): few, long chunks. Up to ONE slots a single chunk is fastest, two up to 32.
+const CM: u16 = 16;                                  // longest chunk
+const ONE: u16 = 6;
+fn len(n: u16) u16 { return if (n <= ONE) n else if (n <= 2 * CM) (n + 1) >> 1 else CM; }
+fn count(n: u16) u16 { return if (n <= ONE) 1 else if (n <= 2 * CM) 2 else (n + CM - 1) >> 4; }
+fn most(comptime sf: u16) u16 {                      // most chunks a page of sf slots can have
+  return if (sf <= ONE) 1 else if (sf <= 2 * CM) 2 else (sf + CM - 1) / CM;
+}

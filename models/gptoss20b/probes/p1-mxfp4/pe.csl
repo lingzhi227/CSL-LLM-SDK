@@ -1,0 +1,162 @@
+// P1: cycle costs of the MXFP4 cell kernels, one PE, f16 runtime format.
+//
+// A cell holds, per layer, 32 experts' slices. Orientation A (gate/up): COLS inputs x ROWS outputs per expert.
+// Codes are E2M1 nibbles, four per u16 word. Word w of an expert's slice holds entries w, NW + w, 2 NW + w, 3 NW + w
+// (k-th nibble from the top), so expanding nibble k of all words gives NW consecutive entries of the tile
+// (column after column).
+//
+//   f16 of an E2M1 code = value * 2^-14 exactly: sign at bit 15, the 3 code bits at 11..9 (the code's subnormal 0.5
+//   lands in f16's subnormals, so no case split):  ((w << 4k) >>arith 3) & 0x8E00
+//
+// Selected experts (sel[0..4)) -> tile [4 experts][COLS columns][ROWS rows] -> acc[4 * ROWS] -> scaled per row by
+// 2^k (an integer add to the f32 exponent field).
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+
+const E: u16 = 32;              // experts
+const K: u16 = 4;               // selected
+const COLS: u16 = 8;
+const ROWS: u16 = 16;
+const N: u16 = COLS * ROWS;     // 128 weights per expert
+const NW: u16 = N / 4;          // 32 words
+
+var words: [E * NW]u16 align(16) = @zeros([E * NW]u16);
+var exps: [E * ROWS]u16 align(16) = @zeros([E * ROWS]u16);        // k << 7 (added to the high half of an f32)
+var xs: [COLS]u16 align(16) = @zeros([COLS]u16);                   // f16 bits
+var sel = @zeros([K]u16);
+var buf: [K * NW]u16 align(16) = @zeros([K * NW]u16);             // the selected packed words
+var tiles: [K * N]u16 align(16) = @zeros([K * N]u16);             // decoded f16 bits
+var ahead: [E * N]u16 align(16) = @zeros([E * N]u16);             // all experts decoded (decode-ahead)
+var acc: [3 * K * ROWS]f32 align(16) = @zeros([3 * K * ROWS]f32);
+var cycles = @zeros([24]u32);
+var sh = [4]u16 { 0, 4, 8, 12 };
+
+var words_p: [*]u16 = &words; var exps_p: [*]u16 = &exps; var xs_p: [*]u16 = &xs; var sel_p: [*]u16 = &sel;
+var tiles_p: [*]u16 = &tiles; var acc_p: [*]f32 = &acc; var cycles_p: [*]u32 = &cycles;
+
+var t_buf = @zeros([tsc.tsc_size_words]u16);
+fn now() u32 {
+  tsc.get_timestamp(&t_buf);
+  return @as(u32, t_buf[0]) | (@as(u32, t_buf[1]) << 16);
+}
+
+// ---- 1. decode the selected words, contiguous: three ops over 4 x 128 entries ----------------------------------
+const NB: u16 = K * NW;
+const NB_I: i16 = @as(i16, NB);
+// nibble-major: entries [k][i], i over the 128 selected words
+const src_ki = @get_dsd(mem4d_dsd, .{ .tensor_access = |k, i|{4, NB} -> buf[i] });
+const shift_ki = @get_dsd(mem4d_dsd, .{ .tensor_access = |k, i|{4, NB} -> sh[k] });
+// destination: expert e's entries are [e][k][w]; word i = NW e + w
+const dst_ki = @get_dsd(mem4d_dsd, .{ .tensor_access = |k, e, w|{4, K, NW} -> tiles[@as(i16, N) * e + @as(i16, NW) * k + w] });
+const tiles_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{K * N} -> tiles[i] });
+fn decode_selected() void {
+  @sll16(dst_ki, src_ki, shift_ki);
+  @sar16(tiles_all, tiles_all, @as(u16, 3));
+  @and16(tiles_all, tiles_all, @as(u16, 0x8E00));
+}
+
+const nw_dst = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NW} -> buf[i] });
+const nw_src = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NW} -> words[i] });
+fn select_words() void {
+  for (@range(u16, K)) |r| {
+    @mov16(@increment_dsd_offset(nw_dst, @as(i16, r * NW), u16), @increment_dsd_offset(nw_src, @as(i16, sel[r] * NW), u16));
+  }
+}
+
+// ---- 2. per expert, straight from the packed slice (no copy) ---------------------------------------------------
+const one_src = @get_dsd(mem4d_dsd, .{ .tensor_access = |k, i|{4, NW} -> words[i] });
+const one_shift = @get_dsd(mem4d_dsd, .{ .tensor_access = |k, i|{4, NW} -> sh[k] });
+const one_dst = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> tiles[i] });
+fn decode_one(e: u16, r: u16) void {
+  @sll16(@increment_dsd_offset(one_dst, @as(i16, r * N), u16), @increment_dsd_offset(one_src, @as(i16, e * NW), u16), one_shift);
+}
+fn decode_direct() void {
+  for (@range(u16, K)) |r| { decode_one(sel[r], r); }
+  @sar16(tiles_all, tiles_all, @as(u16, 3));
+  @and16(tiles_all, tiles_all, @as(u16, 0x8E00));
+}
+
+// ---- 3. all 32 experts ahead of time (while the cell is idle) ---------------------------------------------------
+const CH: u16 = 4;                                                   // experts per chunk
+const ah_src = @get_dsd(mem4d_dsd, .{ .tensor_access = |k, e, w|{4, CH, NW} -> words[@as(i16, NW) * e + w] });
+const ah_shift = @get_dsd(mem4d_dsd, .{ .tensor_access = |k, e, w|{4, CH, NW} -> sh[k] });
+const ah_dst = @get_dsd(mem4d_dsd, .{ .tensor_access = |k, e, w|{4, CH, NW} -> ahead[@as(i16, N) * e + @as(i16, NW) * k + w] });
+const ah_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CH * N} -> ahead[i] });
+fn decode_ahead_chunk(c: u16) void {
+  const d = @increment_dsd_offset(ah_all, @as(i16, c * CH * N), u16);
+  @sll16(@increment_dsd_offset(ah_dst, @as(i16, c * CH * N), u16), @increment_dsd_offset(ah_src, @as(i16, c * CH * NW), u16), ah_shift);
+  @sar16(d, d, @as(u16, 3));
+  @and16(d, d, @as(u16, 0x8E00));
+}
+
+// ---- 4. the A-phase products: acc[16 r ..] += tile column * x ---------------------------------------------------
+const acc_dst = @get_dsr(dsr_dest, 1);
+const acc_src = @get_dsr(dsr_src0, 1);
+const col_src = @get_dsr(dsr_src1, 1);
+fn x16() [*]f16 { return @ptrcast([*]f16, &xs); }
+fn step(v: f16) void { @fmachs(acc_dst, acc_src, col_src, v); }
+
+// tile at run-time address t, accumulator at run-time address a
+fn gemv(t: [*]u16, a: [*]f32, comptime use_map: bool) void {
+  const out = @get_dsd(mem1d_dsd, .{ .base_address = a, .extent = ROWS });
+  @load_to_dsr(acc_dst, out, .{ .save_address = false });
+  @load_to_dsr(acc_src, out, .{ .save_address = false });
+  @load_to_dsr(col_src, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, t), .extent = ROWS }), .{ .save_address = true });
+  const x = x16();
+  if (use_map) {
+    @map(step, @get_dsd(mem1d_dsd, .{ .base_address = x, .extent = COLS }));
+  } else {
+    for (@range(u16, COLS)) |c| { @fmachs(acc_dst, acc_src, col_src, x[c]); }
+  }
+}
+const acc_A = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{K * ROWS} -> acc[i] });
+fn products_tiles() void {
+  @fmovs(acc_A, 0.0);
+  for (@range(u16, K)) |r| { gemv(@ptrcast([*]u16, &tiles[r * N]), @ptrcast([*]f32, &acc[r * ROWS]), false); }
+}
+const acc_B = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{K * ROWS} -> acc[@as(i16, K * ROWS) + i] });
+fn products_ahead(comptime use_map: bool) void {     // straight from the decoded-ahead tiles of the selected experts
+  @fmovs(acc_B, 0.0);
+  for (@range(u16, K)) |r| {
+    gemv(@ptrcast([*]u16, &ahead[sel[r] * N]), @ptrcast([*]f32, &acc[(K + r) * ROWS]), use_map);
+  }
+}
+
+// ---- 5. per-row power-of-two scales: add (k << 7) to the high half of each f32 ------------------------------------
+fn scale_rows(comptime at: u16) void {
+  for (@range(u16, K)) |r| {
+    const hi = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &acc[at + r * ROWS]), .extent = ROWS, .stride = 2 });
+    const h1 = @increment_dsd_offset(hi, 1, u16);
+    @add16(h1, h1, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &exps[sel[r] * ROWS]), .extent = ROWS }));
+  }
+}
+
+// ---- 6. single ops, for the cost table: cycles[12 ..] -------------------------------------------------------------
+const b128 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{128} -> tiles[i] });
+const b512 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{512} -> tiles[i] });
+
+fn f_run() void {
+  tsc.enable_tsc();
+  var t0 = now(); cycles[0] = now() - t0;
+  t0 = now(); select_words(); cycles[1] = now() - t0;
+  t0 = now(); decode_selected(); cycles[2] = now() - t0;
+  t0 = now(); products_tiles(); cycles[3] = now() - t0;
+  t0 = now(); scale_rows(0); cycles[4] = now() - t0;
+  t0 = now(); for (@range(u16, E / CH)) |c| { decode_ahead_chunk(c); } cycles[5] = now() - t0;
+  t0 = now(); products_ahead(false); cycles[6] = now() - t0;
+  t0 = now(); products_ahead(true); cycles[7] = now() - t0;
+  scale_rows(K * ROWS);
+  t0 = now(); decode_direct(); cycles[8] = now() - t0;
+  const keep = tiles[0];
+  t0 = now(); @mov16(b512, b512); cycles[12] = now() - t0;
+  t0 = now(); @and16(b512, b512, @as(u16, 0x8E00)); cycles[13] = now() - t0;
+  t0 = now(); @mov16(b128, b128); cycles[14] = now() - t0;
+  tiles[0] = keep;
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(words_p, "words"); @export_symbol(exps_p, "exps"); @export_symbol(xs_p, "xs"); @export_symbol(sel_p, "sel");
+  @export_symbol(tiles_p, "tiles"); @export_symbol(acc_p, "acc"); @export_symbol(cycles_p, "cycles"); @export_symbol(f_run);
+}

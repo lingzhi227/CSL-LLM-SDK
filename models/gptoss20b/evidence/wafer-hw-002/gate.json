@@ -1,0 +1,93 @@
+{
+ "long_32000": {
+  "tokens": 259,
+  "equal": 258,
+  "ties": 1,
+  "fails": 0,
+  "close_calls": 17,
+  "differences": [
+   {
+    "step": 44,
+    "wafer": 4242,
+    "golden": 220,
+    "below": 0.0815,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ },
+ "long_8000": {
+  "tokens": 257,
+  "equal": 257,
+  "ties": 0,
+  "fails": 0,
+  "close_calls": 21,
+  "differences": []
+ },
+ "long_64000": {
+  "tokens": 382,
+  "equal": 379,
+  "ties": 3,
+  "fails": 0,
+  "close_calls": 34,
+  "differences": [
+   {
+    "step": 118,
+    "wafer": 11666,
+    "golden": 30005,
+    "below": 0.0241,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 140,
+    "wafer": 45440,
+    "golden": 5585,
+    "below": 0.095,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 327,
+    "wafer": 484,
+    "golden": 382,
+    "below": 0.0172,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ },
+ "long_130000": {
+  "tokens": 419,
+  "equal": 416,
+  "ties": 3,
+  "fails": 0,
+  "close_calls": 44,
+  "differences": [
+   {
+    "step": 292,
+    "wafer": 316,
+    "golden": 26,
+    "below": 0.0032,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 394,
+    "wafer": 1952,
+    "golden": 26386,
+    "below": 0.0448,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 416,
+    "wafer": 39231,
+    "golden": 6411,
+    "below": 0.0247,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ }
+}

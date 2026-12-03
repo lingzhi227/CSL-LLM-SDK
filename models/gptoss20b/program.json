@@ -1,0 +1,10 @@
+{
+  "name": "GPT-OSS-20B, version 2",
+  "build": "sh models/gptoss20b/tools/build.sh",
+  "layout": "hw/gptoss20b/layout.csl",
+  "flags": "--arch=wse3 --fabric-dims=762,1172 --fabric-offsets=4,1 --memcpy --channels=16",
+  "compile_mem_gb": 64,
+  "compile_hours": 0.4,
+  "key": "3b6f204bb88f21d671570c2669b7ea41",
+  "content": "6dc9ea3384aa5f4e29a15af81610586f0628b8dc7e79e96c7cd188a536abaad0"
+}

@@ -1,0 +1,168 @@
+{
+ "chat_lisbon": {
+  "tokens": 811,
+  "equal": 810,
+  "ties": 1,
+  "fails": 0,
+  "close_calls": 125,
+  "differences": [
+   {
+    "step": 712,
+    "wafer": 945,
+    "golden": 7598,
+    "below": 0.0025,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ },
+ "chinese_history": {
+  "tokens": 356,
+  "equal": 354,
+  "ties": 2,
+  "fails": 0,
+  "close_calls": 47,
+  "differences": [
+   {
+    "step": 144,
+    "wafer": 21280,
+    "golden": 34713,
+    "below": 0.0324,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 345,
+    "wafer": 8530,
+    "golden": 51491,
+    "below": 0.1606,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ },
+ "code_lru": {
+  "tokens": 1200,
+  "equal": 1197,
+  "ties": 3,
+  "fails": 0,
+  "close_calls": 88,
+  "differences": [
+   {
+    "step": 52,
+    "wafer": 2973,
+    "golden": 3490,
+    "below": 0.0038,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 974,
+    "wafer": 622,
+    "golden": 4396,
+    "below": 0.0217,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 1180,
+    "wafer": 1617,
+    "golden": 290,
+    "below": 0.0001,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ },
+ "json_tool": {
+  "tokens": 444,
+  "equal": 444,
+  "ties": 0,
+  "fails": 0,
+  "close_calls": 36,
+  "differences": []
+ },
+ "long_130000": {
+  "tokens": 421,
+  "equal": 420,
+  "ties": 0,
+  "fails": 1,
+  "close_calls": 38,
+  "differences": [
+   {
+    "step": 200,
+    "wafer": 1698,
+    "golden": 506,
+    "below": 0.0701,
+    "runner_up": false,
+    "ok": false
+   }
+  ]
+ },
+ "long_32000": {
+  "tokens": 260,
+  "equal": 260,
+  "ties": 0,
+  "fails": 0,
+  "close_calls": 17,
+  "differences": []
+ },
+ "long_64000": {
+  "tokens": 366,
+  "equal": 365,
+  "ties": 1,
+  "fails": 0,
+  "close_calls": 27,
+  "differences": [
+   {
+    "step": 136,
+    "wafer": 47576,
+    "golden": 2075,
+    "below": 0.2125,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ },
+ "long_8000": {
+  "tokens": 257,
+  "equal": 257,
+  "ties": 0,
+  "fails": 0,
+  "close_calls": 21,
+  "differences": []
+ },
+ "math_trains": {
+  "tokens": 1200,
+  "equal": 1197,
+  "ties": 3,
+  "fails": 0,
+  "close_calls": 201,
+  "differences": [
+   {
+    "step": 302,
+    "wafer": 316,
+    "golden": 395,
+    "below": 0.0012,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 331,
+    "wafer": 2632,
+    "golden": 623,
+    "below": 0.0184,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 845,
+    "wafer": 1577,
+    "golden": 6052,
+    "below": 0.0061,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ }
+}

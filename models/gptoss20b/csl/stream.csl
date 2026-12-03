@@ -1,0 +1,259 @@
+// stream.csl — stream PE: owner of 8 values of the hidden vector h (docs/design.md section 5).
+//
+// Per block:
+//   x = f16(h * scale): sent along the row (A multicast). The norm factor is not applied here; it multiplies the sums.
+//   partial = [sum of h^2 (, 32 router products of x)]: column reduce to the router PE.
+//   MoE: the router's record comes back along the column: one word of expert ids, passed on along the row behind x,
+//        then the 4 expert weights p, from which this PE forms its share of the bias, sum_e p_e * bias[id_e].
+//   total = the 8 sums of the B phase (row reduce, this PE is the root): h += total * cb + bias.
+//   Attention blocks have a fixed bias (o_proj's).
+// EMB: block 0 only receives: h = total * cb (the token's row). HEAD: the last block only sends x (the final norm's scale; its factor
+// does not change which logit is largest).
+// A pass starts on f_run (tests), or by itself (LOOP): the embedding block waits for its row, which comes when the router PE
+// has a token; in the other regions (ho.recv) the pass starts when the previous region's h arrives (8 f32 on their own color and
+// queue). At the end of a pass (ho.send) h goes on to the next region from a copy, so the next pass can start at once; if the previous
+// copy has not left yet (the next region is still busy), this pass ends when it has. Nothing else paces the regions: an early h waits in
+// the receiver's queue and on the route.
+//
+// Host symbols: h (8 f32, read and written); c32 (f32): per block [scale 8 | cb | bias 8 (attention)], then per MoE layer bias[32][8];
+//   w (f16 bits): per MoE layer the router columns [input 8][output 32]; dbg (f32): block 0's total and x.
+// Numerics: f32, except x (f16, round to nearest even). Order of the sum of squares: halving, s[0:4] += s[4:8],
+//   s[0:2] += s[2:4], s[0] += s[1].
+// Queues: all bound once by the collectives instances. A block starts when the previous one's residual is done, so no
+// two blocks overlap on this PE.
+param memcpy_params;
+param NB: u16;
+param MOE: u16;
+param LM: u16;
+param EMB: bool;
+param HEAD: bool;
+param LOOP: bool;
+param a_mc; param a_mc_res;          // root of the row multicast
+param b_rd; param b_rd_res;          // root of the row reduce
+param n_rd; param n_rd_res;          // column reduce to the router PE
+param r_mc; param r_mc_res;          // the router's record on the column
+param ho;                            // hand-off: .recv .c_in .send .c_out
+param ho_res;                        // .iq .oq .ut_in .ut_out .t_in .t_out
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const amc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = a_mc, .res = a_mc_res });
+const brd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = b_rd, .res = b_rd_res });
+const nrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = n_rd, .res = n_rd_res });
+const rmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = r_mc, .res = r_mc_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+
+const X: u16 = 8;
+const E: u16 = 32;
+const K: u16 = 4;
+const CB: u16 = 2 * X + 1;                            // c32 words per block
+const NP: u16 = 1 + E;                                // partial: sum of squares, router products
+
+var h: [X]f32 align(8) = @zeros([X]f32);
+var c32: [NB * CB + LM * E * X]f32 align(8) = @zeros([NB * CB + LM * E * X]f32);
+var w: [if (LM > 0) LM * X * E else 1]u16 align(8) = @zeros([if (LM > 0) LM * X * E else 1]u16);
+var dbg = @zeros([2 * X]f32);
+var stats = @zeros([8 + NB]u32);                     // 0 pass start, 1 .. see stamps; 8 + b: end of block b
+var h_ptr: [*]f32 = &h; var c32_ptr: [*]f32 = &c32; var w_ptr: [*]u16 = &w;
+var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
+
+var a32: [X]f32 align(8) = @zeros([X]f32);
+var sq: [X]f32 align(8) = @zeros([X]f32);
+var x16: [X]f16 align(8) = @zeros([X]f16);
+var part: [NP]f32 align(8) = @zeros([NP]f32);
+var total: [X]f32 align(8) = @zeros([X]f32);
+var bias: [X]f32 align(8) = @zeros([X]f32);
+var rec = @zeros([K]u32);                             // the ids word, then p[4]
+var ids = @zeros([1]u32);
+
+var b: u16 = 0;
+var m: u16 = 0;                                       // MoE layer index
+var moe: bool = false;
+fn emb() bool { return EMB and b == 0; }
+fn head() bool { return HEAD and b == NB - 1; }
+var skip: bool = false;
+// what of the current block has happened (reset at its start)
+var x_out: bool = false;                              // the x words have left
+var have_ids: bool = false;
+var ids_out: bool = false;                            // the ids have been passed on
+var have_bias: bool = false;
+var have_total: bool = false;
+
+var t_words = @zeros([2]u32);
+noinline fn now() u32 {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+  return t_words[0];
+}
+fn v(comptime a: [*]f32, comptime at: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, at);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[o + i] });
+}
+
+const acc_dst = @get_dsr(dsr_dest, 1);
+const acc_src = @get_dsr(dsr_src0, 1);
+const col_src = @get_dsr(dsr_src1, 1);
+
+fn start_block() void {
+  moe = ((MOE >> b) & 1) == 1;
+  x_out = false; have_ids = false; ids_out = false; have_bias = false; have_total = false;
+  if (!head()) { brd.start(&total); }                 // (root: both arms of the row reduce)
+  if (emb()) { return; }
+  if (moe) { rmc.arm_n(&ids, 1); }
+  @fmuls(v(&a32, 0, X), v(&h, 0, X), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &c32[b * CB]), .extent = X }));
+  const x_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> x16[i] });
+  @fs2h(x_dsd, v(&a32, 0, X));
+  amc.send_n(@ptrcast([*]u32, &x16), X / 2);
+  if (head()) { return; }
+  @fmuls(v(&sq, 0, X), v(&h, 0, X), v(&h, 0, X));
+  @fadds(v(&sq, 0, 4), v(&sq, 0, 4), v(&sq, 4, 4));
+  @fadds(v(&sq, 0, 2), v(&sq, 0, 2), v(&sq, 2, 2));
+  part[0] = sq[0] + sq[1];
+  if (moe) {
+    const z = v(&part, 1, E);
+    @fmovs(z, 0.0);
+    @load_to_dsr(acc_dst, z, .{ .save_address = false });
+    @load_to_dsr(acc_src, z, .{ .save_address = false });
+    @load_to_dsr(col_src, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &w[m * X * E]), .extent = E }),
+                 .{ .save_address = true });
+    for (@range(u16, X)) |c| { @fmachs(acc_dst, acc_src, col_src, x16[c]); }
+    nrd.start_n(&part, NP);
+  } else {
+    nrd.start_n(&part, 1);
+  }
+  if (b == (if (EMB) @as(u16, 1) else 0)) {
+    stats[1] = now();
+    @fh2s(v(&dbg, X, X), x_dsd);
+  }
+}
+
+fn pass_ids_on() void {                               // one A multicast at a time: the ids follow the x words
+  if (x_out and have_ids and !ids_out) { ids_out = true; amc.send_n(&ids, 1); }
+}
+task x_sent() void {
+  x_out = true;
+  if (head()) { stats[8 + b] = now(); finish(); return; }
+  pass_ids_on();
+}   // (after the ids' own send: nothing left to pass on)
+task partial_out() void {}                            // this PE's part of the norm reduce is forwarded
+
+task record_in() void {
+  if (!have_ids) {
+    have_ids = true;
+    rmc.arm_n(&rec, K);
+    pass_ids_on();
+    return;
+  }
+  const p = @ptrcast([*]f32, &rec);                   // bias = sum over ranks of p_e * bias[id_e], rank order
+  const id = @ptrcast([*]u16, &ids);
+  if (HEAD) { skip = (id[0] & 0x80) != 0; }          // (csl/router.csl: no result is needed, the head block is left out)
+  const at = NB * CB + m * E * X;
+  @fmovs(v(&bias, 0, X), 0.0);
+  for (@range(u16, K)) |e| {
+    const half = id[e >> 1];
+    const x_id = if ((e & 1) == 0) half & 0x1F else half >> 8;
+    @fmacs(v(&bias, 0, X), v(&bias, 0, X),
+           @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &c32[at + x_id * X]), .extent = X }), p[e]);
+  }
+  have_bias = true;
+  residual();
+}
+
+task total_in() void {
+  if (b == (if (EMB) @as(u16, 1) else 0)) { @fmovs(v(&dbg, 0, X), v(&total, 0, X)); stats[2] = now(); }
+  have_total = true;
+  residual();
+}
+
+fn residual() void {
+  if (!have_total or (moe and !have_bias)) { return; }
+  const t = v(&total, 0, X);
+  @fmuls(t, t, c32[b * CB + X]);
+  if (emb()) { @fmovs(v(&h, 0, X), 0.0); }
+  if (moe) {
+    @fadds(t, t, v(&bias, 0, X));
+    m += 1;
+  } else {
+    @fadds(t, t, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &c32[b * CB + X + 1]), .extent = X }));
+  }
+  @fadds(v(&h, 0, X), v(&h, 0, X), t);
+  stats[8 + b] = now();
+  b += 1;
+  if (b < NB and !(skip and head())) { start_block(); } else { finish(); }
+}
+
+// ---- hand-off ----
+const iq_ho = @get_input_queue(if (ho.recv) ho_res.iq else 2);
+const oq_ho = @get_output_queue(if (ho.send) ho_res.oq else 2);
+const t_ho_in = @get_local_task_id(if (ho.recv) ho_res.t_in else a_mc_res.start);
+const t_ho_out = @get_local_task_id(if (ho.send) ho_res.t_out else a_mc_res.start);
+var hout: [X]f32 = @zeros([X]f32);
+var out_busy: bool = false;
+var out_wait: bool = false;                           // a finished pass waits for hout
+fn receive_h() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &h), .extent = X }),
+         @get_dsd(fabin_dsd, .{ .extent = X, .input_queue = iq_ho }),
+         .{ .async = true, .ut_id = @get_ut_id(if (ho.recv) ho_res.ut_in else 2), .activate = t_ho_in });
+}
+task h_in() void { stats[0] = now(); start_block(); }
+fn send_h() void {
+  out_busy = true;
+  @fmovs(v(&hout, 0, X), v(&h, 0, X));
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = X, .output_queue = oq_ho }),
+         @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &hout), .extent = X }),
+         .{ .async = true, .ut_id = @get_ut_id(if (ho.send) ho_res.ut_out else 2), .activate = t_ho_out });
+}
+task h_out() void {
+  out_busy = false;
+  if (out_wait) { out_wait = false; finish(); }
+}
+
+fn finish() void {                                    // end of a pass
+  if (ho.send) {
+    if (out_busy) { out_wait = true; return; }
+    send_h();
+  }
+  b = 0; m = 0;
+  next_pass();
+}
+fn next_pass() void {
+  if (!LOOP) {
+    if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); }
+  } else if (ho.recv) {
+    receive_h();
+  } else {
+    stats[0] = now();
+    start_block();
+  }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (LOOP and !armed) { @activate(t_start); }
+  armed = true;
+  sys_mod.unblock_cmd_stream();
+}
+task start() void { if (LOOP) { next_pass(); } else { stats[0] = now(); start_block(); } }
+const t_start = @get_local_task_id(a_mc_res.start);
+fn f_run() void {
+  if (LOOP) { sys_mod.unblock_cmd_stream(); return; }
+  @activate(t_start);
+  if (rc.run()) { sys_mod.unblock_cmd_stream(); }
+}
+
+comptime {
+  @bind_local_task(start, t_start);
+  if (ho.recv) { @bind_local_task(h_in, t_ho_in); @initialize_queue(iq_ho, .{ .color = @get_color(ho.c_in) }); }
+  if (ho.send) { @bind_local_task(h_out, t_ho_out); @initialize_queue(oq_ho, .{ .color = @get_color(ho.c_out) }); }
+  @bind_local_task(x_sent, @get_local_task_id(a_mc_res.done));
+  @bind_local_task(total_in, @get_local_task_id(b_rd_res.done));
+  @bind_local_task(partial_out, @get_local_task_id(n_rd_res.done));
+  @bind_local_task(record_in, @get_local_task_id(r_mc_res.done));
+  @export_symbol(h_ptr, "h");
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(w_ptr, "w");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}
