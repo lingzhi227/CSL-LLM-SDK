@@ -1,0 +1,86 @@
+// hroot.csl: a PE of row RH of the vocabulary strip, the root of its column for the head's packets (docs/design.md sections 8, 13). It holds no tokens.
+//
+// Two streams share the table: the target's hidden vectors (from csl/merge.csl) and the drafter's vectors for its head (from its array), 64 f16 of each per column. All columns must send them in one order. One
+// PE of the row, the decider, says which: when a packet of a stream has reached it, it tells the row and the driver [kind], 0 target or 1 drafter. Every PE sends [kind, 32 words] up and down its
+// column as soon as the packet of the next kind is there. The target's vectors also go to the drafter's array, which needs them to start a chain.
+param memcpy_params;
+param DECIDER: bool;
+param HAS: bool;                     // there is a drafter
+param c;                             // .target .draft .to_draft .kind .x
+param res;                           // .iq_t .iq_d .iq_k .oq_x .oq_h .oq_k, .ut_* and .t_* of t d k x h
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const N: u16 = 32;
+var from_t = @zeros([1 + N]u32);
+var from_d = @zeros([1 + N]u32);
+var kind = @zeros([1]u32);
+var said = @zeros([1]u32);
+var have = [2]bool{ false, false };
+var order = [4]u16{ 0, 0, 0, 0 };                    // kinds to send, a ring
+var o_in: u16 = 0;
+var o_out: u16 = 0;
+var parts: u16 = 0;                                  // sends of the current packet under way
+
+fn tid(comptime t: u16) local_task_id { return @get_local_task_id(t); }
+fn next_t() void { @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> from_t[1 + i] }), @get_dsd(fabin_dsd, .{ .extent = N, .input_queue = @get_input_queue(res.iq_t) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_t), .activate = tid(res.t_t) }); }
+fn next_d() void { if (HAS) { @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> from_d[1 + i] }), @get_dsd(fabin_dsd, .{ .extent = N, .input_queue = @get_input_queue(res.iq_d) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_d), .activate = tid(res.t_d) }); } }
+fn next_k() void { if (!DECIDER) { @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> kind[i] }), @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(if (DECIDER) 2 else res.iq_k) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_k), .activate = tid(res.t_k) }); } }
+fn queue(k: u16) void { order[o_in] = k; o_in = (o_in + 1) & 3; }
+fn here(k: u16) void {
+  have[k] = true;
+  if (DECIDER) {
+    said[0] = @as(u32, k);
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(if (DECIDER) res.oq_k else 2) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> said[i] }));
+    queue(k);
+  }
+  go();
+}
+noinline fn go() void {
+  if (parts != 0 or o_in == o_out) { return; }
+  const k = order[o_out];
+  if (!have[k]) { return; }
+  parts = if (HAS and k == 0) 2 else 1;
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 1 + N, .output_queue = @get_output_queue(res.oq_x) }), @get_dsd(mem1d_dsd, .{ .base_address = if (k == 0) &from_t else &from_d, .extent = 1 + N }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_x), .activate = tid(res.t_x) });
+  if (HAS and k == 0) {
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = N, .output_queue = @get_output_queue(res.oq_h) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> from_t[1 + i] }),
+           .{ .async = true, .ut_id = @get_ut_id(res.ut_h), .activate = tid(res.t_h) });
+  }
+}
+fn out() void {
+  parts -= 1;
+  if (parts > 0) { return; }
+  const k = order[o_out];
+  o_out = (o_out + 1) & 3;
+  have[k] = false;
+  if (k == 0) { next_t(); } else { next_d(); }
+  go();
+}
+task t_in() void { here(0); }
+task d_in() void { here(1); }
+task k_in() void { queue(@as(u16, kind[0])); next_k(); go(); }
+task x_out() void { out(); }
+task h_out() void { out(); }
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) { armed = true; from_d[0] = 1; next_t(); next_d(); next_k(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(t_in, tid(res.t_t));
+  @bind_local_task(d_in, tid(res.t_d));
+  @bind_local_task(k_in, tid(res.t_k));
+  @bind_local_task(x_out, tid(res.t_x));
+  @bind_local_task(h_out, tid(res.t_h));
+  @initialize_queue(@get_input_queue(res.iq_t), .{ .color = @get_color(c.target) });
+  @initialize_queue(@get_output_queue(res.oq_x), .{ .color = @get_color(c.x) });
+  if (HAS) {
+    @initialize_queue(@get_input_queue(res.iq_d), .{ .color = @get_color(c.draft) });
+    @initialize_queue(@get_output_queue(res.oq_h), .{ .color = @get_color(c.to_draft) });
+  }
+  if (DECIDER) { @initialize_queue(@get_output_queue(res.oq_k), .{ .color = @get_color(c.kind) }); } else { @initialize_queue(@get_input_queue(res.iq_k), .{ .color = @get_color(c.kind) }); }
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

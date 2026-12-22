@@ -1,15 +1,18 @@
 // driver.csl: the token loop (docs/design.md section 8). One PE, in the vocabulary strip.
 //
-// It sends [token, tag] to all vocabulary PEs: the token's embedding goes into the first region, the tag (its position, bits 17 .. 0) travels with it. The results [logit, token] come back from the
-// two halves of the pick column, one pair per position, in order. The host writes a prompt, launches f_run, which returns at once, polls cnt and reads log: it is not in the loop.
+// It sends [token and flags, tag] to all vocabulary PEs: the token's embedding goes into the first region, the tag (its position, bits 17 .. 0) travels with it. The results [logit, token] come back from
+// the two halves of the pick column, with their kind from csl/hroot.csl: 0 the target's, one per position, in order, 1 the drafter's. The host writes a prompt, launches f_run, which returns at once,
+// polls cnt and reads log: it is not in the loop.
 // Turn: token k is prompt[k] for k < n_prompt, later the result of position k - 1. Results of earlier prompt positions are counted and dropped. The prompt goes in as fast as the first region takes it.
 //   The turn ends at a stop id or after max_new tokens (the host may lower ctl[1] during the turn to end it early). The last generated token is not fed: the next turn's prompt starts with it.
 //
-// Guesses. A result comes back after all regions, and all of them but one are idle while it is under way. So more tokens can follow a token for free. They are guesses: the continuation of the latest
-// place in the conversation where the last tokens occurred before (csl/lookup.csl answers one question per token fed). If a result differs from the guess that was fed in its place, the positions fed
-// from there on are wrong: their results (`stale` of them) are ignored when they come back, and the right token goes in with the position of the wrong one. The regions need no other word: their
-// caches follow the tag. The output does not depend on guesses.
+// Guesses. A result comes back after all regions, and all of them but one are idle while it is under way. So more tokens can follow a token for free. They are guesses, from Google's drafter (its array is
+// gen/drafter.py; docs/design.md section 13): a generated token starts a chain (flag START; the drafter also needs the target's hidden vector from which the token was chosen: the flags say which of the last
+// four head packets it was); every guess that is fed goes to the drafter as well and makes the next one. If a result differs from the guess that was fed in its place, the positions fed
+// from there on are wrong: their results (`stale` of them) are ignored when they come back, and so are the drafter's (`d_stale`); the right token goes in with the position of the wrong one and starts a new
+// chain. The regions need no other word: their caches follow the tag. The output does not depend on guesses.
 // Number of guesses under way: always as many as fit (ctl, the host knows the stages' times). A guess is free as long as it has left the first region when the result it stands for comes back.
+// The drafter takes at most two steps at a time (one waits while one that is no longer wanted runs to its end).
 //
 // f_init(op): 0 start, 1 new conversation at position 0, 2 remember this position, 3 go back to it. Only while no token is under way (cnt[2] = 1).
 // Host symbols: prompt (u32); ctl (u32): [n_prompt, max_new, stop id 0, 1, 2, most guesses under way];
@@ -19,9 +22,10 @@ param PMAX: u16;                     // prompt buffer
 param LMAX: u16;                     // token log, a power of two
 param GMAX: u16;                     // guesses under way at most (the regions' number less one is useful)
 param LIMIT: u32;                    // positions the KV pools hold: a guess never goes beyond (the host never asks for more)
-param LOOK: bool;                    // there are lookup PEs
-param c;                             // .id .n .s .ask .answer
-param res;                           // .oq_id .oq_ask .iq_n .iq_s .iq_a, .ut_* and .t_* of each
+param HAS: bool;                     // there is a drafter
+param BIT;                           // .draft .start: bits of the id word, .which: the lowest one of three
+param c;                             // .id .n .s .kind
+param res;                           // .oq_id .iq_n .iq_s .iq_k, .ut_* and .t_* of each
 
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const tsc = @import_module("<time>");
@@ -47,15 +51,18 @@ var last_token: u32 = 0;                             // result of the last posit
 var stale: u32 = 0;                                  // results to ignore
 var base: u32 = 0;                                   // position of this turn's first token in the conversation
 var guess = @zeros([GRING]u32);                      // guesses under way, by number of the generated token
-var known = @zeros([3]u32);                          // the last tokens of the conversation, newest first
-var tail = @zeros([3]u32);                           // the last tokens fed, guesses included
+var next_guess: u32 = 0;                             // the drafter's guess for the position behind the last token fed
+var have_guess: bool = false;
+var d_fly: u16 = 0;                                  // steps of the drafter under way
+var d_stale: u16 = 0;                                // the first so many of them are for nothing
+var heads: u32 = 0;                                  // the target's head packets that came back
+var last_head: u32 = 0;                              // the one from which last_token was chosen, mod 8
 var word2 = @zeros([2]u32);
-fn push(a: [*]u32, x: u32) void { a[2] = a[1]; a[1] = a[0]; a[0] = x; }
 
 const t_id = @get_local_task_id(res.t_id);
 const t_n = @get_local_task_id(res.t_n);
 const t_s = @get_local_task_id(res.t_s);
-const t_a = @get_local_task_id(res.t_a);
+const t_k = @get_local_task_id(res.t_k);
 const t_go = @get_local_task_id(res.t_go);
 
 // ---- tokens in ----
@@ -63,92 +70,110 @@ fn feed() void {                                     // the next token, if it is
   if (id_busy or !running) { return; }
   const n_prompt = ctl[0];
   var x: u32 = 0;
+  var flags: u32 = 0;
   if (fed < n_prompt) {
     x = prompt[@as(u16, fed)];
-    remember(x, base + fed);
-    push(&known, x);
   } else {
     const g = fed - n_prompt;                        // generated token g
-    if (g < cnt[1]) {
-      x = last_token;                                // g = cnt[1] - 1: a wrong guess is taken back at once
+    if (g < cnt[1]) {                                // known: g = cnt[1] - 1, a wrong guess is taken back at once
+      x = last_token;
+      have_guess = false;
+      d_stale = d_fly;
+      if (HAS and ctl[5] > 0 and d_fly < 2) { flags = (1 << BIT.draft) | (1 << BIT.start) | last_head << BIT.which; }
     } else {
-      if (!LOOK or !have_answer or g >= cnt[1] + ctl[5] or base + fed >= LIMIT) { return; }
-      x = answer[1];
+      if (!have_guess or g >= cnt[1] + ctl[5] or base + fed >= LIMIT) { return; }
+      x = next_guess;
+      have_guess = false;
       guess[@as(u16, g) & (GRING - 1)] = x;
       cnt[4] += 1;
+      flags = 1 << BIT.draft;
     }
   }
-  word2[0] = x;
+  if (flags != 0) { d_fly += 1; }
+  word2[0] = x | flags;
   word2[1] = base + fed;                             // the tag
   fed += 1;
   id_busy = true;
   @mov32(@get_dsd(fabout_dsd, .{ .extent = 2, .output_queue = @get_output_queue(res.oq_id) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> word2[i] }),
          .{ .async = true, .ut_id = @get_ut_id(res.ut_id), .activate = t_id });
-  push(&tail, x);
-  have_answer = false;
-  if (fed >= n_prompt) { ask(); }
 }
 task id_out() void { id_busy = false; feed(); }
 
 // ---- results ----
 var from_n = @zeros([2]u32);
 var from_s = @zeros([2]u32);
-var halves: u16 = 0;
+var kind = @zeros([1]u32);
+var parts: u16 = 0;
 fn arm_results() void {
-  halves = 0;
+  parts = 0;
   @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> from_n[i] }), @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(res.iq_n) }),
          .{ .async = true, .ut_id = @get_ut_id(res.ut_n), .activate = t_n });
   @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> from_s[i] }), @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(res.iq_s) }),
          .{ .async = true, .ut_id = @get_ut_id(res.ut_s), .activate = t_s });
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> kind[i] }), @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(res.iq_k) }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_k), .activate = t_k });
 }
-task n_in() void { half(); }
-task s_in() void { half(); }
-fn half() void {
-  halves += 1;
-  if (halves < 2) { return; }
+task n_in() void { part(); }
+task s_in() void { part(); }
+task k_in() void { part(); }
+fn part() void {
+  parts += 1;
+  if (parts < 3) { return; }
   const a = @bitcast(f32, from_n[0]); const b = @bitcast(f32, from_s[0]);
   const id = if (b > a or (a == b and from_s[1] < from_n[1])) from_s[1] else from_n[1];
+  const k = kind[0];
   arm_results();
-  result(id);
+  if (k == 0) { heads += 1; result(id); } else { drafted(id); }
+}
+fn drafted(id: u32) void {                           // one per step of the drafter, in order
+  d_fly -= 1;
+  if (d_stale > 0) {
+    d_stale -= 1;
+    if (ending) { end_turn(); }
+    return;
+  }
+  next_guess = id;
+  have_guess = true;
+  feed();
 }
 const LOG_MASK: u32 = @as(u32, LMAX - 1);
 fn result(id: u32) void {                            // one per position, in order
   if (stale > 0) {
     stale -= 1;
-    if (stale == 0 and ending) { end_turn(); }
+    if (ending) { end_turn(); }
     return;
   }
   if (!running) { return; }
   cnt[0] += 1;
   if (cnt[0] < ctl[0]) { return; }                   // the prompt is not finished: not a generated token
   last_token = id;
+  last_head = (heads - 1) & 7;
   const g = cnt[1];
   const at = @as(u16, g & LOG_MASK) * 2;
   log[at] = id;
   log[at + 1] = now();
   cnt[1] = g + 1;
   const ahead = fed - (ctl[0] + g);                  // tokens fed in this one's place and behind it: guesses
-  remember(id, base + ctl[0] + g);
   if (id == ctl[2] or id == ctl[3] or id == ctl[4] or cnt[1] >= ctl[1]) {
-    running = false;                                 // the last token is not fed: it does not become `known`
+    running = false;                                 // the last token is not fed
     ending = true;
     take_back(ahead);
-    if (stale == 0) { end_turn(); }
+    end_turn();
     return;
   }
   if (ahead > 0) {
     if (guess[@as(u16, g) & (GRING - 1)] == id) { cnt[5] += 1; } else { take_back(ahead); }
   }
-  push(&known, id);
   feed();
 }
-fn take_back(n: u32) void {                          // the n tokens fed last were wrong
+fn take_back(n: u32) void {                          // the n tokens fed last were wrong, and what the drafter makes of them
   stale = n;
   fed -= n;
-  tail[0] = known[0]; tail[1] = known[1]; tail[2] = known[2];
-  have_answer = false;
+  have_guess = false;
+  d_stale = d_fly;
 }
-fn end_turn() void {
+fn end_turn() void {                                 // if nothing is under way any more
+  if (stale > 0 or d_fly > 0) { return; }
   ending = false;
   base += ctl[0] + cnt[1] - 1;
   cnt[7] = base;
@@ -164,49 +189,16 @@ fn f_run() void {
   sys_mod.unblock_cmd_stream();
 }
 task go() void { feed(); }
-var kept = @zeros([4]u32);
+var kept: u32 = 0;
 var armed: bool = false;
 fn f_init(op: i16) void {
-  if (!armed) { armed = true; tsc.enable_tsc(); arm_results(); if (LOOK) { arm_answer(); } }
-  if (op < 2) { base = 0; known[0] = 0; known[1] = 0; known[2] = 0; }
-  if (op == 2) { kept[0] = base; kept[1] = known[0]; kept[2] = known[1]; kept[3] = known[2]; }
-  if (op == 3) { base = kept[0]; known[0] = kept[1]; known[1] = kept[2]; known[2] = kept[3]; }
-  tail[0] = known[0]; tail[1] = known[1]; tail[2] = known[2];
+  if (!armed) { armed = true; tsc.enable_tsc(); arm_results(); }
+  if (op < 2) { base = 0; }
+  if (op == 2) { kept = base; }
+  if (op == 3) { base = kept; }
   cnt[7] = base;
   cnt[2] = 1;
   sys_mod.unblock_cmd_stream();
-}
-
-// ---- guesses: the lookup PEs (csl/lookup.csl) ----
-var word4 = @zeros([4]u32);
-var answer = @zeros([2]u32);                         // [how good, token]; good 0: none
-var have_answer: bool = false;                       // the answer to the question about the current tail
-var asked: u16 = 0;                                  // questions without an answer yet
-fn tell() void {
-  @mov32(@get_dsd(fabout_dsd, .{ .extent = 4, .output_queue = @get_output_queue(if (LOOK) res.oq_ask else 2) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> word4[i] }));
-}
-fn remember(x: u32, p: u32) void {                   // token x is at position p of the conversation
-  if (!LOOK) { return; }
-  word4[0] = p; word4[1] = x;
-  tell();
-}
-fn ask() void {                                      // what followed the last occurrence of the tail among the known tokens?
-  if (!LOOK) { return; }
-  word4[0] = 0x80000000 | (base + ctl[0] + cnt[1]);  // so many tokens are known (the whole prompt is fed)
-  word4[1] = tail[0]; word4[2] = tail[1]; word4[3] = tail[2];
-  asked += 1;
-  tell();
-}
-fn arm_answer() void {
-  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> answer[i] }), @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(if (LOOK) res.iq_a else 2) }),
-         .{ .async = true, .ut_id = @get_ut_id(if (LOOK) res.ut_a else 2), .activate = t_a });
-}
-task answered() void {
-  if (LOOK) {
-    asked -= 1;
-    if (asked == 0 and answer[0] != 0) { have_answer = true; feed(); }      // older questions' answers are void
-    arm_answer();
-  }
 }
 
 comptime {
@@ -218,11 +210,8 @@ comptime {
   @initialize_queue(@get_output_queue(res.oq_id), .{ .color = @get_color(c.id) });
   @initialize_queue(@get_input_queue(res.iq_n), .{ .color = @get_color(c.n) });
   @initialize_queue(@get_input_queue(res.iq_s), .{ .color = @get_color(c.s) });
-  if (LOOK) {
-    @bind_local_task(answered, t_a);
-    @initialize_queue(@get_output_queue(res.oq_ask), .{ .color = @get_color(c.ask) });
-    @initialize_queue(@get_input_queue(res.iq_a), .{ .color = @get_color(c.answer) });
-  }
+  @bind_local_task(k_in, t_k);
+  @initialize_queue(@get_input_queue(res.iq_k), .{ .color = @get_color(c.kind) });
   @export_symbol(prompt_ptr, "prompt");
   @export_symbol(ctl_ptr, "ctl");
   @export_symbol(cnt_ptr, "cnt");

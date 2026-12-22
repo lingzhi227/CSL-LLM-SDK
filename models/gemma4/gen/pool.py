@@ -60,12 +60,19 @@ class Fixed(ColorRegistry):
         return tuple(c[:count])
 
 
+def tap_text(tap, P):
+    """Parameter of csl/tap.csl for page k. tap: None or (color, condition on the layout's constants: this region has the drafter's taps)"""
+    if not tap: return ".tap = .{ .on = false, .c = 0 }"
+    return f".tap = .{{ .on = {tap[1]} and k == {P - 1}, .c = {tap[0]} }}"
+
+
 class WPool:
     """Pool of a region's window layers. gx: the x of every KV head's first column; y0: the band row; RW: the region's width in PEs; reg: the region's colors below the band row."""
 
     def __init__(self, NL: int, P=P_PROD, S=S_PROD, win=WIN, model="SIM", reg=None, gx=(0,), y0=0, RW=GW):
         assert win < P * S <= win + P, "the ring has to be longer than the window, by at most one entry per page"
         self.NL, self.P, self.S, self.WIN, self.model, self.gx, self.y0, self.RW = NL, P, S, win, model, tuple(gx), y0, RW
+        self.tap = None
         m = {"SIM": SIM, "CS3": CS3}[model]
         reg = self.reg = reg or ColorRegistry()
         band, pool = Scope("band", (Region(0, y0, RW, 1),)), Scope("pool", (Region(0, y0 + 1, RW, P),))
@@ -114,9 +121,11 @@ class WPool:
         r = PEResources()
         out["cache"] = dict(q_mc=multicast_resources(r, "q", send=False), s_rd=reduce_resources(r, "s", acc=False), p_mc=multicast_resources(r, "p", send=False),
                             a_rd=reduce_resources(r, "a"), ret=dict(oq=r.oq("ret"), t=r.task("ret"), t_first=r.task("ret.first")))
+        out["cache"]["tap"] = dict(oq=out["cache"]["ret"]["oq"], ut=r.ut("tap"), t=out["cache"]["ret"]["t"])                      # (the last page row is not the first)
         r = PEResources()
         out["softmax"] = dict(q_mc=multicast_resources(r, "q", send=False), s_rd=reduce_resources(r, "s", out=False), p_mc=multicast_resources(r, "p", recv=False),
                               l_rd=reduce_resources(r, "l"), ret=dict(oq=r.oq("ret"), ut=r.ut("ret"), t=r.task("ret")))
+        out["softmax"]["tap"] = out["softmax"]["ret"]
         return out
 
     # ---- CSL text ----
@@ -138,15 +147,16 @@ class WPool:
         # pool rows
         o.append(f"    for (@range(u16, {P})) |k| {{ const y = {at.y(f'{y0 + 1} + k')};")
         ret = f".ret = .{{ .on = k == 0, .c = {self.ret} }}"
+        tap = tap_text(self.tap, P)
         for a, b in ((0, SC), (SC + 1, USED)):
             x = f"WGX[g] + u"
             o.append(f"      for (@range(u16, {a}, {b}, 1)) |u| {{ @set_tile_code({x}, y, \"{csl_dir}/wcache.csl\", .{{ {mem(x)}, .fl_par = WFILL, .q_mc = {mc(QW, self.cq, False)}, .q_mc_res = w_cache_q_mc_res, "
                      f".s_rd = {L['ws0'].cfg('u')}, .s_rd_res = w_cache_s_rd_res, .p_mc = {mc(1 + self.S, self.cp, False)}, .p_mc_res = w_cache_p_mc_res, "
-                     f".a_rd = {self._tree_cfg(HQ * D)}, .a_rd_res = w_cache_a_rd_res, {ret}, .ret_res = w_cache_ret_res }}); }}")
+                     f".a_rd = {self._tree_cfg(HQ * D)}, .a_rd_res = w_cache_a_rd_res, {ret}, .ret_res = w_cache_ret_res, {tap}, .tap_res = w_cache_tap_res }}); }}")
         x = f"WGX[g] + {SC}"
         o.append(f"      @set_tile_code({x}, y, \"{csl_dir}/wsoftmax.csl\", .{{ {mem(x)}, .fl_par = WFILL, .w_par = WEXP, .q_mc = {mc(FW, self.cq, False)}, .q_mc_res = w_softmax_q_mc_res, "
                  f".s_rd = {L['ws0'].root_cfg()}, .s_rd_res = w_softmax_s_rd_res, .p_mc = {mc(1 + self.S, self.cp, True)}, .p_mc_res = w_softmax_p_mc_res, "
-                 f".l_rd = {self._tree_cfg(HQ)}, .l_rd_res = w_softmax_l_rd_res, {ret}, .ret_res = w_softmax_ret_res }});")
+                 f".l_rd = {self._tree_cfg(HQ)}, .l_rd_res = w_softmax_l_rd_res, {ret}, .ret_res = w_softmax_ret_res, {tap}, .tap_res = w_softmax_tap_res }});")
         o += ["    }", "  }"]
         o += [p.route_loops(at=at) for p in L.values()]
         hop = lambda x, y, rx, tx: f"@set_color_config({at.x(x)}, {at.y(y)}, @get_color({self.ret}), {csl_route(at.route(Route(rx, (tx,))))});"
@@ -175,6 +185,7 @@ class FPool:
         assert S % 2 == 0
         self.P, self.S, self.model, self.gx, self.y0, self.RW, self.skip = P, S, model, tuple(gx), y0, RW, skip
         self.yf = yf = y0 + 1 + skip
+        self.tap = None
         m = {"SIM": SIM, "CS3": CS3}[model]
         reg = self.reg = reg or ColorRegistry()
         band, pool = Scope("fband", (Region(0, y0, RW, 1),)), Scope("fpool", (Region(0, yf, RW, P),))
@@ -213,9 +224,11 @@ class FPool:
         r = PEResources()
         self.res["cache"] = dict(q_mc=multicast_resources(r, "q", send=False), s_rd=reduce_resources(r, "s"), p_mc=multicast_resources(r, "p", send=False), a_rd=reduce_resources(r, "a"),
                                  ret=dict(oq=r.oq("ret"), ut=r.ut("ret"), t=r.task("ret")))
+        self.res["cache"]["tap"] = self.res["cache"]["ret"]                # (the last page row is not the first)
         self.t_work = r.task("work")
         r = PEResources()
-        self.res["softmax"] = dict(q_mc=multicast_resources(r, "q", send=False), s_rd=reduce_resources(r, "s", out=False), p_mc=multicast_resources(r, "p", recv=False), l_rd=reduce_resources(r, "l"))
+        self.res["softmax"] = dict(q_mc=multicast_resources(r, "q", send=False), s_rd=reduce_resources(r, "s", out=False), p_mc=multicast_resources(r, "p", recv=False), l_rd=reduce_resources(r, "l"),
+                                   tap=dict(oq=r.oq("tap"), ut=r.ut("tap"), t=r.task("tap")))
 
     @property
     def positions(self): return self.P * self.S
@@ -238,15 +251,16 @@ class FPool:
         mc = lambda n, c, send, var: csl_struct(dict(is_reduce=False, n=n, send=send, recv=not send, c=c, **(dict(var_n=True) if var else {})))
         PW = FH // 2 + FH * CM // 2
         ret = f".ret = .{{ .on = k == 0, .c = {self.ret} }}"
+        tap = tap_text(self.tap, P)
         tree = lambda m: L["fa"].cfg("k").replace(f".n = {FH * FD}", f".n = {m}")
         for a, b in ((0, FC), (FC + 1, FUSED)):
             x = f"FGX[g] + u"
             o.append(f"      for (@range(u16, {a}, {b}, 1)) |u| {{ @set_tile_code({x}, y, \"{csl_dir}/fcache.csl\", .{{ {mem(x)}, .q_mc = {mc(FQW, self.cq, False, False)}, "
                      f".q_mc_res = f_cache_q_mc_res, .s_rd = {L['fs0'].cfg('u')}, .s_rd_res = f_cache_s_rd_res, .p_mc = {mc(PW, self.cp, False, True)}, .p_mc_res = f_cache_p_mc_res, "
-                     f".a_rd = {tree(FH * FD)}, .a_rd_res = f_cache_a_rd_res, {ret}, .ret_res = f_cache_ret_res, .t_work = {self.t_work} }}); }}")
+                     f".a_rd = {tree(FH * FD)}, .a_rd_res = f_cache_a_rd_res, {ret}, .ret_res = f_cache_ret_res, {tap}, .tap_res = f_cache_tap_res, .t_work = {self.t_work} }}); }}")
         x = f"FGX[g] + {FC}"
         o.append(f"      @set_tile_code({x}, y, \"{csl_dir}/fsoftmax.csl\", .{{ {mem(x)}, .w_par = FEXP, .first_row = k == 0, .q_mc = {mc(FFW, self.cq, False, False)}, .q_mc_res = f_softmax_q_mc_res, "
-                 f".s_rd = {L['fs0'].root_cfg()}, .s_rd_res = f_softmax_s_rd_res, .p_mc = {mc(PW, self.cp, True, True)}, .p_mc_res = f_softmax_p_mc_res, .l_rd = {tree(FH)}, .l_rd_res = f_softmax_l_rd_res }});")
+                 f".s_rd = {L['fs0'].root_cfg()}, .s_rd_res = f_softmax_s_rd_res, .p_mc = {mc(PW, self.cp, True, True)}, .p_mc_res = f_softmax_p_mc_res, .l_rd = {tree(FH)}, .l_rd_res = f_softmax_l_rd_res, {tap}, .tap_res = f_softmax_tap_res }});")
         o += ["    }", "  }"]
         o += [p.route_loops(at=at) for p in L.values()]
         hop = lambda y, rx, tx: f"@set_color_config({at.x('x')}, {at.y(y)}, @get_color({self.ret}), {csl_route(at.route(Route(rx, (tx,))))});"
@@ -322,8 +336,18 @@ class Band:
 EXPORTS = (("w", "[*]u16"), ("c32", "[*]f32"), ("ctl", "[*]u32"), ("dbg", "[*]f32"), ("stats", "[*]u32"), ("vin", "[*]u32"), ("vout", "[*]u32"))
 
 
+TEST_TAP = 9
+
+
+def tap_route(x, y, rx, tx, c, own=False):
+    """One router of a train of keys and values (csl/tap.csl). own: its PE's words come behind those from the west"""
+    more = ", .switches = .{ .pos1 = .{ .rx = RAMP }, .ring_mode = true, .pop_mode = .{ .always_pop = true } }" if own else ""
+    return f"@set_color_config({x}, {y}, @get_color({c}), .{{ .routes = .{{ .rx = .{{{rx}}}, .tx = .{{{tx}}} }}{more} }});"
+
+
 def test_pools(d):
-    """(band, window pool, full pool, width, height) of the one-head test program: y = 0 feeders, y = 1 band, y = 2 .. pool."""
+    """(band, window pool, full pool, width, height) of the one-head test program: y = 0 feeders, y = 1 band, y = 2 .. pool. With a tap (csl/tap.csl) there is one more column, whose lowest PE gets
+    the train of the last page row."""
     reg = ColorRegistry()
     links = reg.alloc("link", 2)
     if d["kinds"][0] == "w":
@@ -336,16 +360,26 @@ def test_pools(d):
 def test_layout(d, csl_dir: str) -> str:
     """One KV head with a feeder row."""
     band, w, f, RW, RH = test_pools(d)
+    if d.get("tap"): (w or f).tap = (TEST_TAP, "TAP")
     pool, used = w or f, USED if w else FUSED
     n, up = (97, 32) if f else (65, 16)
     down, upc = band.links
-    o = [f"// GENERATED by models/gemma4/gen/pool.py: {d}", "const LOOP: bool = false;", *band.header(), *pool.header(),
-         f"const memcpy = @import_module(\"<memcpy/get_params>\", .{{ .width = {RW}, .height = {RH} }});", "layout {", f"  @set_rectangle({RW}, {RH});",
+    o = [f"// GENERATED by models/gemma4/gen/pool.py: {d}", "const LOOP: bool = false; const TAP: bool = true;", *band.header(), *pool.header(),
+         f"const memcpy = @import_module(\"<memcpy/get_params>\", .{{ .width = {RW + bool(d.get('tap'))}, .height = {RH} }});", "layout {", f"  @set_rectangle({RW + bool(d.get('tap'))}, {RH});",
          f"  for (@range(u16, {RW})) |x| {{ @set_tile_code(x, 0, \"{csl_dir}/feeder.csl\", .{{ .memcpy_params = memcpy.get_params(x), .NL = {len(d['kinds'])}, .ND = {n}, .NU = {up}, .c = .{{ .down = {down}, .up = {upc} }} }}); }}"]
     o += band.body(csl_dir) + pool.body(csl_dir)
     r = lambda y, c, rx, tx: f"@set_color_config(x, {y}, @get_color({c}), {csl_route(Route(rx, (tx,)))});"
     o += [f"  for (@range(u16, {RW})) |x| {{ {r(0, down, 'RAMP', 'SOUTH')} {r(1, down, 'NORTH', 'RAMP')} {r(1, upc, 'RAMP', 'NORTH')} {r(0, upc, 'SOUTH', 'RAMP')} }}",
           f"  for (@range(u16, 2, {RH}, 1)) |y| {{ for (@range(u16, {used}, {RW}, 1)) |x| {{ @set_tile_code(x, y, \"{csl_dir}/idle.csl\", .{{ .memcpy_params = memcpy.get_params(x) }}); }} }}"]
+    if d.get("tap"):
+        words = 16 * SLICES + 3 if w else 8 * FSL + 2
+        for p in pool.lines.values(): assert all(c != TEST_TAP for _, c, _ in p.routes())
+        o.append(f"  for (@range(u16, {RH - 1})) |y| {{ @set_tile_code({RW}, y, \"{csl_dir}/idle.csl\", .{{ .memcpy_params = memcpy.get_params({RW}) }}); }}")
+        o.append(f"  @set_tile_code({RW}, {RH - 1}, \"{csl_dir}/dstub.csl\", .{{ .memcpy_params = memcpy.get_params({RW}), .N = 0, .c_out = 0, .M = {words}, .c_in = {TEST_TAP} }});")
+        o.append("  " + tap_route(0, RH - 1, "RAMP", "EAST", TEST_TAP, True) + f" for (@range(u16, 1, {used}, 1)) |x| {{ {tap_route('x', RH - 1, 'WEST', 'EAST', TEST_TAP, True)} }}")
+        if used < RW: o.append(f"  for (@range(u16, {used}, {RW}, 1)) |x| {{ {tap_route('x', RH - 1, 'WEST', 'EAST', TEST_TAP)} }}")
+        o.append("  " + tap_route(RW, RH - 1, "WEST", "RAMP", TEST_TAP))
+        o += ["  @export_name(\"sv\", [*]u32, true);", "  @export_name(\"sx\", [*]u32, true);", "  @export_name(\"sn\", [*]u32, true);"]
     o += [f"  @export_name(\"{n}\", {t}, true);" for n, t in EXPORTS]
     return "\n".join(o + ["  @export_name(\"f_init\", fn(i16)void);", "  @export_name(\"f_run\", fn()void);", "}"]) + "\n"
 
@@ -354,11 +388,11 @@ def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--kinds", default="ww", help="w.. (window layers) or f")
     a.add_argument("--win", default=f"{P_PROD}:{S_PROD}:{WIN}"); a.add_argument("--full", default="5:24")
-    a.add_argument("--model", default="SIM", choices=["SIM", "CS3"]); a.add_argument("--channels", type=int, default=1)
+    a.add_argument("--model", default="SIM", choices=["SIM", "CS3"]); a.add_argument("--channels", type=int, default=1); a.add_argument("--tap", type=int, default=0)
     a.add_argument("--out", required=True); a.add_argument("--compile", action="store_true")
     a = a.parse_args()
     ints = lambda s: tuple(int(v) for v in s.split(":"))
-    j = dict(kinds=a.kinds, win=ints(a.win), full=ints(a.full), model=a.model)
+    j = dict(kinds=a.kinds, win=ints(a.win), full=ints(a.full), model=a.model, tap=a.tap)
     _, w, f, RW, RH = test_pools(j)
     d = ROOT / a.out
     d.mkdir(parents=True, exist_ok=True)
@@ -366,7 +400,7 @@ def main():
     (d / "plan.json").write_text(json.dumps(j, indent=1) + "\n")
     print(json.dumps(dict(out=a.out, **(w or f).check)))
     if a.compile:
-        sys.exit(subprocess.run(["cslc", f"{a.out}/layout.csl", *cslc_args(RW, RH, a.channels), "-o", f"{a.out}/out"], cwd=ROOT).returncode)
+        sys.exit(subprocess.run(["cslc", f"{a.out}/layout.csl", *cslc_args(RW + a.tap, RH, a.channels), "-o", f"{a.out}/out"], cwd=ROOT).returncode)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,9 @@ p.add_argument("--back", default="", help="pass:positions, ..")
 p.add_argument("--threads", type=int, default=8)
 a = p.parse_args()
 d = Path(a.dir)
-_, plan, _, _, _ = test_pools(json.loads((d / "plan.json").read_text()))
+j = json.loads((d / "plan.json").read_text())
+tap = j.get("tap")
+_, plan, _, _, _ = test_pools(j)
 NL, P, S = plan.NL, plan.P, plan.S
 U32, F32, F16 = np.uint32, np.float32, np.float16
 rng = np.random.default_rng(5)
@@ -66,6 +68,7 @@ try:
         for s in range(SLICES): vin[U_OF[s], :, 1:] = sums[:, s].view(U32)
         dev.put("vin", vin.reshape(GW, -1), 0, 0, GW, 1)
         dev.launch("f_run")
+        if tap: train = dev.get("sv", GW, 1 + P, 1, 1, 16 * SLICES + 3, U32)[0, 0]
         out = dev.get("vout", 0, 0, GW, 1, 16 * NL, F16)[0].reshape(GW, NL, 32)
         st = dev.get("stats", 0, 0, GW, 1, 2 * NL, U32)[0].astype(np.int64).reshape(GW, NL, 2)
         for l in range(NL):
@@ -74,6 +77,11 @@ try:
             want = np.zeros((GW, 32), F16)
             for s in range(SLICES): want[U_OF[s]] = o[:, ref.DIMS[s]].reshape(2, 2, 4, 2).transpose(2, 0, 1, 3).reshape(32)          # [h][part][k][c'] -> [k][h][part][c']
             m = int((out[:, l].view(np.uint16) != want.view(np.uint16)).sum())
+            if tap:                                                                    # the last page row's words, from the west to the east: slices 0 .. 7, factors, slices 8 .. 15
+                w = np.concatenate([np.r_[cache[l]["K"][t, s], cache[l]["V"][t, s]].view(U32) if u != SC else np.r_[np.array([t], U32), np.array([cache[l]["fk"][t], cache[l]["fv"][t]], F32).view(U32)]
+                                    for u in range(USED) for s in [u if u < SC else u - 1]])
+                wrong = int((train != w).sum()); m += wrong
+                if wrong: log(f"train at {t}: {wrong} of {len(w)} words differ, first at {int(np.flatnonzero(train != w)[0])}")
             if m and bad == 0:                                                         # the first mismatch: where, by how much
                 q = np.stack([out[U_OF[s_], l].reshape(4, 2, 2, 2).transpose(1, 2, 0, 3).reshape(2, 16) for s_ in range(SLICES)], 1)          # [head][slice][16]
                 e_ = np.stack([o[:, ref.DIMS[s_]] for s_ in range(SLICES)], 1)

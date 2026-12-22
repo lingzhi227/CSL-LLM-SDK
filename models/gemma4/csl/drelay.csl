@@ -1,0 +1,271 @@
+// drelay.csl: the relay PE of a row of the drafter's array (docs/design.md section 13). It takes the row's sums, does what has to be done with them, and sends the row its next packet:
+//   Q    queries of the row's slice of dims: rotated (all steps of a chain stay at one position), with the sums of their squares per head            -> packet 1
+//   V    sums of the values, divided by the softmax's l                                                                                             -> packet 0
+//   GU   gate and up of 64 channels: gelu(gate) up                                                                                                  -> packet 0
+//   HEAD the row's 64 values for the vocabulary head (rows of role H)                                                                               -> its lane
+//   NEXT the row's 64 values of the drafter's own hidden vector, input of the chain's next step (role H)
+// Role E: 64 values of the embedding per step come by the lane. Role H: 64 values of the target's hidden vector come by the lane, one packet per target result; the last eight are kept.
+// A step starts when its command (from csl/droot.csl) and its vector are here and the step before is over: in role E the embedding, in role H, at the start of a chain, the target's vector the
+// command names. The slot the next one goes to holds the oldest, so a command that names it means the one still on its way.
+// Beside that: the target's keys and values of one position, from the last region's two pools. Every relay hears the whole trains and sends its row the row's part (packet 2).
+// Nothing makes a step wait for them. On the wafer they are here long before the target's vector of their position; a step that came first would only make a worse guess.
+//
+// Host symbols: freq (f32 [12]): rotary frequencies, 8 of the window layers, 4 of the full layer (0: does not rotate);  c32 (f32): [gate scale of layers 0 .. 3, scale of the embedding,
+// of the target's vector, of the own vector, of HEAD, of V];  at (u32): where the row's part lies in the trains, [window k, window v, window f, full k, full v, full f] in words.
+param memcpy_params;
+param LOOP: bool;
+param ROLE: u16;                     // 0 none, 1 E, 2 H
+param NKW: u16;                      // words of the trains
+param NKF: u16;
+param par;                           // .rope (csl/lib/rope_math.csl), .gelu: .X .a0 .. .a4
+param e_rd; param e_res;             // the row's sums, root between two arms (csl/dsum.csl)
+param f; param f_res;                // row packets: .c; .oq
+param cm; param cm_res;              // commands: .c; .iq .ut .t
+param kw; param kw_res;              // trains
+param kf; param kf_res;
+param ln; param ln_res;              // lane: .c_in .c_out; .iq .oq .ut .t
+param tx_res;                        // .ut .t: all sends, one at a time
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const es = @import_module("dsum.csl", .{ .cfg = e_rd, .res = e_res });
+const rope = @import_module("../../../framework/csl/lib/rope_math.csl", .{ .N = 12, .c = par.rope });
+const fm = @import_module("fmath.csl");
+const E: bool = ROLE == 1;
+const H: bool = ROLE == 2;
+
+var freq = @zeros([12]f32);
+var c32 = @zeros([9]f32);
+var at = @zeros([6]u32);
+var dbg = @zeros([if (LOOP) 1 else NP * 128]f32);      // tests: the sums of a step
+var dbg_ptr: [*]f32 = &dbg;
+var stats = @zeros([if (LOOP) 1 else 28]u32);        // tests: [sums][here | dealt with]
+var stats_ptr: [*]u32 = &stats;
+const tsc = @import_module("<time>");
+var t_words = @zeros([2]u32);
+fn stamp(k: u16) void {
+  if (!LOOP) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[k] = t_words[0]; }
+}
+var freq_ptr: [*]f32 = &freq; var c32_ptr: [*]f32 = &c32; var at_ptr: [*]u32 = &at;
+
+var y: [128]f32 align(16) = @zeros([128]f32);        // sums of values
+var y16: [128]f16 align(16) = @zeros([128]f16);      // the other sums
+var a16: [64]f16 align(16) = @zeros([64]f16);
+var b16: [64]f16 align(16) = @zeros([64]f16);
+var c16: [64]f16 align(16) = @zeros([64]f16);
+var out: [42]u32 align(8) = @zeros([42]u32);         // packet at out[1], its payload at out[2]
+var kvp: [42]u32 align(8) = @zeros([42]u32);
+var head: [32]u32 align(8) = @zeros([32]u32);
+var cw = @zeros([1]u32);
+var lane: [32]u32 align(8) = @zeros([32]u32);
+var ring: [8 * 32]u32 align(8) = @zeros([8 * 32]u32);
+var next_h: [32]u32 align(8) = @zeros([32]u32);
+var tw: [NKW]u32 align(8) = @zeros([NKW]u32);
+var tf: [NKF]u32 align(8) = @zeros([NKF]u32);
+var cs = @zeros([24]f32);
+var sn = @zeros([24]f32);
+var csw: [32]f16 align(16) = @zeros([32]f16); var snw: [32]f16 align(16) = @zeros([32]f16);      // [head 2][cos 8 | cos 8], [head 2][-sin 8 | sin 8]
+var csf: [64]f16 align(16) = @zeros([64]f16); var snf: [64]f16 align(16) = @zeros([64]f16);      // the same for 8 heads and 4 angles
+
+fn words(p: [*]u32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn single(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn half(p: [*]f16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn h16(p: [*]u32) [*]f16 { return @ptrcast([*]f16, p); }
+
+// ---- sends ----
+const M: u16 = 1; const HD: u16 = 2; const KV: u16 = 4;
+var want: u16 = 0;
+var sending: bool = false;
+const t_tx = @get_local_task_id(tx_res.t);
+const o_row = @get_dsd(fabout_dsd, .{ .extent = 41, .output_queue = @get_output_queue(f_res.oq) });
+fn send(what: u16) void { want |= what; if (!sending) { next_send(); } }
+noinline fn next_send() void {
+  sending = want != 0;
+  if ((want & M) != 0) { want &= ~M; @mov32(o_row, words(@ptrcast([*]u32, &out[1]), 41), .{ .async = true, .ut_id = @get_ut_id(tx_res.ut), .activate = t_tx }); }
+  else if (H and (want & HD) != 0) {
+    want &= ~HD;
+    if (H) { @mov32(@get_dsd(fabout_dsd, .{ .extent = 32, .output_queue = @get_output_queue(ln_res.oq) }), words(&head, 32), .{ .async = true, .ut_id = @get_ut_id(tx_res.ut), .activate = t_tx }); }
+  } else if ((want & KV) != 0) { want &= ~KV; @mov32(o_row, words(@ptrcast([*]u32, &kvp[1]), 41), .{ .async = true, .ut_id = @get_ut_id(tx_res.ut), .activate = t_tx }); }
+}
+task tx_done() void { next_send(); }
+
+// ---- receives ----
+fn next_cm() void { @mov32(words(&cw, 1), @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(cm_res.iq) }), .{ .async = true, .ut_id = @get_ut_id(cm_res.ut), .activate = @get_local_task_id(cm_res.t) }); }
+fn next_lane() void { if (E or H) { @mov32(words(&lane, 32), @get_dsd(fabin_dsd, .{ .extent = 32, .input_queue = @get_input_queue(ln_res.iq) }), .{ .async = true, .ut_id = @get_ut_id(ln_res.ut), .activate = @get_local_task_id(ln_res.t) }); } }
+fn next_kw() void { @mov32(words(&tw, NKW), @get_dsd(fabin_dsd, .{ .extent = NKW, .input_queue = @get_input_queue(kw_res.iq) }), .{ .async = true, .ut_id = @get_ut_id(kw_res.ut), .activate = @get_local_task_id(kw_res.t) }); }
+fn next_kf() void { @mov32(words(&tf, NKF), @get_dsd(fabin_dsd, .{ .extent = NKF, .input_queue = @get_input_queue(kf_res.iq) }), .{ .async = true, .ut_id = @get_ut_id(kf_res.ut), .activate = @get_local_task_id(kf_res.t) }); }
+
+// ---- a step ----
+const NP: u16 = 14;
+const WAY = [NP]u16{ 0, 1, 2, 0, 1, 2, 0, 1, 2, 3, 4, 2, 5, 6 };     // Q V GU of the window layers | Q V GU of the full layer | HEAD NEXT
+const LEN = [7]u16{ 32, 34, 128, 64, 72, 64, 64 };
+var s: u16 = 0;                                      // the sums awaited
+var lay: u16 = 0;
+var busy: bool = false;
+var have_cm: bool = false;
+var have_e: bool = false;
+var hn: u16 = 0;                                     // slot of the next target vector
+var pos: u32 = 0;
+noinline fn next_sums() void { const w = WAY[s]; if (w == 1 or w == 4) { es.start(&y, LEN[w]); } else { es.start16(&y16, LEN[w]); } }
+task cm_done() void { have_cm = true; try_start(); }
+task lane_done() void {
+  if (H) { @mov32(words(@ptrcast([*]u32, &ring[hn]), 32), words(&lane, 32)); hn = (hn + 32) & 255; next_lane(); try_start(); }
+  if (E) { have_e = true; try_start(); }
+}
+noinline fn try_start() void {
+  if (busy or !have_cm or (E and !have_e)) { return; }
+  const w = cw[0];
+  const slot = (@as(u16, w >> 28) & 7) << 5;
+  if (H and (w >> 31) != 0 and slot == hn) { return; }
+  busy = true; have_cm = false;
+  next_cm();
+  pos = w & 0x3FFFF;
+  out[1] = pos;
+  const o = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> out[2 + i] });
+  if (E) { @mov32(o, words(&lane, 32)); have_e = false; next_lane(); scale(c32[4]); }
+  if (H) {
+    if ((w >> 31) != 0) { @mov32(o, words(@ptrcast([*]u32, &ring[slot]), 32)); scale(c32[5]); } else { @mov32(o, words(&next_h, 32)); }
+  }
+  if (ROLE == 0) { @mov32(o, 0); }
+  send(M);
+  s = 0; lay = 0;
+  next_sums();
+  angles();
+}
+fn scale(c: f32) void { const o = @get_dsd(mem1d_dsd, .{ .base_address = h16(@ptrcast([*]u32, &out[2])), .extent = 64 }); @fmulh(o, o, @as(f16, c)); }
+noinline fn angles() void {
+  rope.cos_sin(@as(f32, pos), &freq, &cs, &sn);
+  var i: u16 = 0;
+  for (@range(u16, 2)) |_| {
+    @fs2h(half(@ptrcast([*]f16, &csw[i]), 16), @get_dsd(mem4d_dsd, .{ .tensor_access = |g, k|{2, 8} -> cs[12 * g + k] }));
+    @fs2h(half(@ptrcast([*]f16, &snw[i]), 16), @get_dsd(mem4d_dsd, .{ .tensor_access = |g, k|{2, 8} -> sn[12 * g + k] }));
+    i += 16;
+  }
+  i = 0;
+  for (@range(u16, 8)) |_| {
+    @fs2h(half(@ptrcast([*]f16, &csf[i]), 8), @get_dsd(mem4d_dsd, .{ .tensor_access = |g, k|{2, 4} -> cs[12 * g + 8 + k] }));
+    @fs2h(half(@ptrcast([*]f16, &snf[i]), 8), @get_dsd(mem4d_dsd, .{ .tensor_access = |g, k|{2, 4} -> sn[12 * g + 8 + k] }));
+    i += 8;
+  }
+}
+
+const av = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> a16[i] });
+const bv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> b16[i] });
+const cv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> c16[i] });
+noinline fn queries(comptime HEADS: u16, comptime DIMS: u16, comptime c: [*]f16, comptime d: [*]f16) void {      // y16 = [head][a | b] -> [a cos - b sin | b cos + a sin]
+  const N: u16 = HEADS * DIMS;
+  const h_: i16 = @as(i16, HEADS); const d_: i16 = @as(i16, DIMS); const m: u16 = DIMS / 2; const m_: i16 = @as(i16, m);
+  @fmulh(half(&b16, N), half(&y16, N), half(d, N));                                                  // [-a sin | b sin]
+  @fmulh(half(&a16, N), half(&y16, N), half(c, N));                                                  // [a cos | b cos]
+  @fsubh(@get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{HEADS, m} -> c16[d_ * h + i] }), @get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{HEADS, m} -> a16[d_ * h + i] }),
+         @get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{HEADS, m} -> b16[d_ * h + m_ + i] }));
+  @fsubh(@get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{HEADS, m} -> c16[d_ * h + m_ + i] }), @get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{HEADS, m} -> a16[d_ * h + m_ + i] }),
+         @get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{HEADS, m} -> b16[d_ * h + i] }));
+  @fmovh(half(h16(@ptrcast([*]u32, &out[2])), N), half(&c16, N));
+  // sums of squares per head
+  @fmulh(@get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{HEADS, DIMS} -> a16[h_ * i + h] }), half(&y16, N), half(&y16, N));
+  var n = N / 2;
+  while (n >= HEADS) : (n >>= 1) { @faddh(half(&a16, n), half(&a16, n), half(@ptrcast([*]f16, &a16[n]), n)); }
+  @fh2s(single(@ptrcast([*]f32, &out[34]), HEADS), half(&a16, HEADS));
+  out[1] = 0x40000000 | pos;
+}
+var q8 = @zeros([8]f32); var r8 = @zeros([8]f32);
+noinline fn values(comptime HEADS: u16, comptime DIMS: u16) void {     // y = [head][dim] | l [head]
+  const N: u16 = HEADS * DIMS;
+  const r = single(&r8, HEADS); const q = single(&q8, HEADS); const l = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{HEADS} -> y[@as(i16, N) + i] });
+  const to = @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]i16, &r8), .extent = HEADS, .stride = 2 }), 1, i16);
+  const from = @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]i16, @ptrcast([*]f32, &y[N])), .extent = HEADS, .stride = 2 }), 1, i16);
+  @xor16(to, from, @as(i16, -1));
+  @add16(to, to, @as(i16, 0x7EF4));                  // r = 1 / l: a bit trick (0x7EF3 - the upper half), then three Newton steps r (2 - l r)
+  for (@range(u16, 3)) |_| {
+    @fmuls(q, r, l);
+    @fsubs(q, 2.0, q);
+    @fmuls(r, r, q);
+  }
+  @fmuls(r, r, c32[8]);
+  @fmuls(single(&y, N), single(&y, N), @get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{HEADS, DIMS} -> r8[h] }));
+  @fs2h(half(h16(@ptrcast([*]u32, &out[2])), N), single(&y, N));
+  out[1] = pos;
+}
+noinline fn channels() void {                        // y16 = [gate 64 | up 64]: x P(x) up, P a polynomial of x^2 beside 1/2, x cut at -X and X
+  const g = par.gelu;
+  const x = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> y16[i] });
+  @fmulh(x, x, @as(f16, c32[lay]));
+  @fmulh(av, x, g.r);                                // a = -x / X
+  @fmaxh(av, av, @as(f16, -1.0)); @fmulh(av, av, @as(f16, -1.0)); @fmaxh(av, av, @as(f16, -1.0));
+  @fmulh(bv, av, av);
+  @fmulh(cv, bv, g.a4);
+  @faddh(cv, cv, g.a3); @fmulh(cv, cv, bv);
+  @faddh(cv, cv, g.a2); @fmulh(cv, cv, bv);
+  @faddh(cv, cv, g.a1); @fmulh(cv, cv, bv);
+  @faddh(cv, cv, g.a0); @fmulh(cv, cv, av);
+  @faddh(cv, cv, @as(f16, 0.5)); @fmulh(cv, cv, x);
+  @fmulh(half(h16(@ptrcast([*]u32, &out[2])), 64), cv, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> y16[64 + i] }));
+  out[1] = pos;
+}
+noinline fn vector(to: [*]u32, c: f32) void { @fmulh(half(h16(to), 64), half(&y16, 64), @as(f16, c)); }
+
+task e_done() void {
+  const way = WAY[s];
+  stamp(2 * s);
+  if (!LOOP) { const d = single(@ptrcast([*]f32, &dbg[128 * s]), 128); if (way == 1 or way == 4) { @fmovs(d, single(&y, 128)); } else { @fh2s(d, half(&y16, 128)); } }
+  if (way == 0) { queries(2, 16, &csw, &snw); send(M); }
+  else if (way == 1) { values(2, 16); send(M); }
+  else if (way == 2) { channels(); send(M); lay += 1; }
+  else if (way == 3) { queries(8, 8, &csf, &snf); send(M); }
+  else if (way == 4) { values(8, 8); send(M); }
+  else if (way == 5) { if (H) { vector(&head, c32[7]); send(HD); } }
+  else { if (H) { vector(&next_h, c32[6]); } }
+  stamp(2 * s + 1);
+  s += 1;
+  if (s == NP) { busy = false; if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } } try_start(); return; }
+  next_sums();
+}
+
+// ---- keys and values ----
+fn part(comptime to: u16, from: [*]u32, w: u16, n: u16, c: f32) void {
+  const d = @get_dsd(mem1d_dsd, .{ .base_address = h16(@ptrcast([*]u32, &kvp[2 + to])), .extent = n });
+  @fmulh(d, half(h16(@ptrcast([*]u32, &from[w])), n), @as(f16, c));
+}
+task kw_done() void { next_kf(); }                   // (the region has the full layer behind the window layer: the trains come in this order)
+task kf_done() void {
+  const fw = @as(u16, at[2]); const ff = @as(u16, at[5]);
+  kvp[1] = 0x80000000 | (tw[fw] & 0x3FFFF);
+  part(0, &tw, @as(u16, at[0]), 16, @bitcast(f32, tw[fw + 1]));
+  part(8, &tw, @as(u16, at[1]), 16, @bitcast(f32, tw[fw + 2]));
+  part(16, &tf, @as(u16, at[3]), 8, @bitcast(f32, tf[ff + 1]));
+  part(20, &tf, @as(u16, at[4]), 8, @bitcast(f32, tf[ff + 1]));
+  send(KV);
+  next_kw();
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!LOOP) { tsc.enable_tsc(); }
+  if (!armed) { armed = true; next_cm(); next_lane(); next_kw(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(tx_done, t_tx);
+  @bind_local_task(cm_done, @get_local_task_id(cm_res.t));
+  @bind_local_task(kw_done, @get_local_task_id(kw_res.t));
+  @bind_local_task(kf_done, @get_local_task_id(kf_res.t));
+  @bind_local_task(e_done, @get_local_task_id(e_res.done));
+  @initialize_queue(@get_output_queue(f_res.oq), .{ .color = @get_color(f.c) });
+  @initialize_queue(@get_input_queue(cm_res.iq), .{ .color = @get_color(cm.c) });
+  @initialize_queue(@get_input_queue(kw_res.iq), .{ .color = @get_color(kw.c) });
+  @initialize_queue(@get_input_queue(kf_res.iq), .{ .color = @get_color(kf.c) });
+  if (E or H) {
+    @bind_local_task(lane_done, @get_local_task_id(ln_res.t));
+    @initialize_queue(@get_input_queue(ln_res.iq), .{ .color = @get_color(ln.c_in) });
+  }
+  if (H) { @initialize_queue(@get_output_queue(ln_res.oq), .{ .color = @get_color(ln.c_out) }); }
+  @export_symbol(freq_ptr, "freq");
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(at_ptr, "at");
+  if (!LOOP) { @export_symbol(dbg_ptr, "dbg"); @export_symbol(stats_ptr, "stats"); }
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

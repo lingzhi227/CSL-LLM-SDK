@@ -1,0 +1,137 @@
+[
+ {
+  "question": "Name three rivers in Europe and the sea each one flows into.",
+  "answer": "Here are three rivers in Europe and the seas they flow into:\n\n1. **Danube** – flows into the **Black Sea**.\n2. **Rhine** – flows into the **North Sea**.\n3. **Tagus** – flows into the **Atlantic Ocean**.",
+  "reasoning": "",
+  "timings": {
+   "prompt_tokens": 37,
+   "cached_tokens": 0,
+   "prefill_s": 0.00314,
+   "decode_s": 0.01195,
+   "decode_tok_s": 4853.4,
+   "total_s": 0.0384
+  },
+  "context": {
+   "used": 95,
+   "max": 131508,
+   "left": 131413
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 37,
+   "completion_tokens": 59,
+   "total_tokens": 96,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  }
+ },
+ {
+  "question": "Which of them is the longest?",
+  "answer": "Of the three listed, the **Danube** is the longest.\n\nHere is their approximate lengths for comparison:\n*   **Danube:** ~2,850 km (1,770 miles)\n*   **Rhine:** ~1,230 km (760 miles)\n*   **Tagus:** ~1,038 km (645 miles)",
+  "reasoning": "",
+  "timings": {
+   "prompt_tokens": 112,
+   "cached_tokens": 33,
+   "prefill_s": 0.00514,
+   "decode_s": 0.02006,
+   "decode_tok_s": 4237.8,
+   "total_s": 0.0448
+  },
+  "context": {
+   "used": 197,
+   "max": 131508,
+   "left": 131311
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 112,
+   "completion_tokens": 86,
+   "total_tokens": 198,
+   "prompt_tokens_details": {
+    "cached_tokens": 33
+   }
+  }
+ },
+ {
+  "question": "Write a Python dictionary with the three names and their lengths in km.",
+  "answer": "```python\nrivers_data = {\n    \"Danube\": 2850,\n    \"Rhine\": 1230,\n    \"Tagus\": 1038\n}\n```",
+  "reasoning": "",
+  "timings": {
+   "prompt_tokens": 221,
+   "cached_tokens": 108,
+   "prefill_s": 0.00682,
+   "decode_s": 0.0078,
+   "decode_tok_s": 6029.3,
+   "total_s": 0.033
+  },
+  "context": {
+   "used": 268,
+   "max": 131508,
+   "left": 131240
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 221,
+   "completion_tokens": 48,
+   "total_tokens": 269,
+   "prompt_tokens_details": {
+    "cached_tokens": 108
+   }
+  }
+ },
+ {
+  "question": "Sort it by length, longest first, in one line of code.",
+  "answer": "```python\nsorted_rivers = dict(sorted(rivers_data.items(), key=lambda item: item[1], reverse=True))\n```",
+  "reasoning": "",
+  "timings": {
+   "prompt_tokens": 292,
+   "cached_tokens": 217,
+   "prefill_s": 0.00503,
+   "decode_s": 0.0059,
+   "decode_tok_s": 5424.2,
+   "total_s": 0.0368
+  },
+  "context": {
+   "used": 324,
+   "max": 131508,
+   "left": 131184
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 292,
+   "completion_tokens": 33,
+   "total_tokens": 325,
+   "prompt_tokens_details": {
+    "cached_tokens": 217
+   }
+  }
+ },
+ {
+  "question": "What was the first question I asked you?",
+  "answer": "The first question you asked me was: \"Name three rivers in Europe and the sea each one flows into.\"",
+  "reasoning": "",
+  "timings": {
+   "prompt_tokens": 343,
+   "cached_tokens": 288,
+   "prefill_s": 0.00407,
+   "decode_s": 0.00506,
+   "decode_tok_s": 4348.1,
+   "total_s": 0.0291
+  },
+  "context": {
+   "used": 365,
+   "max": 131508,
+   "left": 131143
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 343,
+   "completion_tokens": 23,
+   "total_tokens": 366,
+   "prompt_tokens_details": {
+    "cached_tokens": 288
+   }
+  }
+ }
+]

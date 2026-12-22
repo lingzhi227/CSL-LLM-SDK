@@ -1,7 +1,7 @@
 #!/usr/bin/env cs_python
 """A small wafer with the closed token loop in the simulator: feed-forward regions and the vocabulary strip, tokens against the twins.
 
-    python3 framework/tools/sim.py run loop --node NODE --seconds 4000 --build "models.gemma4.gen.wafer --W 32 --H 8 --ex 8 --path 00w,01w,02w --blocks w=m --strip 8:4:32 --model SIM" \\
+    python3 framework/tools/sim.py run loop --node NODE --seconds 1500 --build "models.gemma4.gen.wafer --W 32 --H 8 --ex 8 --path 00w,01w,02w --blocks w=m --strip 8 --model SIM" \\
         --test "models/gemma4/tests/test_loop.py --inputs in/loop-32x8m.npz --new 4"
 The inputs hold the blocks of all regions in order and the corner of the embedding (tests/make_inputs.py --blocks mmm --table 208).
 """
@@ -29,8 +29,8 @@ plan = plan_from_json(json.loads((d / "plan.json").read_text()))
 z = np.load(a.inputs)
 blocks, at, per = read_blocks(a.inputs), 0, []
 for q in plan.regions: per.append(blocks[at:at + q.NB]); at += q.NB
-table, norm = z["table"].copy(), z["norm"]
-assert table.shape == (plan.strip.tokens, 16 * plan.H)
+table, norm = z["table"][:plan.strip.tokens].copy(), z["norm"]
+assert table.shape == (plan.strip.tokens, 16 * plan.H), "a larger corner of the embedding is needed"
 table[-3:] = table[0]                                                # as if the vocabulary ended there
 
 
@@ -51,6 +51,7 @@ try:
     w.load(lambda r: per[r])
     w.load_strip(lambda lo, hi: table[lo:hi], norm)
     dev.launch("f_init", 0)
+    w.strip.counters()                                                  # uploads run in the background: the first read waits for them
     tw = Twin()
     for prompt, guesses in (([17, 4], 0), ([25], a.guesses)):
         want, x = [], None

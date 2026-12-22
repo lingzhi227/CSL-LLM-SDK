@@ -1,0 +1,41 @@
+// csl/dweights.csl (products) and csl/dsoft.csl on one PE
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const par = .{ .PS = 10, .KB = 60, .poly = .{ .c0 = @as(f32, 0.9999280571937561), .c1 = @as(f32, 0.6932609677314758), .c2 = @as(f32, 0.2426111251115799), .c3 = @as(f32, 0.0551716610789299) } };
+const wt = @import_module("../../csl/dweights.csl");
+const sw = @import_module("../../csl/dsoft.csl", .{ .NH = 2, .S = 16, .DIMS = 1.0 / 256.0, .par = par });
+const sf = @import_module("../../csl/dsoft.csl", .{ .NH = 8, .S = 16, .DIMS = 1.0 / 512.0, .par = par });
+var z: [2048]u16 align(16) = @zeros([2048]u16);
+var m: [2048]u16 align(16) = @zeros([2048]u16);      // [input][output]
+var x: [128]f16 align(16) = @zeros([128]f16);
+var y: [128]f16 align(16) = @zeros([128]f16);
+var c = @zeros([4]u32);                              // which, scale (f32), hide, n
+var T: [138]f32 align(16) = @zeros([138]f32);
+var p: [76]u32 align(16) = @zeros([76]u32);
+var tm = @zeros([2]u32);
+var m_ptr: [*]u16 = &m; var x_ptr: [*]f16 = &x; var y_ptr: [*]f16 = &y; var c_ptr: [*]u32 = &c; var T_ptr: [*]f32 = &T; var p_ptr: [*]u32 = &p; var tm_ptr: [*]u32 = &tm; var z_ptr: [*]u16 = &z;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  const w = @as(u16, c[0]);
+  tm[0] = now();
+  if (w == 0) { wt.products(&y, 16, &m, @get_dsd(mem1d_dsd, .{ .base_address = &x, .extent = 64 })); }
+  else if (w == 1) { wt.products(&y, 16, &m, @get_dsd(mem1d_dsd, .{ .base_address = &x, .extent = 32 })); }
+  else if (w == 2) { wt.products(&y, 32, &m, @get_dsd(mem1d_dsd, .{ .base_address = &x, .extent = 16 })); }
+  else if (w == 3) { wt.products(&y, 128, &m, @get_dsd(mem1d_dsd, .{ .base_address = &x, .extent = 16 })); }
+  else if (w == 4) { sw.make(&T, @bitcast(f32, c[1]), @as(u16, c[2]), @as(u16, c[3]), &p); }
+  else if (w == 5) { sf.make(&T, @bitcast(f32, c[1]), @as(u16, c[2]), @as(u16, c[3]), &p); }
+  else if (w == 6) { wt.unpack(&m, wt.D64, @as(u16, c[1]), &z); }
+  else if (w == 7) { wt.unpack(&m, wt.U64, @as(u16, c[1]), &z); }
+  else if (w == 8) { wt.unpack(&m, wt.U128, @as(u16, c[1]), &z); }
+  else if (w == 9) { wt.products_masked(&y, 64, &z, &x, wt.pw(&m, 256)); }
+  else if (w == 10) { wt.products_masked(&y, 128, &z, &x, wt.pw(&m, 512)); }
+  tm[1] = now();
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(m_ptr, "m"); @export_symbol(z_ptr, "z"); @export_symbol(x_ptr, "x"); @export_symbol(y_ptr, "y"); @export_symbol(c_ptr, "c"); @export_symbol(T_ptr, "T"); @export_symbol(p_ptr, "p"); @export_symbol(tm_ptr, "tm");
+  @export_symbol(f_init); @export_symbol(f_run);
+}

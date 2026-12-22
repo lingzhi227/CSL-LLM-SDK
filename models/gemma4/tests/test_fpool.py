@@ -23,7 +23,9 @@ p.add_argument("--dir", required=True); p.add_argument("--passes", type=int, def
 p.add_argument("--back", default="", help="pass:positions, .."); p.add_argument("--threads", type=int, default=8)
 a = p.parse_args()
 d = Path(a.dir)
-_, _, plan, RW, _ = test_pools(json.loads((d / "plan.json").read_text()))
+j = json.loads((d / "plan.json").read_text())
+tap = j.get("tap")
+_, _, plan, RW, _ = test_pools(j)
 P, S = plan.P, plan.S
 U32, F32, F16 = np.uint32, np.float32, np.float16
 rng = np.random.default_rng(7)
@@ -81,12 +83,18 @@ try:
         for s in range(FSL): vin[FU_OF[s], 1:] = x[s].view(U32)
         dev.put("vin", vin, 0, 0, RW, 1)
         dev.launch("f_run")
+        if tap: train = dev.get("sv", RW, 1 + P, 1, 1, 8 * FSL + 2, U32)[0, 0]
         out = dev.get("vout", 0, 0, RW, 1, 32, F16)[0]
         st = dev.get("stats", 0, 0, RW, 1, 2, U32)[0].astype(np.int64)
         o, L = ref.step(plan, t, [ref.band_in(x[s], t, s, INV) for s in range(FSL)], cache, WQK)
         want = np.zeros((RW, 64), F16)
         for s in range(FSL): want[FU_OF[s]] = ref.packet(o, s)
         m = int((out.view(np.uint16) != want.view(np.uint16)).sum())
+        if tap:                                                                        # the last page row's words, from the west to the east
+            w = np.concatenate([np.r_[cache["K"][t, s], cache["V"][t, s]].view(U32) if u != FC else np.r_[np.array([t], U32), np.array([cache["fk"][t]], F32).view(U32)]
+                                for u in range(FUSED) for s in [u if u < FC else u - 1]])
+            wrong = int((train != w).sum()); m += wrong
+            if wrong: log(f"train at {t}: {wrong} of {len(w)} words differ, first at {int(np.flatnonzero(train != w)[0])}")
         ex = ref.exact(q.astype(np.float64), k.astype(np.float64), t, hist[:t], float(WQK), INV)
         err = float(np.abs(o - ex).max() / np.abs(ex).max())
         if m and not bad:                                                              # the first mismatch: which heads and slices, by how much

@@ -1,0 +1,98 @@
+// dsoft.csl: scores -> softmax weights in the drafter's array, for NH query heads and the S positions a column of cells holds. No fabric, no tasks. Everything lies [slot][head], so that maxima and sums over
+// the slots are folds of plain vectors.
+//   y = score times 1 / rms(q of the head) times `scale`, the exponent of two; slots that may not be seen -1000
+//   m[head] = the largest y, rounded, at least -(KB - UP);  w = 2^(y - m + UP), at least 2^-14, as f16
+//   l[head] = sum of w, times 2^k;  k = m + KB - UP >= 0 for the cells, which add it to the exponents of their sums
+// Drafts are guesses: nothing here has to be exact.
+param NH: u16;
+param S: u16;                        // a power of two, 4 .. 64
+param DIMS: f32;                     // 1 / dims of a head
+param par;                           // .KB .poly
+const KB: u16 = par.KB;
+const UP: u16 = 6;                   // S weights near 2^UP still add up in f16
+const N: u16 = NH * S;
+const nh: i16 = @as(i16, NH);
+
+var y: [N]f32 align(16) = @zeros([N]f32);
+var u: [N]f32 align(16) = @zeros([N]f32);
+var a16: [N]f16 align(16) = @zeros([N]f16);
+var b16: [N]f16 align(16) = @zeros([N]f16);
+var c16: [N]f16 align(16) = @zeros([N]f16);
+var n16: [N]i16 align(16) = @zeros([N]i16);
+var x: [NH]f32 align(16) = @zeros([NH]f32);
+var r: [NH]f32 align(16) = @zeros([NH]f32);
+var t: [NH]f32 align(16) = @zeros([NH]f32);
+const yv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> y[i] });
+const av = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> a16[i] });
+const bv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> b16[i] });
+const cv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> c16[i] });
+const nv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> n16[i] });
+const xv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> x[i] });
+const rv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> r[i] });
+const tv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> t[i] });
+const mv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> n16[i] });
+fn exponents(p: [*]f32) mem1d_dsd { return @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]i16, p), .extent = NH, .stride = 2 }), 1, i16); }      // the upper halves of NH numbers
+fn vec(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+
+fn in_y(comptime at: u16, comptime n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> y[@as(i16, at) + i] }); }
+fn in_u(comptime at: u16, comptime n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> u[@as(i16, at) + i] }); }
+fn in_c(comptime at: u16, comptime n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> c16[@as(i16, at) + i] }); }
+fn larger(comptime k: u16) void { @fmaxs(in_u(0, k), in_u(0, k), in_u(k, k)); }
+fn together(comptime k: u16) void { @faddh(in_c(0, k), in_c(0, k), in_c(k, k)); }
+fn newton() void { @fmuls(tv, rv, rv); @fmuls(tv, tv, xv); @fsubs(tv, 1.5, tv); @fmuls(rv, rv, tv); }
+
+// T [S][NH] and behind it the sums of squares of q [NH]; slots hide .. hide + n - 1 may not be seen. out: [k NH x u16, in the place of an f32's exponent | l NH x f32 | w f16 [S][NH]], WORDS words
+const WORDS: u16 = NH / 2 + NH + N / 2;
+noinline fn make(T: [*]f32, scale: f32, hide: u16, n: u16, out: [*]u32) void {
+  // r = scale / rms(q): two Newton steps from a bit trick, with x = half of the mean square
+  @fmuls(xv, vec(@ptrcast([*]f32, &T[N]), NH), 0.5 * DIMS);
+  @fadds(xv, xv, 1.0e-12);
+  const r_hi = exponents(&r);
+  @slr16(r_hi, exponents(&x), @as(u16, 1));
+  @xor16(r_hi, r_hi, @as(i16, -1));
+  @add16(r_hi, r_hi, @as(i16, 0x5EF8));              // 0x5EF7 - it
+  newton(); newton();
+  @fmuls(rv, rv, scale);
+  @fmuls(yv, vec(T, N), @get_dsd(mem4d_dsd, .{ .tensor_access = |j, h|{S, NH} -> r[h] }));
+  if (n > 0) { @fmovs(vec(@ptrcast([*]f32, &y[hide * NH]), n * NH), -1000.0); }
+  // m
+  @fmaxs(in_u(0, N / 2), in_y(0, N / 2), in_y(N / 2, N / 2));
+  if (S >= 64) { larger(16 * NH); }
+  if (S >= 32) { larger(8 * NH); }
+  if (S >= 16) { larger(4 * NH); }
+  if (S >= 8) { larger(2 * NH); }
+  larger(NH);
+  @fmaxs(tv, in_u(0, NH), -@as(f32, KB - UP));
+  @fs2xp16(mv, tv);
+  @xp162fs(tv, mv);
+  const ks = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]i16, out), .extent = NH });
+  @add16(ks, mv, @as(i16, KB - UP));
+  @sll16(ks, ks, @as(u16, 7));
+  // w
+  @fsubs(yv, yv, @get_dsd(mem4d_dsd, .{ .tensor_access = |j, h|{S, NH} -> t[h] }));
+  @fs2h(av, yv);
+  @fmaxh(av, av, -@as(f16, 14 + UP));
+  @fh2xp16(nv, av);
+  @xp162fh(bv, nv);
+  @fsubh(av, av, bv);                                // |a| <= 1/2
+  @fmulh(bv, av, @as(f16, 64.0 * par.poly.c3));
+  @faddh(bv, bv, @as(f16, 64.0 * par.poly.c2)); @fmulh(bv, bv, av);
+  @faddh(bv, bv, @as(f16, 64.0 * par.poly.c1)); @fmulh(bv, bv, av);
+  @faddh(bv, bv, @as(f16, 64.0 * par.poly.c0));
+  @sll16(nv, nv, @as(u16, 10));
+  const w = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]i16, &out[NH / 2 + NH]), .extent = N });
+  @add16(w, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]i16, &b16), .extent = N }), nv);
+  // l
+  const wf = @ptrcast([*]f16, &out[NH / 2 + NH]);
+  @faddh(in_c(0, N / 2), half(wf, N / 2), half(@ptrcast([*]f16, &wf[N / 2]), N / 2));
+  if (S >= 64) { together(16 * NH); }
+  if (S >= 32) { together(8 * NH); }
+  if (S >= 16) { together(4 * NH); }
+  if (S >= 8) { together(2 * NH); }
+  together(NH);
+  const l = @ptrcast([*]f32, &out[NH / 2]);
+  @fh2s(vec(l, NH), in_c(0, NH));
+  @add16(exponents(l), exponents(l), ks);
+}
+fn half(p: [*]f16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+comptime { @comptime_assert(NH % 2 == 0 and (S & (S - 1)) == 0 and S >= 4 and S <= 64 and UP == 6); }

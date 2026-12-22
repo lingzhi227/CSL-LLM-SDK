@@ -16,6 +16,7 @@ param s_rd; param s_rd_res;          // root of the row reduce
 param p_mc; param p_mc_res;          // root of the weights
 param l_rd; param l_rd_res;          // column tree
 param first_row: bool;
+param tap; param tap_res;            // csl/tap.csl: .on (the last page row, if a drafter wants the keys and values) .c; .oq .ut .t
 
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const tsc = @import_module("<time>");
@@ -25,6 +26,7 @@ const pmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg
 const lrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = l_rd, .res = l_rd_res });
 const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
 const fl = @import_module("ffill.csl", .{ .P = P });
+const tp = @import_module("tap.csl", .{ .on = tap.on, .c = tap.c, .res = tap_res });
 const chunks = @import_module("fchunks.csl");
 const fm = @import_module("fmath.csl");
 const wt = @import_module("fweights.csl", .{ .CM = chunks.CM, .PS = w_par.PS, .KB = w_par.KB, .poly = w_par.poly });
@@ -75,12 +77,14 @@ task factors_in() void {
   fl.to(fac[0] & 0x3FFFF);
   @fmovs(v(&wt.fq, NH), v(@ptrcast([*]f32, &fac[1]), NH));
   if (fl.mine != fl.NONE) { fks[fl.mine] = @bitcast(f32, fac[9]); }
+  if (tap.on) { mine[0] = fac[0]; mine[1] = fac[9]; tp.send(&mine, 2); }
   n = fl.filled;
   @fmovs(v(&l, NH), 0.0);
   if (n == 0) { lrd.start(&l); return; }
   if (n <= chunks.ONE) { cl = n; nc = 1; rest = n; } else { cl = chunks.len(n); nc = chunks.count(n); rest = n - (nc - 1) * cl; }
   srd.start_n(buf(0), NH * slots_in(0));
 }
+var mine = @zeros([2]u32);
 task scores_in() void {
   if (got == 0) { stamp(1); }
   const i = got;
@@ -124,8 +128,9 @@ fn inverse() void {
   inv_sent = true;
   pmc.send_n(@ptrcast([*]u32, &inv), NH);
 }
+task tapped() void { tp.sent(); end_step(); }
 fn end_step() void {
-  if (!l_out or sent < nc) { return; }
+  if (!l_out or sent < nc or tp.busy) { return; }
   start_step();
   if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
 }
@@ -144,6 +149,7 @@ comptime {
   @bind_local_task(scores_in, @get_local_task_id(s_rd_res.done));
   @bind_local_task(weights_out, @get_local_task_id(p_mc_res.done));
   @bind_local_task(l_done, @get_local_task_id(l_rd_res.done));
+  if (tap.on) { @bind_local_task(tapped, @get_local_task_id(tap_res.t)); }
   @export_symbol(fks_ptr, "c32");
   @export_symbol(ctl_ptr, "ctl");
   @export_symbol(dbg_ptr, "dbg");

@@ -29,8 +29,8 @@ Facts of the checkpoint that the design rests on (checked on all of it, `experim
             slot column 0    1     2     3     strip
  slot row 0     r4        r3    r1    r0      |  47 columns:
           1     r5 f      r6    r2 f  r14 pool|  embedding + head (44), pick column with
-          2     r5 pool   r7    r2 pool r14 f |  the driver, merge column, lookup column
-          3     r8 f      r9    r11 pool r13  |
+          2     r5 pool   r7    r2 pool r14 f |  the driver, merge column; rows 339-467:
+          3     r8 f      r9    r11 pool r13  |  the drafter's array instead (section 13)
           4     r8 pool   r10   r11 f r12     |
 ```
 
@@ -126,15 +126,17 @@ hand-offs' routes at run time, which needs code in the cells, and there is no ro
 
 ## 8. The vocabulary strip and the token loop
 
-* **Table.** 44 columns x 1,169 rows of PEs (`csl/table.csl`), each with 64 hidden values of 225 tokens as f16.
-* **Embedding.** The driver sends [token, tag] to all of them. The row that holds the token puts its values into a reduce along every column (the others put zeros); the sums, times 53, go to the first region's
-  stream PEs on four lanes per column.
-* **Head.** The last region's stream PEs send f16(h w_norm); the merge column joins four of them to a packet of 64 values per column, which goes to all rows. Each PE makes 225 partial logits, a row reduce adds
-  them, the pick column finds the largest (three levels of nine, about 25 steps for 1,169 rows). The last norm's factor and the soft cap do not change which is largest.
+* **Table.** 44 columns x 1,039 rows of PEs (`csl/table.csl`), each with 64 hidden values of 253 tokens as f16 and 24 values of the same tokens of the drafter's own head as 4-bit integers. The other rows
+  of the strip: the drafter's array with its lanes (129, section 13), the head's root row, the driver's row.
+* **Embedding.** The driver sends [token and flags, tag] to all of them. The row that holds the token puts its values into a reduce along every column (the others put zeros); the sums, times 53, go to the
+  first region's stream PEs on four lanes per column, and on a fifth to the drafter's array if the flags say so.
+* **Head.** The last region's stream PEs send f16(h w_norm); the merge column joins four of them to a packet of 64 values per column. In the head's root row (`csl/hroot.csl`) these packets meet the drafter's.
+  Its last PE decides which goes first, tells the row and the driver, and the packet goes to all rows with a first word that says whose it is. Each PE makes 253 partial logits, a row reduce adds them, the
+  pick column finds the largest. The last norm's factor and the soft cap do not change which is largest. The target's packets also go to the drafter's array.
 * **Driver** (`csl/driver.csl`). Holds the prompt, feeds, counts results, writes the log, stops at a stop token. Prompts longer than 4,096 tokens go in as several turns.
-* **Guesses.** A result comes back after 15 regions, and 14 of them are idle meanwhile. So the driver may feed up to 14 further tokens: the continuation of the latest place in the conversation where the last
-  tokens occurred before (`csl/lookup.csl`, 64 PEs with 2,048 tokens each). A right guess saves a whole round; a wrong one only passes through regions that had nothing to do. There are always
-  as many under way as fit: they enter at the pace of the slowest region, so in long contexts fewer (`host/engine.py`, `room`). The output does not depend on them.
+* **Guesses.** A result comes back after 15 regions, and 14 of them are idle meanwhile. So the driver feeds the drafter's guesses as they come. A right guess saves a whole round; a wrong one only passes
+  through regions that had nothing to do. A chain of guesses starts from every known token whose successor was not guessed; when a result differs from the guess fed in its place, the positions behind it are
+  taken back and what is under way for them is ignored. The output does not depend on guesses.
 * **Remembering a position.** `f_init(2)` keeps a copy of the window pools and the driver's position, `f_init(3)` goes back. Chat formats drop the model's reasoning from the history; the service goes back to the
   question and feeds only the answer.
 
@@ -158,12 +160,79 @@ Speed and the gate: [results](results.md), from the run records in `evidence/`.
 
 ## 12. What would make it faster
 
-* **The official drafter.** Google publishes one for this QAT checkpoint (`gemma-4-26B-A4B-it-qat-q4_0-unquantized-assistant`, 420 M parameters, Apache 2.0): 4 layers of 1,024 values with a feed-forward block of
-  8,192, three with window attention and one with full attention. It has no keys and values of its own and reads those of the target's last window layer and last full layer, which are both in region 14.
-  Input: the token's embedding and the target's last hidden vector; head: a table of 262,144 x 1,024 of its own. A draft token would take about as long as one region does, and 14 regions are idle meanwhile.
-  It needs a place for the 4 layers beside region 14 and for the head, so a new floorplan, and a driver that uses its tokens where the lookup has none.
 * **The full pool in long contexts.** Per chunk of 32 slots its softmax PE works 4,100 cycles and its cache PEs 3,900, so only both together can get faster. Measured on one PE: the two kernels of the cache PE
   take 2,285 cycles instead of 3,233 if they sum 8 products (scores) and a chunk's products (values) in f16; the error of a step against float64 grows from 5e-4 to 1.2e-3, still below the rounding of the
   official BF16 arithmetic. The softmax PE would need its polynomial in f16 too. Together about a quarter of the pool's time: 10 % more tokens per second at 130,000 tokens, 3 % at 32,000. Chunks of 64 slots
   gain 3 % of the pool's time only.
+* **The way from the drafter to its next step.** Between two guesses the wafer needs 62,400 cycles; the array alone needs 48,732 from its first sums to its last. The rest is the way to the vocabulary and
+  back: HEAD's lanes, a multicast over 1,170 rows, the product with the drafter's own head (3,300 cycles in the simulator), the row reduce, the tournament of the pick column (up to 4,800 cycles from a PE's
+  logits to the driver's result), the id and its embedding. In the replay, 4,000 cycles fewer per guess are 2 to 3 % more tokens per second.
+* **The full layer of the drafter** is the longest single part of its step (a hidden PE waits about 10,900 cycles for it), because one PE per column makes the softmax weights of both arms.
 * **Load time**: section 7.
+
+## 13. Version 2: the drafter
+
+Google publishes a drafter for this checkpoint (`gemma-4-26B-A4B-it-qat-q4_0-unquantized-assistant`, Apache 2.0): 4 layers of 1,024 values, feed-forward blocks of 8,192, three layers with window attention and
+one with full attention. It has no keys and values of its own; its queries read those of the target's last window layer (28) and last full layer (29), which are both in region 14. Inputs of a step: the
+embedding of a token and a hidden vector (the target's behind its last norm, or in a chain of guesses the drafter's own). `ref/drafter.py` is the exact model, `experiments/E2-drafter` has the measurements (`results/chains.json`: how many guesses are right, per text).
+
+**What it brings.** On 29 texts its first guess is right in 90 % of the cases, and 6.3 guesses in a row on average (chains of 20). Replaying the token loop with its guesses (`experiments/E2-drafter/speed.py`, which reproduces
+version 1's nine measured speeds to 0.2 %) gives 2 to 3 times version 1's speed. From the same measurements:
+
+* A guess never changes the output, so the drafter's arithmetic only has to be good, not exact: f16 sums cost no right guesses.
+* It sees the last 1,024 positions in all four layers. More would only help the full layer in very long contexts (at 32,000 tokens 4.3 right guesses in a row instead of 3.0 with 16,384 positions).
+* Version 1's guesses, a lookup in the conversation, add nothing beside the drafter: their column is gone.
+* The target's vocabulary table cannot choose the guesses. Even the best linear map from the drafter's output to the table (trained, `fit.py`) is right in 85 % instead of 90 %, and in Chinese half as often. The
+  drafter's own head is needed: 4 bits per weight, in the table PEs beside the target's f16 rows.
+
+**The array** (`gen/drafter.py`, `csl/d*.csl`): 64 x 128 cells, a column of relay PEs and a row of hidden PEs through them, the root where they cross. It lies beside region 14's pool: 20 columns of the idle part
+of the slot, the relay column, and the 44 table columns of the strip, whose rows are as many vocabulary rows less.
+
+| PE | holds | does |
+|---|---|---|
+| cell | 16 hidden values x 64 channels of every matrix, 4 bits per weight (13 KB); 16 positions of K and V for each kind of layer | products in f16, scores and sums of values |
+| relay, one per row | a row's part of the queries (32 or 64), 64 channels | rotates q, divides by the softmax's l, gelu(gate) up; sends the row its packets; lanes of 64 values for embedding, hidden vector, head |
+| hidden, one per column | 16 values of x, the norms' weights | norms, residual sums, softmax of the full layer |
+| root | the sum of the squares of x | the norms' factors; announces steps to the relays |
+
+* A step is a sequence of alternating matrices: x goes down a column, sums run along the rows to the relay; the relay's packet goes along the row, sums run down the columns to the hidden PE. The cells know the
+  order.
+* **Unpacking.** A long vector operation of a cell slows down a sum that passes through it, and delays the step if the next packet comes meanwhile. Three things keep it off the critical path. The matrices for
+  which there is room lie in the cells as f16 numbers (the window layers' Q, O and DN, the full layer's O). Those with inputs from the column are only masked, not converted: a code + 8 masked out of its word is
+  a tiny f16 number already, as in the table PEs below. And a cell unpacks only when its part of a sum is over, for as long as the PE at the sum's end needs for it (`GAP_ROW`, `GAP_COLUMN`, `GAP_FULL` in
+  `csl/dcell.csl`). A step whose matrices are all unpacked before is 3 % faster, no more.
+* **Sums** (`csl/dsum.csl`). f16, two in a word; f32 for scores and values. The two streams of a segment's leader are joined by a small hardware FIFO instead of a task, so a leader that computes does not hold
+  up its line.
+* **Scales.** An f16 ends at 65,504, and the hidden PEs square the columns' sums. Single values of the real sums are up to 24 times their rms, so the packed matrices are scaled for sums of
+  rms 1/8 (`host/drafter.py`, `Weights`); the norms behind them take the scale out again, and it costs no cycle. The largest sum of squares is then 2,000.
+* **Norms in one round trip.** The hidden PEs send [sum o o, sum x wo, sum wo wo]. The root keeps the sum of x x from round to round itself, so it knows both rms(o) and rms(x + f wo) and sends both factors
+  back. Meanwhile the hidden PEs do all that does not need the factors.
+* **Attention.** A KV head of the window layers is 16 rows: a segment of the column's reduce tree, whose leader makes the softmax weights of its column's positions. A KV head of the full layer is an arm of the
+  column; the hidden PE makes the weights of both. Every column makes weights relative to its own sum l; the relay sums l over the columns.
+* **Keys and values.** Position t lies in column t mod 64. The last page rows of region 14's two pools send k, v and their factors of every position to the relay column; each relay takes its row's part.
+  A step hides the slot that a column's next position will take, so a position written by a wrong guess is never seen.
+
+**Its way in and out** (`gen/strip.py`, `gen/wafer.py`)
+
+* **Lanes.** Column c of the strip is lane c: the embedding turns west in the array's row c, the target's hidden vector in the c-th row from below, HEAD's output takes the same way back. HEAD is a unit matrix that
+  brings values 24 c .. 24 c + 23 to column c.
+* **The drafter's own head in the table PEs.** A code + 8 lies in 4 bits; masked out of its word it is an f16 subnormal, (code + 8) 2^-20 or 2^-24, with which the PE multiplies directly. The 8s are taken out at the
+  end, and each token's sums get their steps. So nothing is unpacked.
+* **When a chain starts** the drafter needs the target's vector from which the token was chosen. A relay keeps the last eight and the id word says which. If that one is still on its way the relay waits for it.
+* **Trains of keys and values** (`csl/tap.csl`). The last page row of each of region 14's two pools sends the position's k, v and factors east on a color whose routers are rings of two positions: first pass the words from
+  the west, then the PE's own; its control wavelet turns its own router back and the next one's on. Nothing has to be reset between positions. (The first version let the PEs' own words go first and reset the
+  routers when the next position came. The PE to the west can be earlier with that position, and its words then meet a router that has not been reset.)
+* The two trains reach the relay column from its two ends. Every relay hears them whole and keeps its row's part (`host/drafter.py`, `places`).
+
+**Measured** (749 MHz)
+
+| | first program with the drafter | now (`walk-version-2`) |
+|---|---:|---:|
+| a step of the array, first sums to last, cycles | 67,629 | 48,732 (`drafter-hw-006`) |
+| from one token to the next when guesses are right (median: JSON, code, mathematics), cycles | 83,300 | 62,400 |
+| tokens per second, JSON / code / mathematics | 5,438 / 4,633 / 5,228 | 6,253 / 5,343 / 6,022 |
+| tokens per second after 130,000 tokens | 2,096 | 2,116 |
+
+* Both programs give version 1's tokens in all 23 runs, 5,763 tokens.
+* The gain is smaller where guesses fail (Chinese, the travel question) and at 130,000 tokens, where the regions with full attention take 108,600 cycles and set the pace, not the drafter.
+* Error of the array's hidden values against the exact drafter: 0.09 to 0.35 % (`evidence/drafter-hw-006`).

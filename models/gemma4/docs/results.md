@@ -8,37 +8,41 @@ failure, which comes from the planned rounding ([below](#the-failed-token)).
 
 ## Speed
 
-Run `wafer-hw-004` (program `models/gemma4/program.json`), one load: nine prompts, each decoded without guesses and then with up to 13 guesses from the same state, then a conversation of five
-turns.
+Run `walk-version-2`: version 2, with Google's drafter, built from a clone of this repository by [its guide](running-on-alcf.md) and run on 2026-12-22 (program
+`models/gemma4/program.json`). One load: nine prompts, each decoded without guesses and then with the drafter from the same state,
+then a conversation of five turns.
 
-| Prompt | Prompt tokens | Generated | Decode, tokens/s, without guesses | with guesses | Guesses right / fed | Prompt, tokens/s |
-|---|---:|---:|---:|---:|---:|---:|
-| JSON | 42 | 153 | 1,393 | **2,388** | 68 / 584 | 15,576 |
-| mathematics | 89 | 400 | 1,387 | **2,140** | 151 / 2,131 | 18,099 |
-| code with explanation | 37 | 400 | 1,389 | **1,915** | 118 / 2,002 | 15,040 |
-| Chinese text | 33 | 344 | 1,389 | **1,586** | 46 / 1,546 | 14,434 |
-| chat (travel question) | 31 | 400 | 1,389 | **1,546** | 44 / 2,012 | 14,241 |
-| questions about a text | 8,000 | 166 | 1,319 | **1,846** | 51 / 1,074 | 19,243 |
-| questions about a text | 32,000 | 171 | 1,175 | **1,548** | 45 / 1,017 | 16,135 |
-| questions about a text | 64,000 | 186 | 1,035 | **1,558** | 69 / 925 | 13,541 |
-| questions about a text | 130,000 | 220 | 830 | **1,117** | 64 / 940 | 10,210 |
+| Prompt | Prompt tokens | Generated | Decode, tokens/s, without guesses | with the drafter | Guesses right / fed | Version 1, with looked-up guesses | Prompt, tokens/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| JSON | 42 | 153 | 1,388 | **6,253** | 134 / 278 | 2,388 | 15,454 |
+| mathematics | 89 | 400 | 1,382 | **6,022** | 348 / 756 | 2,140 | 18,052 |
+| code with explanation | 37 | 400 | 1,384 | **5,343** | 335 / 847 | 1,915 | 14,998 |
+| chat (travel question) | 31 | 400 | 1,384 | **3,359** | 267 / 1,323 | 1,546 | 14,201 |
+| Chinese text | 33 | 344 | 1,384 | **2,906** | 205 / 1,309 | 1,586 | 14,489 |
+| questions about a text | 8,000 | 166 | 1,314 | **3,476** | 116 / 509 | 1,846 | 19,174 |
+| questions about a text | 32,000 | 171 | 1,171 | **2,938** | 114 / 618 | 1,548 | 16,075 |
+| questions about a text | 64,000 | 186 | 1,032 | **2,836** | 131 / 563 | 1,558 | 13,492 |
+| questions about a text | 130,000 | 220 | 828 | **2,116** | 153 / 549 | 1,117 | 10,177 |
 
-Every answer is the same token for token with and without guesses (`framework/accept/check.py` on `evidence/wafer-hw-004/tokens.json`: 23 runs, 0 failures). The five turns of the
-conversation, with guesses, decoded at 1,841 to 2,383 tokens/s.
+All 23 runs, 5,763 tokens, are the same token for token with and without the drafter, and the same as version 1's (`evidence/wafer-hw-004`). The five turns of the conversation, with the
+drafter, decoded at 5,031 to 7,111 tokens/s (version 1: 1,841 to 2,383).
 
-**Where the time goes.** A token takes about 539,000 cycles at short contexts: 15 regions of about 32,600 cycles each (36,300 for the five regions with a full-attention layer), and the
-vocabulary strip. With a long context only the full-attention regions slow down: 42,000 cycles after 8,000 tokens, 55,900 after 32,000, 73,100 after 64,000 and 108,900 after 130,000
-(`evidence/wafer-hw-004/speed.txt`, the cycles of every region at the last position). Guesses help as much as an answer repeats the conversation: 1.11 times on the travel question, 1.71
-times on JSON.
+**Where the time goes.** A token takes about 540,000 cycles at short contexts: 15 regions of about 32,600 cycles each (36,300 for the five regions with a full-attention layer), and the
+vocabulary strip. With a long context only the full-attention regions slow down: to 108,600 cycles after 130,000 tokens (`evidence/walk-version-2/speed.txt`, the cycles of every region at the
+last position). With right guesses a token follows the one before after 62,400 cycles (median, JSON, code and mathematics); that is one step of the drafter, 48,732 cycles in its array
+(`evidence/drafter-hw-006`) and the rest through the vocabulary. After 130,000 tokens the full-attention regions set the pace, not the drafter. Where guesses fail, a token takes the whole way
+again: that is why the Chinese text gains less than JSON.
 
-**Start-up.** In `wafer-hw-004` the program was up 23.6 minutes after the job got its CS-3, and the weights took 4.0 minutes more. `framework/tools/elf_model.py` counts 21,944 PE images
-in the layout, 18,601 of them cells (the SDK adds a few of its own); the artifact is 370 MB. Compile: 17 minutes on the cluster (the run's own compile through `framework/tools/alcf_job.py`;
-`framework/tools/compile.py` does the same compile from a checkout).
+**Start-up.** In `walk-version-2` the program was up 24.5 minutes after the CS-3 had been granted and the weights took 2.6 minutes more; in version 1's run it was 23.6 and 4.0 minutes. The program has
+23,194 PE images, 18,601 of them cells; the artifact is 388 MB. Compile, with `framework/tools/compile.py`: 26 minutes on the
+cluster; an earlier compile of nearly the same program took 17.
 
 ## Quality
 
 `tests/gate.py`: an exact model (the published formulas, f32 everywhere, the checkpoint's BF16 weights) reads the prompt and the wafer's own tokens. At every step the wafer's token must be the
 exact model's first choice, or its second choice at most 0.5 logits below (a near-tie). Everything else is a failure.
+
+The judged tokens are those of version 1's runs. Version 2's are the same in all 23 runs and in the service's answers, so the verdicts hold for them too.
 
 | What was judged | Tokens | Equal | Near-ties | Failures | Record |
 |---|---:|---:|---:|---:|---|
@@ -94,9 +98,12 @@ exact model (0.25 %), the official BF16 chain differs in 22 (0.62 %). The planne
 ## Against the twins
 
 `ref/region_engine.py`, `ref/pool_engine.py`, `ref/fpool_engine.py` and `ref/strip_engine.py` repeat the PE programs in numpy in the same order of operations. In the simulator every kernel on
-one PE (`tests/micro`), the window pool and the full pool at their production page sizes, a region, and a small wafer with the closed token loop (three regions and the strip, with right
-and wrong guesses) agree with them bit for bit. On the CS-3 the cell's kernels compute with subnormal f16 codes exactly as the simulator does (`tests/micro/run_cell.py`). The records of
+one PE (`tests/micro`), the window pool and the full pool at their production page sizes, a region, and a small wafer with the closed token loop (three regions and the strip) agree with them bit for bit. On the CS-3 the cell's kernels compute with subnormal f16 codes exactly as the simulator does (`tests/micro/run_cell.py`). The records of
 these simulator and kernel runs are not part of `evidence/`.
+
+The drafter's array is held against `ref/drafter_array.py`, which has the array's shape but not its roundings: a guess never changes the output, so the drafter only has to be close. In the
+simulator the whole array runs with a random model, and the vocabulary strip with the array in a closed loop, with right and wrong guesses. On the CS-3 the array alone ran three chains of five steps
+with the drafter's weights and real inputs (`tests/run_drafter.py`): all 15 words are the reference's, its hidden values differ by 0.09 to 0.35 %.
 
 ## The chat service
 
@@ -108,3 +115,6 @@ ends with OK):
 * a text of 28,540 tokens read once (1.73 s, 16,500 tokens/s), then two more questions about it that fed only 95 and 32 new tokens;
 * a function call and the answer from its result;
 * a client that leaves in the middle of an answer, and a request after it.
+
+Version 2 passed the same acceptance on 2026-12-22 (`evidence/walk-version-2/service`). Its 15 answers, 2,201 tokens, have version 1's tokens; the answer whose client leaves was stopped
+after 77 tokens instead of 65, and the first 65 are the same. Over all answers it decoded 5,530 tokens/s, version 1 2,265.

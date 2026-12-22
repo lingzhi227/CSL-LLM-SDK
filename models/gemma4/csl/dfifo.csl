@@ -1,0 +1,5 @@
+// dfifo.csl: the FIFOs of a PE with two streams in csl/dsum.csl
+var b32 align(16) = @zeros([16]f32);
+var b16 align(16) = @zeros([32]f16);
+const whole = @allocate_fifo(b32);
+const halves = @allocate_fifo(b16);

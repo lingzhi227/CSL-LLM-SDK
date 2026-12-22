@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """The regions of the whole model on the wafer, joined by hand-offs of the hidden vector (docs/design.md section 7).
 
-    python3 models/gemma4/gen/wafer.py --out hw/gemma4 --strip 225:64:2048                                 production: 15 regions of 176 x 176 cells, all 30 layers, and the vocabulary strip
-                                                                                                           (tokens per row, lookup PEs, tokens per lookup PE): the closed token loop
+    python3 models/gemma4/gen/wafer.py --out hw/gemma4 --strip 253 --draft 20:128:16:16:339                production: 15 regions of 176 x 176 cells, all 30 layers, the vocabulary strip (tokens per row)
+                                                                                                           with the closed token loop, and the drafter's array (cell columns west of its relays, cell rows,
+                                                                                                           slots of the window layers and of the full layer, first row)
     python3 models/gemma4/gen/wafer.py --out hw/gemma4-layers                                              the layers alone; the host gives and takes the hidden vectors
     python3 models/gemma4/gen/wafer.py --W 44 --H 16 --ex 8 --win 6:4:20 --path 10w,00w,01w,11w --layers .. --out build/ring      a small one for the simulator
 
@@ -26,13 +27,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
-from framework.gen.collectives import MEMCPY_COLORS, N_COLORS, Route, csl_route            # noqa: E402
+from framework.gen.collectives import MEMCPY_COLORS, N_COLORS, Route, csl_route, csl_value            # noqa: E402
 from framework.gen.emit import Place, runs                                                 # noqa: E402
 from framework.gen.simulator import cslc_args                                              # noqa: E402
+from models.gemma4.gen.drafter import DrafterPlan                                          # noqa: E402
+from models.gemma4.gen.pool import tap_route                                               # noqa: E402
 from models.gemma4.gen.region import RegionPlan                                            # noqa: E402
 from models.gemma4.gen.strip import Strip                                                  # noqa: E402
 
 WAFER = (755, 1170)                              # PEs a program can use
+SWITCHABLE = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 16, 17)          # colors whose routers can have switches
 # slot column, slot row, kind of the region (w: two window layers, f: a window and a full-attention layer) in layer order: gen/../plan/floorplan_search.py, first and last region in slot
 # column 3, beside the strip that is left for embedding, vocabulary head and token loop
 PATH = [(3, 0, "w"), (2, 0, "w"), (2, 1, "f"), (1, 0, "w"), (0, 0, "w"), (0, 1, "f"), (1, 1, "w"), (1, 2, "w"), (0, 3, "f"), (1, 3, "w"), (1, 4, "w"), (2, 4, "f"), (3, 4, "w"), (3, 3, "w"),
@@ -61,12 +65,12 @@ class HandOff:
 
 
 class WaferPlan:
-    def __init__(self, W=176, H=176, path=PATH, model="CS3", experts=128, win=None, full=None, blocks=BLOCKS, size=None, strip=None):
+    def __init__(self, W=176, H=176, path=PATH, model="CS3", experts=128, win=None, full=None, blocks=BLOCKS, size=None, strip=0, draft=None):
         self.W, self.H, self.path, self.model, self.experts, self.blocks = W, H, [tuple(p) for p in path], model, experts, dict(blocks)
         kw = dict(win=tuple(win)) if win else {}
         self.win, self.full = win, full
         kinds = {k for _, _, k in self.path}
-        self.strip_par = tuple(strip) if strip else None                                                              # (tokens per row, lookup PEs, tokens of a lookup PE)
+        self.strip_par, self.draft_par = strip, tuple(draft) if draft else None
         self.type = {k: RegionPlan(W, H, blocks[k], model, looped=bool(strip), experts=experts, full=(tuple(full) if full else (234, 562)) if "f" in blocks[k] else (), **kw) for k in sorted(kinds)}
         self.RW, self.RH = W + 1, H + 1
         self.SH = self.type["w"].TH if "w" in self.type else self.type["f"].RH + 1 + self.type["f"].win[0]          # height of a slot
@@ -85,8 +89,8 @@ class WaferPlan:
                 self.rows = max(self.rows, y + 1)
             self.regions.append(p)
             self.at.append(Place(sx * self.SW, min(sy, ext if two else sy) * self.SH, p.TH, flip))
-        self.width, self.height = size or (self.cols * self.SW + (H // 4 + 3 if strip else 0), self.rows * self.SH)
-        assert self.cols * self.SW + (H // 4 + 3 if strip else 0) <= self.width and self.rows * self.SH <= self.height
+        self.width, self.height = size or (self.cols * self.SW + (H // 4 + 2 if strip else 0), self.rows * self.SH)
+        assert self.cols * self.SW + (H // 4 + 2 if strip else 0) <= self.width and self.rows * self.SH <= self.height
         self.hand = [self._hand_off(r) for r in range(len(self.path) - 1)]
         busy = self._color()
         self.strip = self._strip(busy) if strip else None
@@ -154,7 +158,6 @@ class WaferPlan:
     # ---- the vocabulary strip ----
     def _strip(self, busy) -> Strip:
         """Beside the last slot column, where the first and the last region are."""
-        nt, *look = self.strip_par
         x0 = self.cols * self.SW
         ends = []
         for r in (0, len(self.regions) - 1):
@@ -175,8 +178,48 @@ class WaferPlan:
             return tuple(c[:n])
         s = free((first[0], x0), first[1], 4)
         l = free((last[0], x0), last[1], 1)
-        return Strip(self.H, x0, self.height, nt, first, last, (RE, RH, yd), dict(s=s, l=l), self.regions[0].YC - 1, self.model, look or None,
-                     min([p.full[0] * p.full[1] for p in self.regions if p.full] or [1 << 18]))
+        draft = None
+        if self.draft_par:
+            west, rows, sw, sf, y0 = self.draft_par
+            draft = dict(west=west, rows=rows, slots=(sw, sf), y0=y0, kv=self._taps(busy, x0 - 1, y0, rows))
+        q = Strip(self.H, x0, self.height, self.strip_par, first, last, (RE, RH, yd), dict(s=s, l=l), self.regions[0].YC - 1, self.model, draft,
+                  min([p.full[0] * p.full[1] for p in self.regions if p.full] or [1 << 18]))
+        if q.draft:
+            for xy, c in q.draft.colors(): assert xy[0] >= x0 or c not in busy.get(xy, ()), ("the drafter's array", xy, c)
+        return q
+
+    def _taps(self, busy, xr, y0, rows):
+        """The last region's trains of keys and values to the drafter's relay column xr: along the last page rows, then down or up to the array's ends. -> their colors (window layer, full layer)"""
+        r = len(self.regions) - 1
+        p, at = self.regions[r], self.at[r]
+        assert p.kinds == "wf", "the last region has the two layers that the drafter reads"
+        self.tap_ways, colors = [], []
+        for y, xs in p.taps():
+            y, xs = at.xy(0, y)[1], [at.xy(x, 0)[0] for x in xs]
+            end = y0 if y < y0 else y0 + rows
+            assert xs == sorted(xs) and xs[-1] < xr and not y0 <= y <= y0 + rows
+            up = [(xr, k) for k in (range(y + 1, end) if y < y0 else range(y - 1, end, -1))]
+            no = set(MEMCPY_COLORS) | set(colors)
+            for q in [(x, y) for x in range(xs[0], xr + 1)] + up + [(xr, k) for k in range(y0, y0 + rows + 1)]: no |= busy.get(q, set())
+            c = next(c for c in SWITCHABLE if c not in no)
+            colors.append(c); self.tap_ways.append((c, y, xs, xr, [k for _, k in up]))
+        for (c, *_), pool in zip(self.tap_ways, (p.wpool, p.fpool)): pool.tap = (c, "TAP")
+        p.cut = lambda x, y: f"TAP and {x} >= {xr - self.draft_par[0]} and {y} >= {y0} and {y} <= {y0 + rows}"
+        for c, y, xs, _, col in self.tap_ways:
+            for q in [(x, y) for x in range(xs[0], xr + 1)] + [(xr, k) for k in col]: busy.setdefault(q, set()).add(c)
+        return tuple(colors)
+
+    def tap_text(self):
+        o = ["  // keys and values of the last two layers, to the drafter's array: at every PE those from the west, then its own (csl/tap.csl)"]
+        for c, y, xs, xr, col in self.tap_ways:
+            put = lambda x, y, rx, tx, own=False: tap_route(x, y, rx, tx, c, own)
+            o.append("  " + put(xs[0], y, "RAMP", "EAST", True))
+            for a, b in runs(xs[1:]): o.append(f"  for (@range(u16, {a}, {b}, 1)) |x| {{ {put('x', y, 'WEST', 'EAST', True)} }}")
+            for a, b in runs([x for x in range(xs[0], xr) if x not in xs]): o.append(f"  for (@range(u16, {a}, {b}, 1)) |x| {{ {put('x', y, 'WEST', 'EAST')} }}")
+            on, back = ("SOUTH", "NORTH") if y < self.draft_par[4] else ("NORTH", "SOUTH")
+            o.append("  " + put(xr, y, "WEST", on))
+            for a, b in runs(col): o.append(f"  for (@range(u16, {a}, {b}, 1)) |y| {{ {put(xr, 'y', back, on)} }}")
+        return o
 
     # ---- layout ----
     def hand_text(self, h: HandOff):
@@ -244,12 +287,13 @@ class WaferPlan:
             xs, ys = [self.at[r].xy(0, 0)[0] for r in rs], [self.at[r].xy(0, 0)[1] for r in rs]
             arr = lambda v: f"[{len(v)}]u16{{ " + ", ".join(map(str, v)) + " }"
             o += [f"  // regions {', '.join(map(str, rs))}: {self.blocks[k]}{', mirrored' if flip else ''}", f"  for (@range(u16, {len(rs)})) |n| {{",
-                  f"    const GXS = {arr(xs)}; const GYS = {arr(ys)}; const GX = GXS[n]; const GY = GYS[n];", *self.type[k].tiles(csl_dir, InLoop(flip), "rest"), "  }"]
+                  f"    const GXS = {arr(xs)}; const GYS = {arr(ys)}; const GX = GXS[n]; const GY = GYS[n];" + (f" const TAP = {csl_value(n - 1 in rs)}{f' and n == {rs.index(n - 1)}' if n - 1 in rs else ''};" if self.draft_par else ""), *self.type[k].tiles(csl_dir, InLoop(flip), "rest"), "  }"]
         o += self.idle(csl_dir)                                                                # (a PE's program comes before its routes)
         if st: o += st.body(csl_dir)
         for h in self.hand: o += self.hand_text(h)
+        if self.draft_par: o += self.tap_text()
         names = {}
-        for e, t in (*p0.EXPORTS, *(Strip.EXPORTS if st else ())):
+        for e, t in (*p0.EXPORTS, *(Strip.EXPORTS if st else ()), *(DrafterPlan.EXPORTS if self.draft_par else ())):
             assert names.setdefault(e, t) == t, f"symbol {e} has two types"
         return "\n".join(o + p0.tail(names.items())) + "\n"
 
@@ -264,7 +308,7 @@ class WaferPlan:
         return o + [f"  for (@range(u16, {y}, {y + h}, 1)) |y| {{ for (@range(u16, {x}, {x + w}, 1)) |x| {{ {t()} }} }}" for x, y, w, h in boxes]
 
     def to_json(self):
-        return dict(W=self.W, H=self.H, path=self.path, model=self.model, experts=self.experts, win=self.win, full=self.full, blocks=self.blocks, size=[self.width, self.height], strip=self.strip_par,
+        return dict(W=self.W, H=self.H, path=self.path, model=self.model, experts=self.experts, win=self.win, full=self.full, blocks=self.blocks, size=[self.width, self.height], strip=self.strip_par, draft=self.draft_par,
                     hand=[dict(a=h.a, kind=h.kind, color=h.color, hops=n) for h, n in zip(self.hand, self.longest)])
 
 
@@ -291,7 +335,7 @@ def region_colors(p: RegionPlan):
 
 
 def plan_from_json(d) -> WaferPlan:
-    return WaferPlan(d["W"], d["H"], [tuple(p) for p in d["path"]], d["model"], d["experts"], d["win"], d["full"], d["blocks"], tuple(d["size"]), d.get("strip"))
+    return WaferPlan(d["W"], d["H"], [tuple(p) for p in d["path"]], d["model"], d["experts"], d["win"], d["full"], d["blocks"], tuple(d["size"]), d.get("strip") or 0, d.get("draft"))
 
 
 def main():
@@ -299,13 +343,13 @@ def main():
     a.add_argument("--W", type=int, default=176); a.add_argument("--H", type=int, default=176); a.add_argument("--model", default="CS3", choices=["SIM", "CS3"])
     a.add_argument("--ex", type=int, default=128); a.add_argument("--win", default=""); a.add_argument("--full", default="")
     a.add_argument("--path", default="", help="slot column, slot row, kind of every region: 10w,00w,..")
-    a.add_argument("--blocks", default="", help="blocks of the kinds, w=wm,f=wmfm"); a.add_argument("--strip", default="", help="vocabulary strip: tokens per row, lookup PEs, tokens of a lookup PE")
+    a.add_argument("--blocks", default="", help="blocks of the kinds, w=wm,f=wmfm"); a.add_argument("--strip", default=0, type=int, help="vocabulary strip: tokens per row"); a.add_argument("--draft", default="", help="the drafter's array: WEST:ROWS:SW:SF:Y0")
     a.add_argument("--out", required=True); a.add_argument("--compile", action="store_true"); a.add_argument("--channels", type=int, default=1)
     a = a.parse_args()
     ints = lambda s: tuple(int(v) for v in s.split(":")) if s else None
     path = [(int(p[0]), int(p[1]), p[2]) for p in a.path.split(",")] if a.path else PATH
     blocks = dict(b.split("=") for b in a.blocks.split(",")) if a.blocks else BLOCKS
-    w = WaferPlan(a.W, a.H, path, a.model, a.ex, ints(a.win), ints(a.full), blocks, None if a.path else WAFER, ints(a.strip))
+    w = WaferPlan(a.W, a.H, path, a.model, a.ex, ints(a.win), ints(a.full), blocks, None if a.path else WAFER, a.strip, ints(a.draft))
     d = ROOT / a.out
     d.mkdir(parents=True, exist_ok=True)
     (d / "layout.csl").write_text(w.layout(os.path.relpath(ROOT / "models/gemma4/csl", d)))

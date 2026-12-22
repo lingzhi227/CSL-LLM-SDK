@@ -10,11 +10,12 @@ from models.gemma4.host import table
 from models.gemma4.host.device import P_MAX, Device, Wafer
 
 CLOCK = 749e6                                                          # Hz, of the CS-3's PEs
+LAST = 28, 29                                                          # the layers whose keys and values the drafter reads: window, full
 LOG = 2048                                                             # tokens of the driver's log (gen/strip.py LMAX)
 
 
 def open_wafer(artifact, plan_dir, data, model, q4, mode="hw", threads=8, note=lambda m: None):
-    """A loaded Wafer. data: directory of tools/pack_wafer.py."""
+    """A loaded Wafer. data: directory of tools/pack_wafer.py, with drafter.npz of tools/pack_drafter.py."""
     from models.gemma4.gen.wafer import plan_from_json
     from models.gemma4.ref.checkpoint import Checkpoint, Q4
     plan = plan_from_json(json.loads((Path(plan_dir) / "plan.json").read_text()))
@@ -30,6 +31,10 @@ def open_wafer(artifact, plan_dir, data, model, q4, mode="hw", threads=8, note=l
         w.load(region)
         note("loading the vocabulary")
         w.load_strip(lambda lo, hi: table.rows(codes, lo, hi), ck.f32("norm.weight"))
+        if plan.strip.draft:
+            from models.gemma4.host.drafter import Packed
+            note("loading the drafter")
+            w.load_drafter(Packed(Path(data) / "drafter.npz").for_target(*(float(ck.f32(f"layers.{l}.self_attn.k_norm.weight")[0]) for l in LAST)))
         dev.launch("f_init", 0)
     except BaseException:
         dev.stop()

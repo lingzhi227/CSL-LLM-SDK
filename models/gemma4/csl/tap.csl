@@ -1,0 +1,30 @@
+// tap.csl: the keys and values of the position at hand leave the last region's pools for the drafter's array (docs/design.md section 13). Used by the programs of a pool's last page row (tap.on).
+//
+// One train per position runs east along the row, on a color whose routers are rings of two positions: first the words from the west pass, then the PE's own. Behind its own words a PE sends a control
+// wavelet of two commands: the first turns its own router back to the west, the second turns the next one's to its PE. So every router is ready for the next position's train as soon as this one's has
+// passed, whenever that comes. The westernmost router takes from its PE in both positions.
+// The own words wait in their microthread until the train is here. The step ends only when they are out (`busy`): their buffer is the step's.
+param on: bool;
+param c: u16;
+param res;                           // .oq .ut .t: task of the importing program, which calls sent()
+const ctrl = @import_module("<control>");
+var busy: bool = false;
+var turned: bool = false;
+var word = [1]u32{ ctrl.encode_payload(2, [2]ctrl.opcode{ ctrl.opcode.SWITCH_ADV, ctrl.opcode.SWITCH_ADV }, [2]bool{ true, true }, true, {}) };
+
+const o_ = .{ .async = true, .ut_id = @get_ut_id(res.ut), .activate = @get_local_task_id(res.t) };
+fn send(p: [*]u32, comptime n: u16) void {
+  if (on) {
+    busy = true; turned = false;
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = n, .output_queue = @get_output_queue(res.oq) }), @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }), o_);
+  }
+}
+fn sent() void {
+  if (on) {
+    if (turned) { busy = false; return; }
+    turned = true;
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(res.oq), .control = true }),
+           @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> word[i] }), o_);
+  }
+}
+comptime { if (on) { @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(c) }); } }

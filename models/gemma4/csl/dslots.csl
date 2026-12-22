@@ -1,0 +1,19 @@
+// dslots.csl: where the drafter's cells keep a position's keys and values, and which a step may see (docs/design.md section 13). No fabric, no tasks.
+// Position t lies in column t mod COLS, slot (t / COLS) mod S; COLS and S are powers of two. A step at position p sees the positions before p that are left when every column hides the slot its next
+// position will take: a wrong guess of the target's may have been written there already.
+param COLS: u16;
+param S: u16;
+fn log2(comptime n: u16) u16 { return if (n == 1) 0 else if (n == 2) 1 else if (n == 4) 2 else if (n == 8) 3 else if (n == 16) 4 else if (n == 32) 5 else if (n == 64) 6 else 7; }
+const LC: u16 = log2(COLS);
+fn slot_of(t: u32) u16 { return @as(u16, t >> LC) & (S - 1); }
+fn column_of(t: u32) u16 { return @as(u16, t) & (COLS - 1); }
+
+var hide: u16 = 0;                                   // slots hide .. hide + n - 1 are not to be seen
+var n: u16 = 0;
+fn at(p: u32, column: u16) void {
+  const c = @as(u32, column);
+  if (p <= c) { hide = 0; n = S; return; }           // nothing in this column yet
+  const last = @as(u16, (p - 1 - c) >> LC);
+  if (last + 1 >= S) { hide = (last + 1) & (S - 1); n = 1; } else { hide = last + 1; n = S - hide; }
+}
+comptime { @comptime_assert((COLS & (COLS - 1)) == 0 and (S & (S - 1)) == 0 and COLS <= 64); }

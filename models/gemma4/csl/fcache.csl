@@ -20,6 +20,7 @@ param s_rd; param s_rd_res;          // row reduce of the scores
 param p_mc; param p_mc_res;          // weights, then (first pool row) 1 / l
 param a_rd; param a_rd_res;          // column tree of acc
 param ret; param ret_res;            // .on (the first pool row) .c; .oq .ut .t
+param tap; param tap_res;            // csl/tap.csl: .on (the last page row, if a drafter wants the keys and values) .c; .oq .ut .t
 param t_work: u16;
 
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
@@ -30,6 +31,7 @@ const pmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg
 const ard = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = a_rd, .res = a_rd_res });
 const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
 const fl = @import_module("ffill.csl", .{ .P = P });
+const tp = @import_module("tap.csl", .{ .on = tap.on, .c = tap.c, .res = tap_res });
 const chunks = @import_module("fchunks.csl");
 const kn = @import_module("fkernels.csl", .{ .S = S });
 
@@ -87,6 +89,7 @@ task packet_in() void {
   fl.to(pkt[40] & 0x3FFFF);
   const p = @ptrcast([*]f16, &pkt);
   n = fl.filled;
+  tp.send(@ptrcast([*]u32, &pkt[NA / 2]), D);
   if (fl.mine != fl.NONE) { kn.put(fl.mine, @ptrcast([*]f16, &p[NA]), @ptrcast([*]f16, &p[NA + D])); }
   @fmovs(f32_at(&acc, NA), 0.0);
   if (n == 0) { ard.start(&acc); arm_l(); return; }
@@ -175,8 +178,9 @@ fn result() void {
 var w_t = @zeros([NA]f16);                           // (only the type of a descriptor)
 task ret_sent() void { acc_out = true; end_step(); }
 
+task tapped() void { tp.sent(); end_step(); }
 fn end_step() void {
-  if (!acc_out or sent < nc) { return; }
+  if (!acc_out or sent < nc or tp.busy) { return; }
   acc_out = false;
   start_step();
   if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
@@ -199,6 +203,7 @@ comptime {
   @bind_local_task(weights_in, @get_local_task_id(p_mc_res.done));
   @bind_local_task(acc_done, @get_local_task_id(a_rd_res.done));
   if (ret.on) { @bind_local_task(ret_sent, t_ret); @initialize_queue(@get_output_queue(ret_res.oq), .{ .color = @get_color(ret.c) }); }
+  if (tap.on) { @bind_local_task(tapped, @get_local_task_id(tap_res.t)); }
   @export_symbol(kv_ptr, "w");
   @export_symbol(ctl_ptr, "ctl");
   @export_symbol(stats_ptr, "stats");

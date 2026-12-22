@@ -1,0 +1,74 @@
+// dsum.csl: one PE's part of the sums along a line of the drafter's array (docs/design.md section 13). Routes, roles and queues as csl/lib/collectives.csl of the framework, from the same generator:
+// a two-level tree, segments whose leaders pass the sums on.
+//   start(y, n)              y[0 .. n) of all PEs, summed at the root;  start16: f16 numbers, two in a word
+//   start_group(y, n)        the sum of a segment stays in its leader's y
+//   start_apart(y, z, n)     root between two arms: the sum of one arm in y, of the other in z
+// No task between the two streams of a leader or of the root: both operations start together, the first writes into a small hardware FIFO, the second reads from it. A PE that is computing at that moment
+// (the cells unpack weights) would hold its whole line up otherwise.
+// res.done is activated when this PE's part is over. The root holds no part of its own, and always has two arms.
+param cfg;                           // .acc .fwd .out .c_acc .c_fwd .c_out, .lead (leads a segment)
+param res;                           // .iq_acc .iq_fwd .oq .ut .ut2 .done
+const ROOT: bool = !cfg.out;
+const TWO: bool = cfg.acc and cfg.fwd;
+const two = @import_module(if (TWO) "dfifo.csl" else "dnofifo.csl");      // (a FIFO has to be a global of its own)
+const done = @get_local_task_id(res.done);
+const ut = @get_ut_id(res.ut);
+const ut2 = @get_ut_id(res.ut2);
+var one = @zeros([1]f32); var one16 = @zeros([1]f16);
+const base = @get_dsd(mem1d_dsd, .{ .base_address = &one, .extent = 1 });
+const base16 = @get_dsd(mem1d_dsd, .{ .base_address = &one16, .extent = 1 });
+var len: u16 = 0;
+
+fn vec(p: [*]f32) mem1d_dsd { return @set_dsd_length(@set_dsd_base_addr(base, p), len); }
+fn vec16(p: [*]f16) mem1d_dsd { return @set_dsd_length(@set_dsd_base_addr(base16, p), len); }
+fn fin(comptime q: u16) fabin_dsd { return @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(q) }), len); }
+fn fout() fabout_dsd { return @set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(res.oq) }), len); }
+fn fin16(comptime q: u16) fabin_dsd { return @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(q), .simd_mode = .{ .simd_max = true } }), len); }
+fn fout16() fabout_dsd { return @set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 2, .output_queue = @get_output_queue(res.oq), .simd_mode = .{ .simd_max = true } }), len); }
+
+noinline fn start(y: [*]f32, n: u16) void {
+  len = n;
+  if (TWO) {
+    @set_fifo_write_length(two.whole, n); @set_fifo_read_length(two.whole, n);
+    if (ROOT) {
+      @fmovs(two.whole, fin(res.iq_acc), .{ .async = true, .ut_id = ut2 });
+      @fadds(vec(y), fin(res.iq_fwd), two.whole, .{ .async = true, .ut_id = ut, .activate = done });
+    } else {
+      @fadds(two.whole, vec(y), fin(res.iq_acc), .{ .async = true, .ut_id = ut2 });
+      @fadds(fout(), fin(res.iq_fwd), two.whole, .{ .async = true, .ut_id = ut, .activate = done });
+    }
+  } else if (cfg.acc or cfg.fwd) { @fadds(fout(), vec(y), fin(if (cfg.acc) res.iq_acc else res.iq_fwd), .{ .async = true, .ut_id = ut, .activate = done }); }
+  else { @fmovs(fout(), vec(y), .{ .async = true, .ut_id = ut, .activate = done }); }
+}
+noinline fn start16(y: [*]f16, n: u16) void {
+  len = n;
+  if (TWO) {
+    @set_fifo_write_length(two.halves, n); @set_fifo_read_length(two.halves, n);
+    if (ROOT) {
+      @fmovh(two.halves, fin16(res.iq_acc), .{ .async = true, .ut_id = ut2 });
+      @faddh(vec16(y), fin16(res.iq_fwd), two.halves, .{ .async = true, .ut_id = ut, .activate = done });
+    } else {
+      @faddh(two.halves, vec16(y), fin16(res.iq_acc), .{ .async = true, .ut_id = ut2 });
+      @faddh(fout16(), fin16(res.iq_fwd), two.halves, .{ .async = true, .ut_id = ut, .activate = done });
+    }
+  } else if (cfg.acc or cfg.fwd) { @faddh(fout16(), vec16(y), fin16(if (cfg.acc) res.iq_acc else res.iq_fwd), .{ .async = true, .ut_id = ut, .activate = done }); }
+  else { @fmovh(fout16(), vec16(y), .{ .async = true, .ut_id = ut, .activate = done }); }
+}
+fn start_group(y: [*]f32, n: u16) void {
+  if (cfg.lead) { len = n; @fadds(vec(y), vec(y), fin(res.iq_acc), .{ .async = true, .ut_id = ut, .activate = done }); } else { start(y, n); }
+}
+fn start_apart(y: [*]f32, z: [*]f32, n: u16) void {
+  if (ROOT) {                                        // `done` runs when one arm has activated it and the other has unblocked it, in any order. (Two activations at the same moment would count once)
+    len = n;
+    @block(done);
+    @fmovs(vec(y), fin(res.iq_acc), .{ .async = true, .ut_id = ut2, .unblock = done });
+    @fmovs(vec(z), fin(res.iq_fwd), .{ .async = true, .ut_id = ut, .activate = done });
+  }
+}
+
+comptime {
+  if (ROOT) { @comptime_assert(TWO); }
+  if (cfg.acc) { @initialize_queue(@get_input_queue(res.iq_acc), .{ .color = @get_color(cfg.c_acc) }); }
+  if (cfg.fwd) { @initialize_queue(@get_input_queue(res.iq_fwd), .{ .color = @get_color(cfg.c_fwd) }); }
+  if (cfg.out) { @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(cfg.c_out) }); }
+}

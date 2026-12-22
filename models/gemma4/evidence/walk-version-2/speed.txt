@@ -1,0 +1,348 @@
+[ 5069.0 s] runtime up
+[ 5069.0 s] loading weights, region 1 of 15
+[ 5070.7 s] cell rows 0 .. 13 uploaded
+[ 5071.1 s] cell rows 14 .. 27 uploaded
+[ 5071.6 s] cell rows 28 .. 41 uploaded
+[ 5072.1 s] cell rows 42 .. 55 uploaded
+[ 5072.6 s] cell rows 56 .. 69 uploaded
+[ 5073.1 s] cell rows 70 .. 83 uploaded
+[ 5073.3 s] cell rows 84 .. 87 uploaded
+[ 5073.7 s] cell rows 88 .. 101 uploaded
+[ 5074.2 s] cell rows 102 .. 115 uploaded
+[ 5074.7 s] cell rows 116 .. 129 uploaded
+[ 5075.2 s] cell rows 130 .. 143 uploaded
+[ 5075.7 s] cell rows 144 .. 157 uploaded
+[ 5076.2 s] cell rows 158 .. 171 uploaded
+[ 5076.4 s] cell rows 172 .. 175 uploaded
+[ 5078.3 s] weights and constants uploaded
+[ 5078.3 s] region 0 loaded
+[ 5078.3 s] loading weights, region 2 of 15
+[ 5079.9 s] cell rows 0 .. 13 uploaded
+[ 5080.4 s] cell rows 14 .. 27 uploaded
+[ 5080.9 s] cell rows 28 .. 41 uploaded
+[ 5081.4 s] cell rows 42 .. 55 uploaded
+[ 5081.9 s] cell rows 56 .. 69 uploaded
+[ 5082.4 s] cell rows 70 .. 83 uploaded
+[ 5082.5 s] cell rows 84 .. 87 uploaded
+[ 5083.0 s] cell rows 88 .. 101 uploaded
+[ 5083.5 s] cell rows 102 .. 115 uploaded
+[ 5084.0 s] cell rows 116 .. 129 uploaded
+[ 5084.4 s] cell rows 130 .. 143 uploaded
+[ 5084.9 s] cell rows 144 .. 157 uploaded
+[ 5085.4 s] cell rows 158 .. 171 uploaded
+[ 5085.5 s] cell rows 172 .. 175 uploaded
+[ 5087.4 s] weights and constants uploaded
+[ 5087.4 s] region 1 loaded
+[ 5087.4 s] loading weights, region 3 of 15
+[ 5089.0 s] cell rows 0 .. 13 uploaded
+[ 5089.5 s] cell rows 14 .. 27 uploaded
+[ 5090.0 s] cell rows 28 .. 41 uploaded
+[ 5090.4 s] cell rows 42 .. 55 uploaded
+[ 5090.9 s] cell rows 56 .. 69 uploaded
+[ 5091.4 s] cell rows 70 .. 83 uploaded
+[ 5091.6 s] cell rows 84 .. 87 uploaded
+[ 5092.1 s] cell rows 88 .. 101 uploaded
+[ 5092.6 s] cell rows 102 .. 115 uploaded
+[ 5093.0 s] cell rows 116 .. 129 uploaded
+[ 5093.5 s] cell rows 130 .. 143 uploaded
+[ 5094.0 s] cell rows 144 .. 157 uploaded
+[ 5094.5 s] cell rows 158 .. 171 uploaded
+[ 5094.6 s] cell rows 172 .. 175 uploaded
+[ 5096.5 s] weights and constants uploaded
+[ 5096.5 s] region 2 loaded
+[ 5096.5 s] loading weights, region 4 of 15
+[ 5098.1 s] cell rows 0 .. 13 uploaded
+[ 5098.6 s] cell rows 14 .. 27 uploaded
+[ 5099.1 s] cell rows 28 .. 41 uploaded
+[ 5099.6 s] cell rows 42 .. 55 uploaded
+[ 5100.1 s] cell rows 56 .. 69 uploaded
+[ 5100.6 s] cell rows 70 .. 83 uploaded
+[ 5100.8 s] cell rows 84 .. 87 uploaded
+[ 5101.2 s] cell rows 88 .. 101 uploaded
+[ 5101.7 s] cell rows 102 .. 115 uploaded
+[ 5102.2 s] cell rows 116 .. 129 uploaded
+[ 5102.6 s] cell rows 130 .. 143 uploaded
+[ 5103.1 s] cell rows 144 .. 157 uploaded
+[ 5103.7 s] cell rows 158 .. 171 uploaded
+[ 5103.8 s] cell rows 172 .. 175 uploaded
+[ 5105.7 s] weights and constants uploaded
+[ 5105.8 s] region 3 loaded
+[ 5105.8 s] loading weights, region 5 of 15
+[ 5107.4 s] cell rows 0 .. 13 uploaded
+[ 5107.8 s] cell rows 14 .. 27 uploaded
+[ 5108.4 s] cell rows 28 .. 41 uploaded
+[ 5108.9 s] cell rows 42 .. 55 uploaded
+[ 5109.4 s] cell rows 56 .. 69 uploaded
+[ 5109.9 s] cell rows 70 .. 83 uploaded
+[ 5110.0 s] cell rows 84 .. 87 uploaded
+[ 5110.5 s] cell rows 88 .. 101 uploaded
+[ 5111.0 s] cell rows 102 .. 115 uploaded
+[ 5111.5 s] cell rows 116 .. 129 uploaded
+[ 5112.0 s] cell rows 130 .. 143 uploaded
+[ 5112.5 s] cell rows 144 .. 157 uploaded
+[ 5113.0 s] cell rows 158 .. 171 uploaded
+[ 5113.1 s] cell rows 172 .. 175 uploaded
+[ 5115.0 s] weights and constants uploaded
+[ 5115.0 s] region 4 loaded
+[ 5115.0 s] loading weights, region 6 of 15
+[ 5116.7 s] cell rows 0 .. 13 uploaded
+[ 5117.2 s] cell rows 14 .. 27 uploaded
+[ 5117.7 s] cell rows 28 .. 41 uploaded
+[ 5118.1 s] cell rows 42 .. 55 uploaded
+[ 5118.6 s] cell rows 56 .. 69 uploaded
+[ 5119.1 s] cell rows 70 .. 83 uploaded
+[ 5119.3 s] cell rows 84 .. 87 uploaded
+[ 5119.8 s] cell rows 88 .. 101 uploaded
+[ 5120.3 s] cell rows 102 .. 115 uploaded
+[ 5120.8 s] cell rows 116 .. 129 uploaded
+[ 5121.3 s] cell rows 130 .. 143 uploaded
+[ 5122.0 s] cell rows 144 .. 157 uploaded
+[ 5122.5 s] cell rows 158 .. 171 uploaded
+[ 5122.7 s] cell rows 172 .. 175 uploaded
+[ 5124.7 s] weights and constants uploaded
+[ 5124.7 s] region 5 loaded
+[ 5124.7 s] loading weights, region 7 of 15
+[ 5126.4 s] cell rows 0 .. 13 uploaded
+[ 5126.9 s] cell rows 14 .. 27 uploaded
+[ 5127.4 s] cell rows 28 .. 41 uploaded
+[ 5127.9 s] cell rows 42 .. 55 uploaded
+[ 5128.5 s] cell rows 56 .. 69 uploaded
+[ 5129.0 s] cell rows 70 .. 83 uploaded
+[ 5129.1 s] cell rows 84 .. 87 uploaded
+[ 5129.7 s] cell rows 88 .. 101 uploaded
+[ 5130.2 s] cell rows 102 .. 115 uploaded
+[ 5130.7 s] cell rows 116 .. 129 uploaded
+[ 5131.3 s] cell rows 130 .. 143 uploaded
+[ 5131.8 s] cell rows 144 .. 157 uploaded
+[ 5132.4 s] cell rows 158 .. 171 uploaded
+[ 5132.5 s] cell rows 172 .. 175 uploaded
+[ 5134.6 s] weights and constants uploaded
+[ 5134.6 s] region 6 loaded
+[ 5134.6 s] loading weights, region 8 of 15
+[ 5136.3 s] cell rows 0 .. 13 uploaded
+[ 5136.9 s] cell rows 14 .. 27 uploaded
+[ 5137.4 s] cell rows 28 .. 41 uploaded
+[ 5138.0 s] cell rows 42 .. 55 uploaded
+[ 5138.5 s] cell rows 56 .. 69 uploaded
+[ 5139.1 s] cell rows 70 .. 83 uploaded
+[ 5139.2 s] cell rows 84 .. 87 uploaded
+[ 5139.7 s] cell rows 88 .. 101 uploaded
+[ 5140.3 s] cell rows 102 .. 115 uploaded
+[ 5140.8 s] cell rows 116 .. 129 uploaded
+[ 5141.3 s] cell rows 130 .. 143 uploaded
+[ 5141.8 s] cell rows 144 .. 157 uploaded
+[ 5142.4 s] cell rows 158 .. 171 uploaded
+[ 5142.6 s] cell rows 172 .. 175 uploaded
+[ 5145.3 s] weights and constants uploaded
+[ 5145.3 s] region 7 loaded
+[ 5145.3 s] loading weights, region 9 of 15
+[ 5149.8 s] cell rows 0 .. 13 uploaded
+[ 5150.2 s] cell rows 14 .. 27 uploaded
+[ 5150.8 s] cell rows 28 .. 41 uploaded
+[ 5151.3 s] cell rows 42 .. 55 uploaded
+[ 5151.8 s] cell rows 56 .. 69 uploaded
+[ 5152.3 s] cell rows 70 .. 83 uploaded
+[ 5152.5 s] cell rows 84 .. 87 uploaded
+[ 5152.9 s] cell rows 88 .. 101 uploaded
+[ 5153.4 s] cell rows 102 .. 115 uploaded
+[ 5153.9 s] cell rows 116 .. 129 uploaded
+[ 5154.4 s] cell rows 130 .. 143 uploaded
+[ 5154.9 s] cell rows 144 .. 157 uploaded
+[ 5155.4 s] cell rows 158 .. 171 uploaded
+[ 5155.6 s] cell rows 172 .. 175 uploaded
+[ 5157.6 s] weights and constants uploaded
+[ 5157.6 s] region 8 loaded
+[ 5157.6 s] loading weights, region 10 of 15
+[ 5159.1 s] cell rows 0 .. 13 uploaded
+[ 5159.6 s] cell rows 14 .. 27 uploaded
+[ 5160.1 s] cell rows 28 .. 41 uploaded
+[ 5160.6 s] cell rows 42 .. 55 uploaded
+[ 5161.0 s] cell rows 56 .. 69 uploaded
+[ 5161.5 s] cell rows 70 .. 83 uploaded
+[ 5161.7 s] cell rows 84 .. 87 uploaded
+[ 5162.1 s] cell rows 88 .. 101 uploaded
+[ 5162.6 s] cell rows 102 .. 115 uploaded
+[ 5163.1 s] cell rows 116 .. 129 uploaded
+[ 5163.6 s] cell rows 130 .. 143 uploaded
+[ 5164.1 s] cell rows 144 .. 157 uploaded
+[ 5164.6 s] cell rows 158 .. 171 uploaded
+[ 5164.7 s] cell rows 172 .. 175 uploaded
+[ 5166.7 s] weights and constants uploaded
+[ 5166.7 s] region 9 loaded
+[ 5166.7 s] loading weights, region 11 of 15
+[ 5168.4 s] cell rows 0 .. 13 uploaded
+[ 5168.9 s] cell rows 14 .. 27 uploaded
+[ 5169.4 s] cell rows 28 .. 41 uploaded
+[ 5169.9 s] cell rows 42 .. 55 uploaded
+[ 5170.4 s] cell rows 56 .. 69 uploaded
+[ 5170.9 s] cell rows 70 .. 83 uploaded
+[ 5171.0 s] cell rows 84 .. 87 uploaded
+[ 5171.5 s] cell rows 88 .. 101 uploaded
+[ 5172.0 s] cell rows 102 .. 115 uploaded
+[ 5172.5 s] cell rows 116 .. 129 uploaded
+[ 5172.9 s] cell rows 130 .. 143 uploaded
+[ 5173.4 s] cell rows 144 .. 157 uploaded
+[ 5173.9 s] cell rows 158 .. 171 uploaded
+[ 5174.1 s] cell rows 172 .. 175 uploaded
+[ 5175.9 s] weights and constants uploaded
+[ 5175.9 s] region 10 loaded
+[ 5175.9 s] loading weights, region 12 of 15
+[ 5177.6 s] cell rows 0 .. 13 uploaded
+[ 5178.1 s] cell rows 14 .. 27 uploaded
+[ 5178.7 s] cell rows 28 .. 41 uploaded
+[ 5179.2 s] cell rows 42 .. 55 uploaded
+[ 5179.7 s] cell rows 56 .. 69 uploaded
+[ 5180.2 s] cell rows 70 .. 83 uploaded
+[ 5180.3 s] cell rows 84 .. 87 uploaded
+[ 5180.8 s] cell rows 88 .. 101 uploaded
+[ 5181.3 s] cell rows 102 .. 115 uploaded
+[ 5181.8 s] cell rows 116 .. 129 uploaded
+[ 5182.3 s] cell rows 130 .. 143 uploaded
+[ 5182.8 s] cell rows 144 .. 157 uploaded
+[ 5183.3 s] cell rows 158 .. 171 uploaded
+[ 5183.4 s] cell rows 172 .. 175 uploaded
+[ 5185.3 s] weights and constants uploaded
+[ 5185.3 s] region 11 loaded
+[ 5185.3 s] loading weights, region 13 of 15
+[ 5186.9 s] cell rows 0 .. 13 uploaded
+[ 5187.4 s] cell rows 14 .. 27 uploaded
+[ 5187.9 s] cell rows 28 .. 41 uploaded
+[ 5188.4 s] cell rows 42 .. 55 uploaded
+[ 5189.0 s] cell rows 56 .. 69 uploaded
+[ 5189.4 s] cell rows 70 .. 83 uploaded
+[ 5189.6 s] cell rows 84 .. 87 uploaded
+[ 5190.1 s] cell rows 88 .. 101 uploaded
+[ 5190.6 s] cell rows 102 .. 115 uploaded
+[ 5191.1 s] cell rows 116 .. 129 uploaded
+[ 5191.6 s] cell rows 130 .. 143 uploaded
+[ 5192.1 s] cell rows 144 .. 157 uploaded
+[ 5192.6 s] cell rows 158 .. 171 uploaded
+[ 5192.7 s] cell rows 172 .. 175 uploaded
+[ 5194.6 s] weights and constants uploaded
+[ 5194.6 s] region 12 loaded
+[ 5194.6 s] loading weights, region 14 of 15
+[ 5196.3 s] cell rows 0 .. 13 uploaded
+[ 5196.7 s] cell rows 14 .. 27 uploaded
+[ 5197.2 s] cell rows 28 .. 41 uploaded
+[ 5197.7 s] cell rows 42 .. 55 uploaded
+[ 5198.2 s] cell rows 56 .. 69 uploaded
+[ 5198.7 s] cell rows 70 .. 83 uploaded
+[ 5198.9 s] cell rows 84 .. 87 uploaded
+[ 5199.3 s] cell rows 88 .. 101 uploaded
+[ 5199.8 s] cell rows 102 .. 115 uploaded
+[ 5200.3 s] cell rows 116 .. 129 uploaded
+[ 5200.8 s] cell rows 130 .. 143 uploaded
+[ 5201.3 s] cell rows 144 .. 157 uploaded
+[ 5201.8 s] cell rows 158 .. 171 uploaded
+[ 5201.9 s] cell rows 172 .. 175 uploaded
+[ 5204.0 s] weights and constants uploaded
+[ 5204.0 s] region 13 loaded
+[ 5204.0 s] loading weights, region 15 of 15
+[ 5205.8 s] cell rows 0 .. 13 uploaded
+[ 5206.3 s] cell rows 14 .. 27 uploaded
+[ 5206.8 s] cell rows 28 .. 41 uploaded
+[ 5207.3 s] cell rows 42 .. 55 uploaded
+[ 5207.8 s] cell rows 56 .. 69 uploaded
+[ 5208.4 s] cell rows 70 .. 83 uploaded
+[ 5208.5 s] cell rows 84 .. 87 uploaded
+[ 5209.0 s] cell rows 88 .. 101 uploaded
+[ 5209.5 s] cell rows 102 .. 115 uploaded
+[ 5209.9 s] cell rows 116 .. 129 uploaded
+[ 5210.5 s] cell rows 130 .. 143 uploaded
+[ 5211.0 s] cell rows 144 .. 157 uploaded
+[ 5211.6 s] cell rows 158 .. 171 uploaded
+[ 5211.7 s] cell rows 172 .. 175 uploaded
+[ 5213.6 s] weights and constants uploaded
+[ 5213.6 s] region 14 loaded
+[ 5213.6 s] loading the vocabulary
+[ 5214.5 s] embedding: rows up to 63 uploaded
+[ 5215.4 s] embedding: rows up to 127 uploaded
+[ 5216.2 s] embedding: rows up to 191 uploaded
+[ 5217.0 s] embedding: rows up to 255 uploaded
+[ 5217.8 s] embedding: rows up to 319 uploaded
+[ 5218.6 s] embedding: rows up to 512 uploaded
+[ 5219.5 s] embedding: rows up to 577 uploaded
+[ 5220.3 s] embedding: rows up to 642 uploaded
+[ 5221.1 s] embedding: rows up to 706 uploaded
+[ 5221.9 s] embedding: rows up to 770 uploaded
+[ 5222.7 s] embedding: rows up to 834 uploaded
+[ 5223.5 s] embedding: rows up to 898 uploaded
+[ 5224.3 s] embedding: rows up to 962 uploaded
+[ 5225.1 s] embedding: rows up to 1026 uploaded
+[ 5226.1 s] embedding: rows up to 1090 uploaded
+[ 5226.8 s] embedding: rows up to 1154 uploaded
+[ 5227.0 s] embedding: rows up to 1169 uploaded
+[ 5227.0 s] vocabulary strip loaded
+[ 5227.0 s] loading the drafter
+[ 5229.9 s] drafter's array loaded
+[ 5230.0 s] drafter's head: rows up to 63 uploaded
+[ 5230.2 s] drafter's head: rows up to 127 uploaded
+[ 5230.4 s] drafter's head: rows up to 191 uploaded
+[ 5230.5 s] drafter's head: rows up to 255 uploaded
+[ 5230.7 s] drafter's head: rows up to 319 uploaded
+[ 5230.8 s] drafter's head: rows up to 512 uploaded
+[ 5231.0 s] drafter's head: rows up to 577 uploaded
+[ 5231.2 s] drafter's head: rows up to 642 uploaded
+[ 5231.3 s] drafter's head: rows up to 706 uploaded
+[ 5231.5 s] drafter's head: rows up to 770 uploaded
+[ 5231.7 s] drafter's head: rows up to 834 uploaded
+[ 5231.8 s] drafter's head: rows up to 898 uploaded
+[ 5232.0 s] drafter's head: rows up to 962 uploaded
+[ 5232.1 s] drafter's head: rows up to 1026 uploaded
+[ 5232.3 s] drafter's head: rows up to 1090 uploaded
+[ 5232.5 s] drafter's head: rows up to 1154 uploaded
+[ 5232.5 s] drafter's head: rows up to 1169 uploaded
+[ 5232.7 s] {"text": "json_tool", "guesses": 0, "prompt": 42, "seconds": 0.124267578125, "prompt_tokens_per_s": 15543.749592358274, "cycles_per_token": 539819.572368421, "cycles_median": 539761.5, "guesses_fed": 0, "guesses_right": 0, "tokens_per_s": 1387.500636025134}
+[ 5232.7 s] vocabulary {'head packet to products': [8513, 8537, 8562], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1006, 4789]}
+[ 5232.7 s] cycles per region, last position [32584, 32858, 36301, 33369, 32721, 36091, 32789, 33573, 36114, 32791, 33364, 35822, 32593, 33159, 36288]
+[ 5232.8 s] {"text": "json_tool", "guesses": 13, "prompt": 42, "seconds": 0.03930473327636719, "prompt_tokens_per_s": 15453.859485716306, "cycles_per_token": 119775.71052631579, "cycles_median": 62393.5, "guesses_fed": 278, "guesses_right": 134, "tokens_per_s": 6253.3546802499495}
+[ 5232.8 s] vocabulary {'head packet to products': [8479, 8483, 8495], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1006, 4801]}
+[ 5233.0 s] {"text": "chinese_history", "guesses": 0, "prompt": 33, "seconds": 0.25920748710632324, "prompt_tokens_per_s": 14396.631059026362, "cycles_per_token": 541103.5160349854, "cycles_median": 541797.0, "guesses_fed": 0, "guesses_right": 0, "tokens_per_s": 1384.208340556362}
+[ 5233.1 s] vocabulary {'head packet to products': [8512, 8537, 8564], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1006, 4788]}
+[ 5233.1 s] cycles per region, last position [32588, 32865, 36496, 33373, 32727, 36286, 32791, 33563, 36268, 32788, 33359, 35972, 32584, 33166, 36511]
+[ 5233.2 s] {"text": "chinese_history", "guesses": 13, "prompt": 33, "seconds": 0.12919044494628906, "prompt_tokens_per_s": 14489.193923179193, "cycles_per_token": 257722.9329446064, "cycles_median": 70349.0, "guesses_fed": 1309, "guesses_right": 205, "tokens_per_s": 2906.2217763949866}
+[ 5233.2 s] vocabulary {'head packet to products': [8479, 8483, 8495], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1006, 4798]}
+[ 5233.5 s] {"text": "chat_lisbon", "guesses": 0, "prompt": 31, "seconds": 0.30167055130004883, "prompt_tokens_per_s": 14199.66866012834, "cycles_per_token": 541259.7794486216, "cycles_median": 542293.0, "guesses_fed": 0, "guesses_right": 0, "tokens_per_s": 1383.8087152217413}
+[ 5233.6 s] vocabulary {'head packet to products': [8516, 8537, 8566], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1008, 4830]}
+[ 5233.6 s] cycles per region, last position [32594, 32858, 36499, 33373, 32717, 36287, 32784, 33562, 36271, 32790, 33366, 35976, 32592, 33167, 36524]
+[ 5233.7 s] {"text": "chat_lisbon", "guesses": 13, "prompt": 31, "seconds": 0.13123416900634766, "prompt_tokens_per_s": 14200.580524184226, "cycles_per_token": 222962.1052631579, "cycles_median": 66826.0, "guesses_fed": 1323, "guesses_right": 267, "tokens_per_s": 3359.315248283872}
+[ 5233.8 s] vocabulary {'head packet to products': [8479, 8483, 8495], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1005, 4809]}
+[ 5234.1 s] {"text": "code_lru", "guesses": 0, "prompt": 37, "seconds": 0.3000643253326416, "prompt_tokens_per_s": 14997.29958774067, "cycles_per_token": 541310.5112781955, "cycles_median": 542287.0, "guesses_fed": 0, "guesses_right": 0, "tokens_per_s": 1383.6790241360502}
+[ 5234.1 s] vocabulary {'head packet to products': [8514, 8537, 8565], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1005, 4774]}
+[ 5234.1 s] cycles per region, last position [32582, 32855, 36507, 33372, 32724, 36300, 32790, 33564, 36324, 32788, 33361, 36031, 32582, 33167, 36503]
+[ 5234.2 s] {"text": "code_lru", "guesses": 13, "prompt": 37, "seconds": 0.09061741828918457, "prompt_tokens_per_s": 14997.697282793697, "cycles_per_token": 140186.31077694235, "cycles_median": 62412.0, "guesses_fed": 847, "guesses_right": 335, "tokens_per_s": 5342.889729024772}
+[ 5234.2 s] vocabulary {'head packet to products': [8479, 8483, 8495], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1005, 4816]}
+[ 5234.5 s] {"text": "math_trains", "guesses": 0, "prompt": 89, "seconds": 0.30686473846435547, "prompt_tokens_per_s": 18051.83881731629, "cycles_per_token": 541858.2355889725, "cycles_median": 542330.0, "guesses_fed": 0, "guesses_right": 0, "tokens_per_s": 1382.2803656123726}
+[ 5234.6 s] vocabulary {'head packet to products': [8513, 8537, 8563], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1006, 4801]}
+[ 5234.6 s] cycles per region, last position [32589, 32852, 36653, 33368, 32723, 36454, 32786, 33564, 36427, 32796, 33365, 36130, 32572, 33159, 36668]
+[ 5234.7 s] {"text": "math_trains", "guesses": 13, "prompt": 89, "seconds": 0.08305954933166504, "prompt_tokens_per_s": 18052.220124375926, "cycles_per_token": 124382.87719298246, "cycles_median": 62409.0, "guesses_fed": 756, "guesses_right": 348, "tokens_per_s": 6021.729171274209}
+[ 5234.7 s] vocabulary {'head packet to products': [8479, 8483, 8495], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1005, 4838]}
+[ 5235.3 s] {"text": "long_8000", "guesses": 0, "prompt": 8000, "seconds": 0.5587477684020996, "prompt_tokens_per_s": 19173.56955435546, "cycles_per_token": 570043.7212121212, "cycles_median": 570110.0, "guesses_fed": 0, "guesses_right": 0, "tokens_per_s": 1313.9343038589257}
+[ 5235.3 s] vocabulary {'head packet to products': [8516, 8542, 8568], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1007, 4814]}
+[ 5235.3 s] cycles per region, last position [32577, 32850, 42106, 33364, 32709, 41917, 32786, 33560, 41891, 32777, 33348, 41597, 32580, 33162, 42157]
+[ 5235.8 s] {"text": "long_8000", "guesses": 13, "prompt": 8000, "seconds": 0.4850943088531494, "prompt_tokens_per_s": 19173.651951473305, "cycles_per_token": 215477.3696969697, "cycles_median": 66206.0, "guesses_fed": 509, "guesses_right": 116, "tokens_per_s": 3476.0030765798483}
+[ 5235.8 s] vocabulary {'head packet to products': [8479, 8483, 8495], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1006, 4805]}
+[ 5235.9 s] cycles per region, last position [32518, 32774, 42090, 33295, 32632, 41878, 32703, 33488, 41829, 32828, 33276, 41526, 32511, 33085, 41996]
+[ 5238.1 s] {"text": "long_32000", "guesses": 0, "prompt": 32000, "seconds": 2.197282552719116, "prompt_tokens_per_s": 16074.513633290768, "cycles_per_token": 639679.694117647, "cycles_median": 639776.0, "guesses_fed": 0, "guesses_right": 0, "tokens_per_s": 1170.8985088750485}
+[ 5238.1 s] vocabulary {'head packet to products': [8528, 8555, 8588], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1006, 4816]}
+[ 5238.1 s] cycles per region, last position [32581, 32853, 55975, 33362, 32717, 55796, 32782, 33563, 55779, 32784, 33350, 55475, 32577, 33152, 56067]
+[ 5240.3 s] {"text": "long_32000", "guesses": 13, "prompt": 32000, "seconds": 2.110560655593872, "prompt_tokens_per_s": 16074.517341826173, "cycles_per_token": 254927.39411764705, "cycles_median": 66427.5, "guesses_fed": 618, "guesses_right": 114, "tokens_per_s": 2938.0914616588525}
+[ 5240.3 s] vocabulary {'head packet to products': [8479, 8483, 8495], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1006, 4788]}
+[ 5240.3 s] cycles per region, last position [32542, 32804, 55817, 33319, 32665, 55614, 32731, 33516, 55599, 32737, 33302, 55283, 32545, 33115, 55911]
+[ 5245.4 s] {"text": "long_64000", "guesses": 0, "prompt": 64000, "seconds": 5.0443925857543945, "prompt_tokens_per_s": 13492.350171130813, "cycles_per_token": 725431.827027027, "cycles_median": 725383.0, "guesses_fed": 0, "guesses_right": 0, "tokens_per_s": 1032.4884738922474}
+[ 5245.4 s] vocabulary {'head packet to products': [8546, 8573, 8602], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1005, 4808]}
+[ 5245.4 s] cycles per region, last position [32568, 32848, 73156, 33355, 32702, 72955, 32772, 33549, 72948, 32771, 33342, 72623, 32575, 33150, 73296]
+[ 5250.4 s] {"text": "long_64000", "guesses": 13, "prompt": 64000, "seconds": 4.924951553344727, "prompt_tokens_per_s": 13492.3491267808, "cycles_per_token": 264142.6216216216, "cycles_median": 72864.0, "guesses_fed": 563, "guesses_right": 131, "tokens_per_s": 2835.58933201218}
+[ 5250.4 s] vocabulary {'head packet to products': [8479, 8483, 8495], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1006, 4824]}
+[ 5250.4 s] cycles per region, last position [32558, 32803, 72984, 33329, 32682, 72788, 32738, 33520, 72767, 32743, 33313, 72456, 32543, 33124, 73130]
+[ 5263.7 s] {"text": "long_130000", "guesses": 0, "prompt": 130000, "seconds": 13.256981134414673, "prompt_tokens_per_s": 10177.477621507534, "cycles_per_token": 905063.3378995433, "cycles_median": 905046.0, "guesses_fed": 0, "guesses_right": 0, "tokens_per_s": 827.5663908100258}
+[ 5263.7 s] vocabulary {'head packet to products': [8583, 8616, 8647], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1007, 4796]}
+[ 5263.8 s] cycles per region, last position [32595, 32878, 108995, 33390, 32737, 108795, 32803, 33578, 108775, 32805, 33378, 108474, 32599, 33173, 109210]
+[ 5276.9 s] {"text": "long_130000", "guesses": 13, "prompt": 130000, "seconds": 13.0904061794281, "prompt_tokens_per_s": 10177.46243382699, "cycles_per_token": 353915.68493150687, "cycles_median": 108771.0, "guesses_fed": 549, "guesses_right": 153, "tokens_per_s": 2116.323271021327}
+[ 5276.9 s] vocabulary {'head packet to products': [8481, 8485, 8501], 'head packet to id': None, 'logits to own best': [679, 679, 681], 'logits to best sent': [710, 1006, 4782]}
+[ 5277.0 s] cycles per region, last position [32558, 32829, 108599, 33356, 32693, 108567, 32758, 33541, 108514, 32761, 33334, 108280, 32560, 33141, 108574]
+[ 5278.6 s] {"text": "chat_turn0", "guesses": 13, "prompt": 35, "cached": 0, "finish": "stop", "thoughts": 0, "answer": "Here are three rivers in Europe and their endpoints:\n\n1.  **The Danube** ends at the **Black Sea**.\n2.  **The Rhine** ends at the **North Sea**.\n3.  **The Tagus** ends at the **Atlantic Ocean**.", "tokens_per_s": 5031.241341008624, "prefill_s": 0.003046578104138852, "guesses_fed": 126, "guesses_right": 46}
+[ 5278.7 s] {"text": "chat_turn1", "guesses": 13, "prompt": 110, "cached": 0, "finish": "stop", "thoughts": 807, "answer": "Of the three, the **Danube** is the longest.\n\nHere is a comparison of their approximate lengths:\n\n*   **The Danube:** ~2,850 km (1,770 miles)\n*   **The Rhine:** ~1,230 km (760 miles)\n*   **The Tagus:** ~1,038 km (645 miles)\n\nThe Danube is more than twice as long as the Rhine.", "tokens_per_s": 5887.355293531377, "prefill_s": 0.006609799732977303, "guesses_fed": 695, "guesses_right": 311}
+[ 5278.8 s] {"text": "chat_turn2", "guesses": 13, "prompt": 234, "cached": 0, "finish": "stop", "thoughts": 0, "answer": "```python\nrivers = {\n    \"Danube\": 2850,\n    \"Rhine\": 1230,\n    \"Tagus\": 1038\n}\n```", "tokens_per_s": 7110.801498405476, "prefill_s": 0.012552736982643524, "guesses_fed": 73, "guesses_right": 41}
+[ 5279.0 s] {"text": "chat_turn3", "guesses": 13, "prompt": 302, "cached": 0, "finish": "stop", "thoughts": 1176, "answer": "```python\nsorted_rivers = dict(sorted(rivers.items(), key=lambda item: item[1], reverse=True))\n```", "tokens_per_s": 5524.715560139294, "prefill_s": 0.015843747663551403, "guesses_fed": 818, "guesses_right": 338}
+[ 5279.1 s] {"text": "chat_turn4", "guesses": 13, "prompt": 353, "cached": 0, "finish": "stop", "thoughts": 0, "answer": "The first question you asked me was: \"Name three rivers in Europe and where each one ends.\"", "tokens_per_s": 5553.06363781273, "prefill_s": 0.018311863818424565, "guesses_fed": 41, "guesses_right": 17}

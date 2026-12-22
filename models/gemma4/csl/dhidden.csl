@@ -1,0 +1,145 @@
+// dhidden.csl: the hidden PE of a column of the drafter's array (docs/design.md section 13): 16 of the 1,024 hidden values x.
+//
+// A step has 9 rounds. Round 0: the column's sums are x itself (the projection of embedding and hidden vector). Rounds 1 + 2 l and 2 + 2 l: they are the output o of layer l's attention, of its
+// feed-forward block. In every round:
+//   1. sums of the 16 values, to the root:  o o,  x wo,  wo wo  with wo = o times the weights of the norm behind the block (round 0: x x)
+//   2. back from the root (csl/droot.csl):  f = 1 / rms(o),  g = 1 / rms(x + f wo),  the chain's position
+//   3. x + f wo, times g and the weights of the norm before the next block: to the column's cells;  the rest of x keeps the layer's scalar
+// x is kept in f32, all else is f16. What does not need f and g is done while the root works, and what the cells do not wait for after the send.
+// Before the full layer's round: the scores of both arms of the column (two KV heads) come first and go back as softmax weights (csl/dsoft.csl).
+//
+// Host symbols: wh (f16 [9][2][16]): per round the weights behind (round 0: the scale of the projection) and before;  c32 (f32 [10]): the scalar of x after round r, and the factor of the
+// full layer's scores;  ctl (u32): [column].
+param memcpy_params;
+param LOOP: bool;
+param COLS: u16;
+param SF: u16;
+param par;                           // csl/dsoft.csl
+param FD: f32;                       // 1 / dims of a head of the full layer
+param a; param a_res;                // to the column: .c; .oq .ut .t
+param b_rd; param b_res;             // sums along the column, root between two arms
+param n_rd; param n_res;             // sums along the hidden row
+param m; param m_res;                // from the root: .c; .iq .ut .t
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const bs = @import_module("dsum.csl", .{ .cfg = b_rd, .res = b_res });
+const ns = @import_module("dsum.csl", .{ .cfg = n_rd, .res = n_res });
+const slots = @import_module("dslots.csl", .{ .COLS = COLS, .S = SF });
+const FH: u16 = 8;
+const soft = @import_module("dsoft.csl", .{ .NH = FH, .S = SF, .DIMS = FD, .par = par });
+const FW: u16 = soft.WORDS;
+const X: u16 = 16;
+const ROUNDS: u16 = 9;
+
+var w: [ROUNDS * 2 * X]f16 align(16) = @zeros([ROUNDS * 2 * X]f16);
+var c32 = @zeros([ROUNDS + 1]f32);
+var ctl = @zeros([1]u32);
+var dbg = @zeros([if (LOOP) 1 else ROUNDS * X]f32);      // tests: x + f wo of every round
+var dbg_ptr: [*]f32 = &dbg;
+var stats = @zeros([if (LOOP) 1 else 4 * ROUNDS]u32);    // tests: [round][sums here | dealt with | factors here | dealt with]
+var stats_ptr: [*]u32 = &stats;
+const tsc = @import_module("<time>");
+var t_words = @zeros([2]u32);
+fn stamp(k: u16) void {
+  if (!LOOP) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[k] = t_words[0]; }
+}
+var w_ptr: [*]f16 = &w; var c32_ptr: [*]f32 = &c32; var ctl_ptr: [*]u32 = &ctl;
+
+const NS: u16 = FH * SF + FH;
+var y: [2 + NS]f32 align(16) = @zeros([2 + NS]f32);
+var z: [2 + NS]f32 align(16) = @zeros([2 + NS]f32);
+var x: [X]f32 align(16) = @zeros([X]f32);
+var o: [X]f32 align(16) = @zeros([X]f32);
+var p: [4]f32 align(16) = @zeros([4]f32);
+var h16: [5 * X]f16 align(16) = @zeros([5 * X]f16);      // the sums y; w o; x; x and w o times the weights before the next block
+var d16: [3 * X]f16 align(16) = @zeros([3 * X]f16);      // [value][y y | x o | o o]
+var back = @zeros([3]u32);
+var out: [2 * FW]u32 align(8) = @zeros([2 * FW]u32);
+var r: u16 = 0;                                      // the round
+var scores: bool = false;                            // what comes from the column next are the full layer's scores
+var pos: u32 = 0;
+
+fn single(q: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = q, .extent = n }); }
+const xv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> x[i] });
+const ov = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> o[i] });
+fn h(comptime k: i16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> h16[k + i] }); }
+const y16 = h(0); const o16 = h(16); const x16 = h(32); const tx = h(48); const to = h(64);
+fn dots(comptime k: i16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> d16[3 * i + k] }); }
+fn sq(comptime at: i16, comptime n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> d16[at + i] }); }
+fn weights(which: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = &w[(2 * r + which) * X], .extent = X }); }
+noinline fn send(n: u16) void {
+  @mov32(@set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(a_res.oq) }), n), @get_dsd(mem1d_dsd, .{ .base_address = &out, .extent = n }),
+         .{ .async = true, .ut_id = @get_ut_id(a_res.ut), .activate = @get_local_task_id(a_res.t) });
+}
+fn next_m() void { @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3} -> back[i] }), @get_dsd(fabin_dsd, .{ .extent = 3, .input_queue = @get_input_queue(m_res.iq) }), .{ .async = true, .ut_id = @get_ut_id(m_res.ut), .activate = @get_local_task_id(m_res.t) }); }
+
+task b_done() void {
+  if (scores) {                                      // y: the arm to the north, z: to the south
+    scores = false;
+    slots.at(pos, @as(u16, ctl[0]));
+    soft.make(&y, c32[ROUNDS], slots.hide, slots.n, &out);
+    soft.make(&z, c32[ROUNDS], slots.hide, slots.n, @ptrcast([*]u32, &out[FW]));
+    send(2 * FW);
+    bs.start16(&h16, X);
+    return;
+  }
+  stamp(4 * r);
+  if (r == 0) {
+    @fmulh(x16, y16, weights(0));
+    @fmovh(sq(0, 48), 0.0);
+    @fmulh(dots(0), x16, x16);
+  } else {
+    @fmulh(o16, y16, weights(0));
+    @fmulh(dots(0), y16, y16); @fmulh(dots(1), x16, o16); @fmulh(dots(2), o16, o16);
+  }
+  @faddh(sq(0, 24), sq(0, 24), sq(24, 24)); @faddh(sq(0, 12), sq(0, 12), sq(12, 12)); @faddh(sq(0, 6), sq(0, 6), sq(6, 6)); @faddh(sq(0, 3), sq(0, 3), sq(3, 3));
+  @fh2s(single(&p, 3), sq(0, 3));
+  ns.start(&p, 3);
+  stamp(4 * r + 1);
+  @fmulh(tx, x16, weights(1));
+  if (r == 0) { @fh2s(xv, x16); } else { @fmulh(to, o16, weights(1)); @fh2s(ov, o16); }
+}
+task m_done() void {
+  const f = @bitcast(f32, back[0]); const g = @bitcast(f32, back[1]);
+  pos = back[2];
+  stamp(4 * r + 2);
+  next_m();
+  const next = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &out), .extent = X });
+  @fmulh(next, tx, @as(f16, g));
+  if (r != 0) { @fmach(next, next, to, @as(f16, f * g)); }
+  send(X / 2);
+  stamp(4 * r + 3);
+  if (r == 6) { scores = true; bs.start_apart(&y, &z, NS); } else { bs.start16(&h16, X); }
+  if (r != 0) { @fmacs(xv, xv, ov, f); }
+  if (!LOOP) { @fmovs(single(@ptrcast([*]f32, &dbg[r * X]), X), xv); }
+  @fmuls(xv, xv, c32[r]);
+  @fs2h(x16, xv);
+  r += 1;
+  if (r == ROUNDS) { r = 0; if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } } }
+}
+task sent() void {}
+task n_done() void {}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!LOOP) { tsc.enable_tsc(); }
+  if (!armed) { armed = true; next_m(); bs.start16(&h16, X); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(b_done, @get_local_task_id(b_res.done));
+  @bind_local_task(n_done, @get_local_task_id(n_res.done));
+  @bind_local_task(m_done, @get_local_task_id(m_res.t));
+  @bind_local_task(sent, @get_local_task_id(a_res.t));
+  @initialize_queue(@get_output_queue(a_res.oq), .{ .color = @get_color(a.c) });
+  @initialize_queue(@get_input_queue(m_res.iq), .{ .color = @get_color(m.c) });
+  @export_symbol(w_ptr, "wh");
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(ctl_ptr, "ctl");
+  if (!LOOP) { @export_symbol(dbg_ptr, "dbg"); @export_symbol(stats_ptr, "stats"); }
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

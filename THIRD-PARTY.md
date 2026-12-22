@@ -12,7 +12,7 @@ converted to 4-bit codes, rounded to 8 bits) stay under that checkpoint's licenc
 |---|---|---|
 | GPT-OSS-20B | `openai/gpt-oss-20b` | Apache 2.0 |
 | Qwen3.8-27B | `Qwen/Qwen3.8-27B-FP8` | the publisher's licence on the model card |
-| Gemma 4 26B-A4B | `google/gemma-4-26B-A4B-it-qat-q4_0-unquantized` | Apache 2.0 ([Gemma 4 licence page](https://ai.google.dev/gemma/docs/gemma_4_license)) |
+| Gemma 4 26B-A4B | `google/gemma-4-26B-A4B-it-qat-q4_0-unquantized` and its drafter, `google/gemma-4-26B-A4B-it-qat-q4_0-unquantized-assistant` | Apache 2.0 ([Gemma 4 licence page](https://ai.google.dev/gemma/docs/gemma_4_license)) |
 | DeepSeek-V2-Lite-Chat | `deepseek-ai/DeepSeek-V2-Lite-Chat` | DeepSeek License Agreement 1.0 ([LICENSE-MODEL](https://github.com/deepseek-ai/DeepSeek-V2/blob/main/LICENSE-MODEL)): commercial use allowed, with use-based restrictions that carry over to anything made from the weights |
 | Muse Glimmer 30B | `meta-models/Muse-Glimmer-30B-GGUF` (the 4-bit model and the DFlash drafter), `meta-models/Muse-Glimmer-30B` (tokenizer, chat format) | Apache 2.0 |
 | Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | Apache 2.0, with Thinking Machines' acceptable use policy |

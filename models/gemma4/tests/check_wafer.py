@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Are the hand-offs of the generated layout text the ways that gen/wafer.py planned? Executes the text's loops and follows every stream PE's word from router to router.
+The same for the trains of keys and values from the last region's pools to the drafter's array, up to its last relay, and what csl/drelay.csl finds in them.
 
     python3 models/gemma4/tests/check_wafer.py --dir hw/gemma4
 """
@@ -63,3 +64,38 @@ for k, h in enumerate(w.hand):
     assert got == want, f"hand-off {h.a}: text and plan differ on {len(set(got.items()) ^ set(want.items()))} routes"
     n += len(got)
 print(f"{len(w.hand)} hand-offs, {n} routes: the text is the plan, every way ends at the stream PE with the same number")
+
+if w.strip and w.strip.draft:
+    import numpy as np
+    from models.gemma4.gen import pool
+    from models.gemma4.host.drafter import SHAPE, places
+    from models.gemma4.ref import fpool_engine, pool_engine
+    q = w.strip.draft
+    i = next(j for j, l in enumerate(text) if l.startswith("  // keys and values of the last two layers"))
+    e = next(j for j in range(i + 1, len(text)) if text[j].startswith(("  // ", "  @export_name")))
+    got, relays = execute(text[i:e]), {(q.x0 + q.xr, q.y0 + y) for y in range(q.RH)}
+    for (c, y, xs, xr, _), full in zip(w.tap_ways, (False, True)):
+        senders, pos, last = set(xs), (xs[0], y), None
+        while pos not in relays:
+            rx, tx = got[(*pos, c)]
+            assert rx == ("RAMP" if pos == (xs[0], y) else BACK[last]), f"train {c}: {pos} listens to {rx}"
+            senders.discard(pos[0]) if pos[1] == y else None
+            last, pos = tx, (pos[0] + STEP[tx][0], pos[1] + STEP[tx][1])
+        seen = 0
+        while pos in relays:                                              # through the relay column
+            r = q.more.at[(pos[0] - q.x0, pos[1] - q.y0)][c]
+            assert r.rx == BACK[last], f"train {c}: relay {pos} listens to {r.rx}"
+            seen += "RAMP" in r.tx
+            on = [t for t in r.tx if t != "RAMP"]
+            if not on: break
+            last, pos = on[0], (pos[0] + STEP[on[0]][0], pos[1] + STEP[on[0]][1])
+        assert not senders and seen == q.rows, f"train {c}: {len(senders)} senders off the way, {seen} relays hear it"
+        # what a relay takes out of the train: K and V of a position with every number its own index
+        heads, dim, n, of, soft, ref = (2, 512, 8, pool.FU_OF, pool.FC, fpool_engine) if full else (8, 256, 16, pool.U_OF, pool.SC, pool_engine)
+        kd, vd = (ref.KDIMS, ref.VDIMS) if full else (ref.DIMS, ref.DIMS)
+        assert len(xs) == heads * (len(of) + 1)
+        train = np.concatenate([np.r_[[-1.] * (2 * (2 if full else 3))] if u == soft else np.r_[g * dim + kd[of.index(u)], 10000 + g * dim + vd[of.index(u)]] for g in range(heads) for u in range(len(of) + 1)]).reshape(-1, 2)
+        for r, a in enumerate(places(SHAPE)[:, 3 * full:3 * full + 3]):
+            g, k = divmod(r, SHAPE.head_rows(full))
+            assert (train[a[0]:a[0] + n // 2].ravel() == g * dim + SHAPE.kdims(full)[k]).all() and (train[a[1]:a[1] + n // 2].ravel() == 10000 + g * dim + SHAPE.vdims(full)[k]).all() and train[a[2], 0] == -1, (full, r)
+    print("the two trains of keys and values reach every relay of the drafter's array, and every relay finds its row's part")

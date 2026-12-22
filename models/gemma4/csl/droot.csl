@@ -1,0 +1,83 @@
+// droot.csl: the root of the drafter's array, where its relay column crosses the row of hidden PEs (docs/design.md section 13).
+//
+// A step begins with a token of the embedding's id stream that is meant for the drafter: [id and flags, tag] (csl/driver.csl). START: a chain begins behind a known token; the tag has its
+// position, the flags say which of the target's last eight hidden vectors belongs to it. Otherwise the chain goes on: same position, the drafter's own vector.
+//   to the relays:       [START << 31 | which << 28 | position]
+//   to the hidden PEs:   per round (csl/dhidden.csl) f = 1 / rms(o), 1 / rms(x + f wo), and the position. Out of their three sums and the sum of x x, which it keeps itself from round to round
+// A second step may be announced while one runs; the relays hold it back.
+// Host symbol: c2 (f32 [9]): the squares of the scalars x gets after every round.
+param memcpy_params;
+param LOOP: bool;
+param EPS: f32;
+param DIM: f32;                      // 1 / hidden values
+param BIT;                           // .draft .start: bits of the id word, .which: the lowest bit of three
+param id; param id_res;              // .c; .iq .ut .t
+param cm; param cm_res;              // .c; .oq
+param n_rd; param n_res;             // sums along the hidden row, root between two arms
+param m; param m_res;                // .c; .oq
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const ns = @import_module("dsum.csl", .{ .cfg = n_rd, .res = n_res });
+const ROUNDS: u16 = 9;
+
+var token = @zeros([2]u32);
+var cmd = @zeros([1]u32);
+var p: u32 = 0;                                      // the last chain's position
+var q = @zeros([4]u32);                              // positions of the steps that were announced
+var q_in: u16 = 0;
+var q_out: u16 = 0;
+var r: u16 = 0;
+var s = @zeros([4]f32);
+var xx: f32 = 0.0;
+var c2 = @zeros([9]f32);
+var c2_ptr: [*]f32 = &c2;
+var back = @zeros([3]u32);
+noinline fn rsqrt(v: f32) f32 {                      // 1 / sqrt(v), to 5e-6: a bit trick and two Newton steps
+  var y = @bitcast(f32, @as(u32, 0x5F3759DF) - (@bitcast(u32, v) >> 1));
+  const half = v * 0.5;
+  y = y * (1.5 - half * y * y);
+  return y * (1.5 - half * y * y);
+}
+
+fn next_id() void { @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> token[i] }), @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(id_res.iq) }), .{ .async = true, .ut_id = @get_ut_id(id_res.ut), .activate = @get_local_task_id(id_res.t) }); }
+task id_done() void {
+  const f = token[0];
+  if (((f >> BIT.draft) & 1) != 0) {
+    cmd[0] = 0;
+    if (((f >> BIT.start) & 1) != 0) { p = token[1] & 0x3FFFF; cmd[0] = 0x80000000 | ((f >> BIT.which) & 7) << 28; }
+    cmd[0] |= p;
+    q[q_in] = p; q_in = (q_in + 1) & 3;
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(cm_res.oq) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> cmd[i] }));
+  }
+  next_id();
+}
+task n_done() void {
+  var f: f32 = 0.0;
+  if (r == 0) { xx = s[0]; } else { f = rsqrt(s[0] * DIM + EPS); xx = xx * c2[r - 1] + f * (2.0 * s[1] + f * s[2]); }
+  back[0] = @bitcast(u32, f);
+  back[1] = @bitcast(u32, rsqrt(xx * DIM + EPS));
+  back[2] = q[q_out];
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 3, .output_queue = @get_output_queue(m_res.oq) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3} -> back[i] }));
+  r += 1;
+  ns.start(&s, 3);
+  if (r == ROUNDS) { r = 0; q_out = (q_out + 1) & 3; if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } } }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) { armed = true; next_id(); ns.start(&s, 3); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(id_done, @get_local_task_id(id_res.t));
+  @bind_local_task(n_done, @get_local_task_id(n_res.done));
+  @initialize_queue(@get_input_queue(id_res.iq), .{ .color = @get_color(id.c) });
+  @initialize_queue(@get_output_queue(cm_res.oq), .{ .color = @get_color(cm.c) });
+  @initialize_queue(@get_output_queue(m_res.oq), .{ .color = @get_color(m.c) });
+  @export_symbol(c2_ptr, "c2");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

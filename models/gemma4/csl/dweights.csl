@@ -1,0 +1,90 @@
+// dweights.csl: weights of the drafter's cells and the products with them. No fabric, no tasks (docs/design.md section 13).
+//
+// Matrices come in chunks of 256 4-bit weights: codes [64 words], nibble p from the top = plane p. Kinds, by the way they are used:
+//   U32, U64, U128   16 inputs from the column, so many outputs along the row
+//   D32, D64         so many inputs from the row, 16 outputs along the column
+// chunk c of          plane p, word m                          steps (f16)
+//   U64               input 4 c + p, output m                   [output 64]
+//   U128              input 4 (c / 2) + p, output 64 (c % 2) + m     [output 128]
+//   D64               input 16 c + 4 p + m / 16, output m % 16  per chunk [half of its inputs 2][output 16]
+// A matrix is [codes of its chunks | steps]; U32 and D32 come as f16 numbers. Unpacked it lies by inputs: [input][output].
+//   D64      the numbers, f16(code step)
+//   U64, U128   masked codes: such a matrix is stored as code + 8, and a nibble that is masked out of its word is a tiny f16 number, (code + 8) 2^-20 in bits 4 .. 7 (even inputs) and
+//               (code + 8) 2^-24 in bits 0 .. 3 (odd inputs). That halves the time; the 8 and the steps (stored times 2^14) follow in the product, once for all inputs.
+const U32: u16 = 0; const U64: u16 = 1; const U128: u16 = 2; const D32: u16 = 3; const D64: u16 = 4;
+const CHUNKS = [5]u16{ 2, 4, 8, 2, 4 };
+const NIN = [5]u16{ 16, 16, 16, 32, 64 };
+const NOUT = [5]u16{ 32, 64, 128, 16, 16 };
+const WORDS = [5]u16{ 2 * 64 + 64, 4 * 64 + 64, 8 * 64 + 128, 2 * 96, 4 * 96 };
+
+var t: [256]u16 align(16) = @zeros([256]u16);
+const i16_of = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{256} -> t[i] });
+const v_src = @get_dsr(dsr_src0, 8); const v_dst = @get_dsr(dsr_dest, 8); const v_vec = @get_dsr(dsr_src1, 8);
+const v_xd = @get_xdsr(10); const v_xv = @get_xdsr(9);
+const v_s0 = @get_sr(15);
+fn pw(p: [*]u16, at: u16) [*]u16 { return @ptrcast([*]u16, &p[at]); }
+
+noinline fn unpack(m: [*]u16, kind: u16, c: u16, tile: [*]u16) void {        // chunk c of matrix m into the tile
+  const s = @get_dsd(mem1d_dsd, .{ .base_address = pw(m, 64 * c), .extent = 64 });
+  if (kind != D64) {
+    const high = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> t[i] });
+    const row = if (kind == U128) @as(u16, 128) else 64;
+    var to = if (kind == U128) pw(tile, 512 * (c >> 1) + 64 * (c & 1)) else pw(tile, 256 * c);
+    @slr16(high, s, @as(u16, 8));
+    masked(to, high, 0xF0); to = pw(to, row);
+    masked(to, high, 0x0F); to = pw(to, row);
+    masked(to, s, 0xF0); to = pw(to, row);
+    masked(to, s, 0x0F);
+    return;
+  }
+  @sar16(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> t[i] }), s, @as(u16, 12));
+  @sll16(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> t[64 + i] }), s, @as(u16, 4));
+  @sll16(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> t[128 + i] }), s, @as(u16, 8));
+  @sll16(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> t[192 + i] }), s, @as(u16, 12));
+  const low = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{192} -> t[64 + i] });
+  @sar16(low, low, @as(u16, 12));
+  @xp162fh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &t), .extent = 256 }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]i16, &t), .extent = 256 }));
+  @load_to_dsr_xdsr_sr(v_vec, v_xv, .{v_s0}, @get_dsd(mem4d_dsd, .{ .tensor_access = |h, g, o|{2, 8, 16} -> t[16 * h + o] }), .{ .save_address = false });
+  @set_dsr_base_addr(v_vec, pw(m, 64 * CHUNKS[D64] + 32 * c));
+  @load_to_dsr(v_dst, i16_of, .{ .save_address = false });
+  @set_dsr_base_addr(v_dst, pw(tile, 256 * c));
+  @load_to_dsr(v_src, i16_of, .{ .save_address = false });
+  @fmulh(v_dst, v_src, v_vec);
+}
+fn masked(to: [*]u16, from: mem1d_dsd, bits: u16) void { @and16(@get_dsd(mem1d_dsd, .{ .base_address = to, .extent = 64 }), from, bits); }
+
+// out[0 .. rows) = sum over the inputs xs of column i of m times xs[i], f16
+const g_dst = @get_dsr(dsr_dest, 2);
+const g_acc = @get_dsr(dsr_src0, 2);
+const g_col = @get_dsr(dsr_src1, 2);
+fn mac(x: f16) void { @fmach(g_dst, g_acc, g_col, x); }
+noinline fn products(out: [*]f16, rows: u16, m: [*]u16, xs: mem1d_dsd) void {
+  const o = @get_dsd(mem1d_dsd, .{ .base_address = out, .extent = rows });
+  @fmovh(o, 0.0);
+  @load_to_dsr(g_dst, o, .{ .save_address = false });
+  @load_to_dsr(g_acc, o, .{ .save_address = false });
+  @load_to_dsr(g_col, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, m), .extent = rows }), .{ .save_address = true });      // walks through the columns
+  @map(mac, xs);
+}
+
+// The same from masked codes, for 16 inputs x: steps * (sum of (code + 8) x' - 8 sum of x'), x' = 2^6 x for even inputs, 2^10 x for odd ones
+var xm: [16]f16 align(16) = @zeros([16]f16);
+var xo: [16]f16 align(16) = @zeros([16]f16);
+const UP = [16]f16{ 64.0, 1024.0, 64.0, 1024.0, 64.0, 1024.0, 64.0, 1024.0, 64.0, 1024.0, 64.0, 1024.0, 64.0, 1024.0, 64.0, 1024.0 };
+fn fold(comptime n: i16) void {
+  const lo = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{@as(u16, n)} -> xo[i] });
+  @faddh(lo, lo, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{@as(u16, n)} -> xo[n + i] }));
+}
+noinline fn products_masked(out: [*]f16, rows: u16, m: [*]u16, x: [*]f16, st: [*]u16) void {
+  const o = @get_dsd(mem1d_dsd, .{ .base_address = out, .extent = rows });
+  const xs = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> xm[i] });
+  @fmulh(xs, @get_dsd(mem1d_dsd, .{ .base_address = x, .extent = 16 }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> UP[i] }));
+  @faddh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> xo[i] }), @get_dsd(mem1d_dsd, .{ .base_address = x, .extent = 8 }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &x[8]), .extent = 8 }));
+  fold(4); fold(2); fold(1);
+  @fmovh(o, xo[0] * @as(f16, -8.0 * 64.0 / 1048576.0));
+  @load_to_dsr(g_dst, o, .{ .save_address = false });
+  @load_to_dsr(g_acc, o, .{ .save_address = false });
+  @load_to_dsr(g_col, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, m), .extent = rows }), .{ .save_address = true });
+  @map(mac, xs);
+  @fmulh(o, o, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, st), .extent = rows }));
+}

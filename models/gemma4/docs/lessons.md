@@ -7,7 +7,14 @@ What this model taught, in the order of the cost. Rules that every engine shares
   overlapped feed-forward block was hardly faster on the CS-3 than the plain one. Nothing in the simulator at small size shows this; the stage times of a full-size region do.
 * **A descriptor stride of 562 wrapped without a word** from the compiler or the simulator (the full pool stored K with the 562 slots of a page as its stride, so full attention saw an eighth
   of every key, and only long prompts showed it); it was fixed before `wafer-hw-004`, and the SDK now checks every stride with the real parameters in `framework/tools/mini_link.py`.
-* **A task activated by several operations runs once** when two of them end together. One task per operation.
+* **A task activated by several operations runs once** when two of them end together. One task per operation. For exactly two operations no counter is needed: the task is blocked first, one
+  operation activates it and the other unblocks it (`csl/dsum.csl`). The drafter's sums had a counter at first, and passed every test of their own, in the simulator and on the CS-3. Then a
+  faster hidden PE moved two ends into the same cycle, and the closed loop stopped after some tokens. Only the closed loop showed it, so no full-wafer compile before it has passed.
+* **f16 squares overflow with real numbers first.** The drafter's hidden PEs square in f16. Random inputs passed in the simulator; the drafter's own weights gave NaN on the CS-3 in the third
+  step: one column's sum of squares was 199,700, and an f16 ends at 65,504. The sums are scaled to an rms of 1/8 now, which costs no cycle and leaves 2,000 as the largest. An earlier simulator
+  run had shown NaN too, and the test had called it a pass, because no comparison with NaN is true: a test must refuse NaN.
+* **A test's clock must not start before the uploads have ended.** They run in the background, and in the simulator the host's commands return long before. A small wafer looked stuck for this
+  reason alone; `tests/test_loop.py` waits for a first read now.
 * **Integer arithmetic on the exponent of an f32** is fine until the number is 0.
 * **A division is a library call of 250 cycles.** Four Newton steps are 30 (`csl/fmath.csl`).
 * **Setting up descriptors costs more than short vector operations.** Loops whose inner part is one vector operation per element of a `@map`, with the descriptors set outside, took the full

@@ -62,6 +62,7 @@ try:
             r["tokens_per_s"] = CLOCK / r["cycles_per_token"] if len(dt) else 0.0
             res.append(r)
             log(json.dumps({k: v for k, v in r.items() if k != "tokens"}))
+            log(f"vocabulary {w.strip.vocabulary_cycles()}")
             if len(prompt) > 2000 or g == 0: log(f"cycles per region, last position {w.stage_cycles()}")
             Path(a.out).write_text(json.dumps(dict(runs=[{**q, "prompt_ids": texts[q["text"]]} for q in res])) + "\n")
     if a.chat:

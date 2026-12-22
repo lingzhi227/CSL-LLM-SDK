@@ -1,0 +1,272 @@
+// dcell.csl: a cell of the drafter's array (docs/design.md section 13). COLS x ROWS of them hold all matrices of Google's drafter, 4 bits per weight, and the target's keys and values it reads.
+//
+// Column j has 16 hidden values (from and to the hidden PE of the column, csl/dhidden.csl), row r 64 channels (from and to its relay PE, csl/drelay.csl). A cell does what comes in and knows the order:
+//   matrices   PRE | per layer: Q, O, GU, DN | HEAD | NEXT       Q, GU, HEAD, NEXT: x from the column, sums along the row;  PRE, O, DN: inputs from the row, sums along the column
+//   attention  between Q and O: the row's packet Q brings the rotated queries of the row's slice of dims; scores with the keys held here, summed over the rows of the KV head;
+//              the weights come back along the column; sums of the values along the row, with the column's l behind them.
+//              window layers: a KV head is a segment of 16 rows, its leader makes the weights (csl/dsoft.csl);  full layer: an arm of the column, the hidden PE makes them for both arms
+// The matrices' sums are f16, those of the scores and of the values f32.
+// The window layers' Q, O and DN and the full layer's O lie here unpacked. The other matrices are unpacked (csl/dweights.csl) chunk by chunk while the sums travel, the one needed next first, into two tiles.
+//
+// Row packets, 41 words: [kind << 30 | position | payload]:  0 inputs of a matrix, f16;  1 Q: queries f16 [head][dim], and at word 33 their sums of squares, f32 [head];
+//   2 KV of a target position: K 16, V 16 of the window layer, K 8, V 8 of the full layer, f16. Only the column that owns the position keeps them (csl/dslots.csl).
+// f_init(op): 0 start, 2 keep a copy of K and V, 3 take it back.
+// Host symbols: w (u16): the matrices of the small tile in their order, of the big one, and the unpacked ones;  c32 (f32): per window layer the factor of the scores;  ctl (u32): [column, arm: 0 north 1 south];  kw, kf (f16 bits): keys and values; stats.
+param memcpy_params;
+param LOOP: bool;
+param COLS: u16;
+param SW: u16;                       // slots of the window layers' K and V, of the full layer's
+param SF: u16;
+param par;                           // csl/dsoft.csl
+param WD: f32;                       // 1 / dims of a head of the window layers
+param a; param a_res;                // from the column: .c; .iq .ut .t
+param f; param f_res;                // from the row
+param b_rd; param b_res;             // sums along the column, along the row (csl/dsum.csl)
+param e_rd; param e_res;
+param g; param g_res;                // weights within a segment: .send .c; .iq or .oq, .ut .t
+param t_work: u16;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const bs = @import_module("dsum.csl", .{ .cfg = b_rd, .res = b_res });
+const es = @import_module("dsum.csl", .{ .cfg = e_rd, .res = e_res });
+const wt = @import_module("dweights.csl");
+const LEAD: bool = b_rd.lead;
+const soft = @import_module("dsoft.csl", .{ .NH = 2, .S = SW, .DIMS = WD, .par = par });      // (used by leaders)
+const in_w = @import_module("dslots.csl", .{ .COLS = COLS, .S = SW });
+const in_f = @import_module("dslots.csl", .{ .COLS = COLS, .S = SF });
+
+// ---- the matrices: streams 0 and 1 are unpacked into the small and the big tile when they are needed, the matrices of 2 lie in the cell as f16 numbers ----
+const NS = [3]u16{ 3, 6, 10 };
+const KIND0 = [3]u16{ wt.D64, wt.U64, wt.D64 };                                       // PRE and the full layer's Q and DN
+const KIND1 = [6]u16{ wt.U128, wt.U128, wt.U128, wt.U128, wt.U64, wt.U64 };           // GU of the four layers, HEAD, NEXT
+const KIND2 = [10]u16{ wt.U32, wt.D32, wt.D64, wt.U32, wt.D32, wt.D64, wt.U32, wt.D32, wt.D64, wt.D64 };      // the window layers' Q, O, DN, the full layer's O
+const NEED = [19]u16{ 0, 2, 2, 1, 2, 2, 2, 1, 2, 2, 2, 1, 2, 0, 2, 1, 0, 1, 1 };       // the stream of the step's matrix i
+// Unpacking slows down a sum that passes through the cell, and holds up the step if the next input comes meanwhile. So it is done when the cell's part of a sum is over, as long as the PE at the
+// sum's end is busy with it: so many times 200 cycles behind a row's sums, a column's sums, the full layer's scores
+const GAP_ROW: u16 = 2; const GAP_COLUMN: u16 = 3; const GAP_FULL: u16 = 14;
+const ALL: u16 = 1000;
+const HEAD: u16 = 17;
+const W1: u16 = 2 * 384 + 320;                       // words of stream 0, of 0 and 1
+const W2: u16 = W1 + 4 * 640 + 2 * 320;
+const START = [3]u16{ 0, W1, W2 };
+const NW: u16 = W2 + 3 * (512 + 512 + 1024) + 1024;
+var w: [NW]u16 align(16) = @zeros([NW]u16);
+var big: [2048]u16 align(16) = @zeros([2048]u16);
+var small: [1024]u16 align(16) = @zeros([1024]u16);
+var i: u16 = 0;                                      // the matrix needed next
+var m_of = [3]u16{ 0, 0, 0 };                        // per stream: its next matrix, where it lies, chunks done
+var m_at = [3]u16{ 0, W1, W2 };
+var m_done = [2]u16{ 0, 0 };
+var ready = [3]bool{ false, false, true };
+var quota: u16 = ALL;
+var got: bool = false;                               // the inputs of matrix i are here
+
+var kw: [32 * SW]u16 align(16) = @zeros([32 * SW]u16);       // K [dim 16][slot], V [slot][dim 16]
+var kf: [16 * SF]u16 align(16) = @zeros([16 * SF]u16);       // K [dim 8][slot], V [slot][dim 8]
+var c32 = @zeros([3]f32);
+var ctl = @zeros([2]u32);
+var stats = @zeros([if (LOOP) 1 else 8 + 19 + 19 + 26 + 19 + 19]u32);      // tests: [the last attention's stamps][matrix: inputs here][matrix: product begins][stream][its matrix: unpacked]
+                                                     // [matrix: product done][matrix: this cell's part of the sums over]
+var kw_ptr: [*]u16 = &kw; var kf_ptr: [*]u16 = &kf;
+var w_ptr: [*]u16 = &w; var c32_ptr: [*]f32 = &c32; var ctl_ptr: [*]u32 = &ctl; var stats_ptr: [*]u32 = &stats;
+
+const FH: u16 = 8; const FD: u16 = 8; const WH: u16 = 2; const WDIM: u16 = 16;
+const GW: u16 = 1 + WH + SW;                         // words of a segment's weights
+const FW: u16 = FH / 2 + FH + FH * SF / 2;           // of an arm's
+fn most(comptime p: u16, comptime q: u16) u16 { return if (p > q) p else q; }
+const NY: u16 = most(128, FH * SF + FH);
+var x_in: [2 * FW]u32 align(8) = @zeros([2 * FW]u32);
+var f_in: [42]u32 align(8) = @zeros([42]u32);        // the payload begins at an even word: the packet lies at f_in[1]
+var din: [32]u32 align(8) = @zeros([32]u32);
+var wts: [2 + GW]u32 align(8) = @zeros([2 + GW]u32);
+var y16: [128]f16 align(16) = @zeros([128]f16);
+var y32: [2 + NY]f32 align(16) = @zeros([2 + NY]f32);
+var full: bool = false;                              // the attention under way is the full layer's
+var lay: u16 = 0;
+var pos: u32 = 0;                                    // its position
+
+var t_words = @zeros([2]u32);
+fn stamp(comptime k: u16) void {
+  if (!LOOP) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[k] = t_words[0]; }
+}
+fn stamp_at(k: u16) void {
+  if (!LOOP) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[k] = t_words[0]; }
+}
+fn hw(p: [*]u32, at: u16) [*]f16 { return @ptrcast([*]f16, &p[at]); }
+fn half(p: [*]f16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn word(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+
+// ---- receives ----
+const oa = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(a_res.iq) });
+noinline fn next_a(n: u16) void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = &x_in, .extent = n }), @set_dsd_length(oa, n), .{ .async = true, .ut_id = @get_ut_id(a_res.ut), .activate = @get_local_task_id(a_res.t) });
+}
+fn next_f() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |k|{41} -> f_in[1 + k] }), @get_dsd(fabin_dsd, .{ .extent = 41, .input_queue = @get_input_queue(f_res.iq) }),
+         .{ .async = true, .ut_id = @get_ut_id(f_res.ut), .activate = @get_local_task_id(f_res.t) });
+}
+
+// ---- matrices ----
+const t_w = @get_local_task_id(t_work);
+fn kind(s: u16) u16 { return if (s == 0) KIND0[m_of[0]] else if (s == 1) KIND1[m_of[1]] else KIND2[m_of[2]]; }
+fn tile(s: u16) [*]u16 { return if (s == 0) &small else if (s == 1) &big else wt.pw(&w, m_at[2]); }
+fn unpack_more(n: u16) void { quota = n; @activate(t_w); }
+task work() void {                                   // one chunk
+  if (quota == 0) { return; }
+  var s = NEED[i];
+  if (s == 2) { s = 1; }
+  if (ready[s]) { s = 1 - s; if (ready[s]) { return; } }
+  const k = kind(s);
+  quota = if (k == wt.D64 and quota > 1) quota - 2 else quota - 1;
+  if (LOOP or ctl[1] < 2) { wt.unpack(wt.pw(&w, m_at[s]), k, m_done[s], tile(s)); }      // (tests of the time without unpacking: ctl[1] + 2)
+  m_done[s] += 1;
+  if (m_done[s] == wt.CHUNKS[k]) { ready[s] = true; stamp_at(46 + 13 * s + m_of[s]); if (got and s == NEED[i]) { product(); return; } }
+  @activate(t_w);
+}
+fn go() void { stamp_at(8 + i); got = true; if (ready[NEED[i]]) { product(); } else { unpack_more(ALL); } }
+noinline fn product() void {
+  const s = NEED[i];
+  const k = kind(s);
+  const n = wt.NOUT[k];
+  got = false;
+  stamp_at(27 + i);
+  if (k == wt.U64 or k == wt.U128) { wt.products_masked(&y16, n, tile(s), hw(&x_in, 0), wt.pw(&w, m_at[s] + 64 * wt.CHUNKS[k])); }
+  else { wt.products(&y16, n, tile(s), half(if (k == wt.U32) hw(&x_in, 0) else hw(&din, 0), wt.NIN[k])); }
+  stamp_at(72 + i);
+  if (k < wt.D32) { es.start16(&y16, n); } else { bs.start16(&y16, n); }
+  // the tile is free
+  if (s == 2) { m_at[2] += wt.NIN[k] * n; } else { ready[s] = false; m_done[s] = 0; m_at[s] += wt.WORDS[k]; }
+  m_of[s] += 1;
+  if (m_of[s] == NS[s]) { m_of[s] = 0; m_at[s] = START[s]; }
+  // what comes along the column next: x for GU, HEAD and NEXT or the next Q; the full layer's weights
+  if (k == wt.U64 and s == 0) { next_a(2 * FW); } else if (k < wt.D32 and i != HEAD) { next_a(8); }
+  i += 1;
+  if (i == 19) { i = 0; if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } } }
+}
+task a_done() void {
+  if (full) { full = false; values(hw(&x_in, 0), (@as(u16, ctl[1]) & 1) * FW, FH, FD, SF, @ptrcast([*]u16, &kf[8 * SF])); next_a(8); return; }
+  go();
+}
+task e_done() void { over(); if (i == HEAD + 1) { go(); } else { unpack_more(if (i == 0) ALL else GAP_ROW); } }          // (NEXT has HEAD's input)
+
+// ---- attention ----
+task f_done() void {
+  const h = f_in[1];
+  const p = hw(&f_in, 2);
+  if ((h >> 31) != 0) {                              // KV
+    const t = h & 0x3FFFF;
+    if (in_w.column_of(t) == @as(u16, ctl[0])) {
+      const sw = in_w.slot_of(t); const sf = in_f.slot_of(t);
+      @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &kw[sw]), .extent = 16, .stride = @as(i16, SW) }), half(p, 16));
+      @fmovh(half(@ptrcast([*]f16, &kw[16 * SW + 16 * sw]), 16), half(@ptrcast([*]f16, &p[16]), 16));
+      @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &kf[sf]), .extent = 8, .stride = @as(i16, SF) }), half(@ptrcast([*]f16, &p[32]), 8));
+      @fmovh(half(@ptrcast([*]f16, &kf[8 * SF + 8 * sf]), 8), half(@ptrcast([*]f16, &p[40]), 8));
+    }
+    next_f();
+  } else if (h >> 30 == 1) {
+    stamp(0);
+    pos = h & 0x3FFFF;
+    full = i == 14;
+    if (full) { scores(p, FH, FD, SF, &kf); bs.start(&y32, FH * SF + FH); }
+    else {
+      lay = (i - 2) >> 2;
+      if (!LEAD) { next_g(); }
+      scores(p, WH, WDIM, SW, &kw);
+      bs.start_group(&y32, WH * SW + WH);
+    }
+    stamp(1);
+    next_f();
+  } else {
+    @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |k|{32} -> din[k] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |k|{32} -> f_in[2 + k] }));
+    next_f();
+    go();
+  }
+}
+noinline fn scores(q: [*]f16, nh: i8, dims: u16, s: u16, k: [*]u16) void {        // y32 = [slot][head] scores | [head] sums of squares
+  const heads = @as(u16, nh);                        // (a stride has 8 bits: the compiler refuses a call with more)
+  for (@range(u16, heads)) |h| {
+    wt.products(&y16, s, k, half(@ptrcast([*]f16, &q[dims * h]), dims));
+    @fh2s(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &y32[h]), .extent = s, .stride = nh }), half(&y16, s));
+  }
+  @fmovs(word(@ptrcast([*]f32, &y32[s * heads]), heads), word(@ptrcast([*]f32, &f_in[34]), heads));
+}
+const og = @get_dsd(mem1d_dsd, .{ .tensor_access = |k|{GW} -> wts[1 + k] });
+fn next_g() void {                                   // the segment's weights
+  if (!LEAD) {
+    @mov32(og, @get_dsd(fabin_dsd, .{ .extent = GW, .input_queue = @get_input_queue(if (LEAD) 2 else g_res.iq) }),
+           .{ .async = true, .ut_id = @get_ut_id(g_res.ut), .activate = @get_local_task_id(g_res.t) });
+  }
+}
+var over_of: u16 = 0;
+fn over() void { if (!LOOP and i != over_of) { over_of = i; if (i > 0) { stamp_at(90 + i); } } }      // (the first sum after a matrix is its own, the others are the attention's)
+task b_done() void {
+  over();
+  const scores_over = i == 14 or (i < 14 and (i & 3) == 2);
+  if (i == 14) { unpack_more(GAP_FULL); } else if (!scores_over) { unpack_more(GAP_COLUMN); }
+  if (LEAD) {
+    if (scores_over and i < 14) {                                      // the segment's
+      stamp(2);
+      in_w.at(pos, @as(u16, ctl[0]));
+      soft.make(&y32, c32[lay], in_w.hide, in_w.n, @ptrcast([*]u32, &wts[1]));
+      @mov32(@get_dsd(fabout_dsd, .{ .extent = GW, .output_queue = @get_output_queue(if (LEAD) g_res.oq else 2) }), og,
+             .{ .async = true, .ut_id = @get_ut_id(g_res.ut), .activate = @get_local_task_id(g_res.t) });
+      stamp(3);
+      window_values();
+    }
+  }
+}
+task g_done() void { if (!LEAD) { window_values(); } }
+fn window_values() void { values(hw(&wts, 1), 0, WH, WDIM, SW, @ptrcast([*]u16, &kw[16 * SW])); }
+noinline fn values(p: [*]f16, at: u16, nh: i8, dims: u16, s: u16, v: [*]u16) void {     // p: [k' heads x u16 | l heads x f32 | w [slot][head]] at word `at`: y32 = [head][dim] sums | l
+  const heads = @as(u16, nh);                        // (a stride has 8 bits: the compiler refuses a call with more)
+  const ks = @ptrcast([*]u16, &p[2 * at]);
+  const ls = @ptrcast([*]f32, &p[2 * at + heads]);
+  const ws = @ptrcast([*]f16, &p[2 * at + 3 * heads]);
+  for (@range(u16, heads)) |h| {
+    wt.products(&y16, dims, v, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &ws[h]), .extent = s, .stride = nh }));
+    const o = @ptrcast([*]f32, &y32[dims * h]);
+    @fh2s(word(o, dims), half(&y16, dims));
+    const hi = @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, o), .extent = dims, .stride = 2 }), 1, u16);
+    @add16(hi, hi, ks[h]);
+  }
+  @fmovs(word(@ptrcast([*]f32, &y32[dims * heads]), heads), word(ls, heads));
+  es.start(&y32, dims * heads + heads);
+  stamp(4);
+}
+
+// ---- start ----
+var armed: bool = false;
+var kept: [32 * SW + 16 * SF]u16 align(16) = @zeros([32 * SW + 16 * SF]u16);
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  const p = @get_dsd(mem1d_dsd, .{ .tensor_access = |k|{32 * SW} -> kw[k] }); const pk = @get_dsd(mem1d_dsd, .{ .tensor_access = |k|{32 * SW} -> kept[k] });
+  const q = @get_dsd(mem1d_dsd, .{ .tensor_access = |k|{16 * SF} -> kf[k] }); const qk = @get_dsd(mem1d_dsd, .{ .tensor_access = |k|{16 * SF} -> kept[@as(i16, 32 * SW) + k] });
+  if (op == 2) { @mov16(pk, p); @mov16(qk, q); }
+  if (op == 3) { @mov16(p, pk); @mov16(q, qk); }
+  if (!armed) { armed = true; next_a(8); next_f(); @activate(t_w); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @comptime_assert(SF <= 64);
+  @bind_local_task(work, t_w);
+  @bind_local_task(a_done, @get_local_task_id(a_res.t));
+  @bind_local_task(f_done, @get_local_task_id(f_res.t));
+  @bind_local_task(b_done, @get_local_task_id(b_res.done));
+  @bind_local_task(e_done, @get_local_task_id(e_res.done));
+  @bind_local_task(g_done, @get_local_task_id(g_res.t));
+  @initialize_queue(@get_input_queue(a_res.iq), .{ .color = @get_color(a.c) });
+  @initialize_queue(@get_input_queue(f_res.iq), .{ .color = @get_color(f.c) });
+  if (LEAD) { @initialize_queue(@get_output_queue(g_res.oq), .{ .color = @get_color(g.c) }); } else { @initialize_queue(@get_input_queue(g_res.iq), .{ .color = @get_color(g.c) }); }
+  @export_symbol(w_ptr, "w");
+  @export_symbol(kw_ptr, "kw");
+  @export_symbol(kf_ptr, "kf");
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

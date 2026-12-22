@@ -8,7 +8,6 @@ not fixed.
   position, 19,000 to 17,000 tokens/s).
 * Inkling 2 Mini with a long context: the whole model has run with about 200,000 positions (606 to 752 tokens/s from 8,000 to 200,000 tokens) and found every hidden
   code, but one region test differs from its twin beyond 1,024 positions, so these tokens are not verified yet. Its official draft model comes after.
-* Gemma 4 with Google's official drafter for the QAT checkpoint.
 * DeepSeek-V2-Lite with weights scaled per cell instead of per channel, which halves the weights' distance to the exact model (experiment E1) for about 10 % more
   weight memory; Kimi Moonlight on the same program.
 

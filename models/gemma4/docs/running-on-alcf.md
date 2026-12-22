@@ -3,7 +3,7 @@
 For researchers with access to the CS-3 cluster of the Argonne Leadership Computing Facility (ALCF). You build your own copy in a directory of yours; nothing depends on
 another project's files. Commands run on the user node `cer-usn-01`, from the repository root, unless another machine is named.
 
-Disk: about 87 GB in all (checkpoint 51.6 GB, its 4-bit form 15 GB, packed weights 19.6 GB, the compiled program 0.4 GB). Setting up takes about an hour and a half, most of it the
+Disk: about 88 GB in all (checkpoint 51.6 GB, its drafter 0.8 GB, the 4-bit form 15 GB, packed weights 19.9 GB, the compiled program 0.4 GB). Setting up takes about an hour and a half, most of it the
 download and the conversion.
 
 ## 1. Set up once
@@ -16,8 +16,6 @@ export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.
 mkdir -p $P && cd $P && git clone https://github.com/lingzhi227/CSL-LLM-SDK && cd CSL-LLM-SDK
 ```
 
-Git asks for your GitHub user name and a personal access token while the repository is private.
-
 The weights are Google's checkpoint trained for 4-bit weights, Hugging Face `google/gemma-4-26B-A4B-it-qat-q4_0-unquantized` at revision
 `f1e06dc520982d9b9edd76859fdb7ab209449949`, 51.6 GB (Apache 2.0). Download them on a machine with direct internet access and copy the directory to `$P/gemma-4-26b-a4b-qat`
 (the command is huggingface_hub 0.x's):
@@ -28,6 +26,16 @@ huggingface-cli download google/gemma-4-26B-A4B-it-qat-q4_0-unquantized --revisi
 sha256sum gemma-4-26b-a4b-qat/*.safetensors
 # d57e8bde0feda8b0ebf51a81d04b5d988f82fead7f9242d9231625929421453e  model-00001-of-00002.safetensors   (49,907,246,508 bytes)
 # e5e6e258f562a77be81b0f5136eb2ca71e0d973cf30c4291e4d2c7b1fd712f99  model-00002-of-00002.safetensors   (1,704,763,408 bytes)
+```
+
+And Google's drafter for this checkpoint, `google/gemma-4-26B-A4B-it-qat-q4_0-unquantized-assistant` at revision `9537141506fe8875b3ed45b264af13580cb29166` (Apache 2.0); only its weights
+are needed, in `$P/gemma-4-26b-a4b-qat-assistant`:
+
+```sh
+huggingface-cli download google/gemma-4-26B-A4B-it-qat-q4_0-unquantized-assistant model.safetensors --revision 9537141506fe8875b3ed45b264af13580cb29166 \
+    --local-dir gemma-4-26b-a4b-qat-assistant
+sha256sum gemma-4-26b-a4b-qat-assistant/model.safetensors
+# c082cc581c3ec90d70285c1a41c81544ff56cbc96650f16c900a280940655801  model.safetensors   (839,427,840 bytes)
 ```
 
 **b. The SDK client environment**, as [ALCF's documentation](https://docs.alcf.anl.gov/ai-testbed/cerebras/) describes for the CSL SDK (through ALCF's proxy):
@@ -54,18 +62,20 @@ It reads the 51.6 GB and writes 15 GB (533 files). Measured once: 16 minutes on 
 **d. Generate the program and pack the weights.**
 
 ```sh
-sh models/gemma4/tools/build.sh                     # 20 seconds; ends with "as recorded" twice
+PYTHON=$PY sh models/gemma4/tools/build.sh          # half a minute; ends with "as recorded" twice
 $PY models/gemma4/tools/pack_wafer.py --plan hw/gemma4/plan.json --model $P/gemma-4-26b-a4b-qat --q4 $P/gemma4-q4 --out $P/gemma4-data --procs 4
+$PY models/gemma4/tools/pack_drafter.py --drafter $P/gemma-4-26b-a4b-qat-assistant/model.safetensors --out $P/gemma4-data/drafter.npz --procs 4
 ```
 
 `build.sh` writes the layout (755 x 1,170 PEs) and its plan to `hw/gemma4`, checks every hand-off route, and compares the program with the one that was measured
 (`models/gemma4/program.json`). `pack_wafer.py` packs what the PEs of every region hold: 15 files of 1.3 GB, about 20 seconds each, so about a minute and a half with 4 processes
-(measured), and about 4 GB of memory per process (measured on one region).
+(measured), and about 4 GB of memory per process (measured on one region). `pack_drafter.py` finds the drafter's 4-bit integers and steps, stops if a weight does not match, and packs them for
+the drafter's PEs (0.3 GB).
 
 **e. Compile**, on the cluster, no CS-3:
 
 ```sh
-nohup $PY framework/tools/compile.py models/gemma4 > compile.log 2>&1 &       # 17 minutes, 64 GB requested
+nohup $PY framework/tools/compile.py models/gemma4 > compile.log 2>&1 &       # 17 to 26 minutes, 64 GB requested
 tail -1 compile.log                                                           # "ARTIFACT .../artifacts/gemma4/cs_<hash>.tar.gz"
 ```
 
@@ -88,8 +98,8 @@ bin/csl-llm gemma4 chat       # /new, /effort high (the model thinks first) or l
 bin/csl-llm gemma4 stop       # releases the CS-3 and waits until the job has ended
 ```
 
-(`bin/csl-llm gemma4` runs `models/gemma4/serve/bin/gemma4`.) After the queue, loading takes about 28 minutes: the program (24 minutes, [why](design.md#7-hand-offs)), then the weights (4
-minutes). The server releases the CS-3 after 30 minutes without use (`--idle-release SECONDS`), at `--max-hold SECONDS` if you set it, on `stop` and on an error.
+(`bin/csl-llm gemma4` runs `models/gemma4/serve/bin/gemma4`.) After the queue, loading takes about half an hour: the program (24 to 28 minutes, [why](design.md#7-hand-offs)), then the weights
+(3 to 5 minutes). The server releases the CS-3 after 30 minutes without use (`--idle-release SECONDS`), at `--max-hold SECONDS` if you set it, on `stop` and on an error.
 
 To try the clients and the API without a CS-3: `bin/csl-llm gemma4 start --stub $PWD/models/gemma4/experiments/E1-numerics/results/transcripts` (recorded replies; only
 `GEMMA4_MODEL` and `GEMMA4_PYTHON` are needed).
@@ -122,16 +132,16 @@ the other.
 The prompts of the recorded run, and the run itself (from the repository root; the SDK writes its job files into the working directory):
 
 ```sh
-$PY models/gemma4/tests/recorded_prompts.py models/gemma4/evidence/wafer-hw-004/tokens.json $P/gemma4-prompts --min 2000
+$PY models/gemma4/tests/recorded_prompts.py models/gemma4/evidence/walk-version-2/tokens.json $P/gemma4-prompts --min 2000
 $PY models/gemma4/tests/run_wafer.py --mode hw --artifact $GEMMA4_ARTIFACT --dir hw/gemma4 --data $P/gemma4-data --model $P/gemma-4-26b-a4b-qat --q4 $P/gemma4-q4 \
     --prompts models/gemma4/experiments/E1-numerics/results/transcripts,$P/gemma4-prompts --max-new 400 --guesses 0,13 --chat --out tokens.json
 ```
 
-About 28 minutes of loading after the queue, then about a minute for the nine prompts (each without and with guesses) and the five turns of the conversation. Every prompt's ids must be
-those of `evidence/wafer-hw-004/tokens.json`:
+About half an hour of loading after the queue, then about a minute for the nine prompts (each without and with guesses) and the five turns of the conversation. Every prompt's ids must be
+those of `evidence/walk-version-2/tokens.json`:
 
 ```sh
-python3 -c 'import json; r = lambda f: {(x["text"], x["guesses"]): x["tokens"] for x in json.load(open(f))["runs"]}; a, b = r("tokens.json"), r("models/gemma4/evidence/wafer-hw-004/tokens.json"); print(sum(a.get(k) == v for k, v in b.items()), "of", len(b), "the same")'
+python3 -c 'import json; r = lambda f: {(x["text"], x["guesses"]): x["tokens"] for x in json.load(open(f))["runs"]}; a, b = r("tokens.json"), r("models/gemma4/evidence/walk-version-2/tokens.json"); print(sum(a.get(k) == v for k, v in b.items()), "of", len(b), "the same")'
 python3 -m framework.accept.check tokens.json --context 130000              # repeated output, plain against guesses; with --tokenizer (needs `tokenizers`) also the hidden codes
 ```
 
@@ -146,7 +156,7 @@ python models/gemma4/tests/gate.py --model MODEL --q4 Q4 --tokens tokens.json --
 
 ## 6. Without a CS-3
 
-* `sh models/gemma4/tools/build.sh` (Python 3 only): the program, its routes and its identity. `--link` also links one PE of every program class and checks every descriptor stride (SDK 2.10.1's
+* `sh models/gemma4/tools/build.sh` (Python 3 with numpy): the program, its routes and its identity. `--link` also links one PE of every program class and checks every descriptor stride (SDK 2.10.1's
   `cslc` in `~/cerebras/sdk/2.10.1` or `$CSLC`; a few minutes): the least room for a stack is 560 bytes, in the cells.
 * `python models/gemma4/tests/check_chat.py --model MODEL` (needs `transformers`): the tokenizer (`serve/bpe.py`) and the chat format against Hugging Face's.
 * The service with recorded replies (section 2), and the gate on a short answer of the record (section 5, `--texts json_tool`).

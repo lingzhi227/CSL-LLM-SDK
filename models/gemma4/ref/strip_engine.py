@@ -29,9 +29,10 @@ def fold_argmax(v):
 
 def logits(strip, table, x):
     """[rows, NT]: the sums as the row reduce makes them. table must have strip.tokens rows (rows past the vocabulary are copies of row 0)."""
-    t = table.reshape(strip.height - 1, strip.NT, strip.TC, D)
+    n = len(strip.token_rows)
+    t = table.reshape(n, strip.NT, strip.TC, D)
     xs = x.reshape(strip.TC, D).astype(F32)
-    acc = np.zeros((strip.TC, strip.height - 1, strip.NT), F32)
+    acc = np.zeros((strip.TC, n, strip.NT), F32)
     for c in range(D): acc = acc + t[:, :, :, c].transpose(2, 0, 1).astype(F32) * xs[:, c][:, None, None]
     return line_sum(strip.lines["vr"].coll, acc, range(strip.TC))
 

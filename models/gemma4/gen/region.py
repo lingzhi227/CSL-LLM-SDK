@@ -97,6 +97,7 @@ class RegionPlan:
             self.band = Band(self.kinds, self.cell_x, RH, self.links, self.wpool, self.fpool)
             self.TH = RH + 1 + rows_w + (self.full[0] if self.full else 0)
         self.pool = self.wpool                                                                  # (tests that know the window pool only)
+        self.cut = None                   # (condition on the layout's x and y: the PEs are another part's, though they lie in the full pool's rectangle)
         self.check = check_routes(list(self.lines.values()))
         self._check_mid()
         self._check_below()
@@ -259,8 +260,9 @@ class RegionPlan:
             if not pool: continue
             o += pool.body(csl_dir, at)
             used = {x + u for x in pool.gx for u in range(width)}
+            free = f"if (!({self.cut(at.x('x'), at.y('y'))})) {{ {idle('y')} }}" if pool is self.fpool and self.cut else idle("y")
             for a, b in runs([x for x in range(self.RW) if x not in used]):
-                o.append(f"  for (@range(u16, {ya}, {ya + n}, 1)) |y| {{ for (@range(u16, {a}, {b}, 1)) |x| {{ {idle('y')} }} }}")
+                o.append(f"  for (@range(u16, {ya}, {ya + n}, 1)) |y| {{ for (@range(u16, {a}, {b}, 1)) |x| {{ {free} }} }}")
         down, up = self.links
         hop = lambda c, rx, tx, y: f"@set_color_config({at.x('x')}, {at.y(y)}, @get_color({c}), {csl_route(at.route(Route(rx, (tx,))))});"
         for a, b in runs(self.cell_x):
@@ -268,6 +270,10 @@ class RegionPlan:
                   f"    for (@range(u16, {self.YC + 1}, {yb}, 1)) |y| {{ " + hop(down, "NORTH", "SOUTH", "y") + " " + hop(up, "SOUTH", "NORTH", "y") + " }",
                   "    " + hop(down, "NORTH", "RAMP", yb) + " " + hop(up, "RAMP", "NORTH", yb), "  }"]
         return o
+
+    def taps(self):
+        """The trains of keys and values that leave the last page rows for the drafter's array (csl/tap.csl): per pool (its last row, x of the senders, west to east)"""
+        return [(q.lines[k].coll.region.y0 + q.P - 1, [x + u for x in q.gx for u in range(n)]) for q, k, n in ((self.wpool, "wa", USED), (self.fpool, "fa", FUSED))]
 
     def _mid_routes(self, at) -> List[str]:
         """The swap of neighbours and the gather chain."""

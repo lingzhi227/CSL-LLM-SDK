@@ -1,7 +1,7 @@
 #!/bin/sh
 # gemma4: the Gemma 4 26B service of one CS-3, on an ALCF Cerebras user node.
 #
-#   gemma4 start [server options]   take a CS-3 through the cluster's queue, load the model, serve (detached). Loading takes about 28 min
+#   gemma4 start [server options]   take a CS-3 through the cluster's queue, load the model, serve (detached). Loading takes about half an hour
 #                                   after the queue. The CS-3 is released after 30 min without use, by `gemma4 stop`, or on an error.
 #   gemma4 status                   the server's state (JSON), its cluster jobs, the last log lines
 #   gemma4 chat [client options]    chat here (framework/serve/client.py)
@@ -13,7 +13,7 @@
 # Settings, from the file `serve.env` beside the repository's root or the environment:
 #   GEMMA4_MODEL     the checkpoint (safetensors, tokenizer.json, chat_template.jinja)
 #   GEMMA4_Q4        its exact 4-bit form (tools/convert.py)
-#   GEMMA4_DATA      the regions' packed weights (tools/pack_wafer.py)
+#   GEMMA4_DATA      the packed weights (tools/pack_wafer.py, tools/pack_drafter.py)
 #   GEMMA4_ARTIFACT  the compiled program (cs_*.tar.gz)
 #   GEMMA4_WAFER     the directory with its plan.json [hw/gemma4]
 #   GEMMA4_PYTHON    Python with the Cerebras SDK client, numpy and jinja2

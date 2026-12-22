@@ -1,0 +1,83 @@
+[
+ {
+  "question": "The \"with\" statement\n********************\n\nThe \"with\" statement is used to wrap the execution of a block with\nmethods defined by a context manager (see section With Statement\nContext Managers). This allows common \"try\"…\"except\"…\"finally\" usage\npatterns to be encapsulated for convenient reuse.\n\n   wi",
+  "answer": "Based on the text provided, here are the rooms and their corresponding access codes:\n\n*   **North laboratory:** 7319-KESTREL\n*   **Archive room:** 2846-JUNIPER\n*   **Observatory:** 9053-MARLIN",
+  "reasoning": "",
+  "timings": {
+   "prompt_tokens": 28540,
+   "cached_tokens": 0,
+   "prefill_s": 1.73739,
+   "decode_s": 0.01825,
+   "decode_tok_s": 3451.7,
+   "total_s": 1.8218
+  },
+  "context": {
+   "used": 28603,
+   "max": 131508,
+   "left": 102905
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 28540,
+   "completion_tokens": 64,
+   "total_tokens": 28604,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  }
+ },
+ {
+  "question": "Which room has the code that ends in JUNIPER? Answer with the room alone.",
+  "answer": "Archive room",
+  "reasoning": "",
+  "timings": {
+   "prompt_tokens": 28631,
+   "cached_tokens": 28536,
+   "prefill_s": 0.00841,
+   "decode_s": 0.00092,
+   "decode_tok_s": 2166.0,
+   "total_s": 0.0335
+  },
+  "context": {
+   "used": 28633,
+   "max": 131508,
+   "left": 102875
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 28631,
+   "completion_tokens": 3,
+   "total_tokens": 28634,
+   "prompt_tokens_details": {
+    "cached_tokens": 28536
+   }
+  }
+ },
+ {
+  "question": "Summarise in two sentences what the text says about the `with` statement.",
+  "answer": "The `with` statement is used to wrap the execution of a block of code with methods defined by a context manager, facilitating the reuse of common \"try\"…\"except\"…\"finally\" patterns. It ensures that the context manager's `__exit__()` method is always called if the `__enter__()` method completes without error, allowing for controlled resource management and exception handling.",
+  "reasoning": "",
+  "timings": {
+   "prompt_tokens": 28659,
+   "cached_tokens": 28627,
+   "prefill_s": 0.00384,
+   "decode_s": 0.02256,
+   "decode_tok_s": 3456.8,
+   "total_s": 0.0547
+  },
+  "context": {
+   "used": 28737,
+   "max": 131508,
+   "left": 102771
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 28659,
+   "completion_tokens": 79,
+   "total_tokens": 28738,
+   "prompt_tokens_details": {
+    "cached_tokens": 28627
+   }
+  }
+ }
+]
