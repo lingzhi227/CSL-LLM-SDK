@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The user's message of one prompt of a run's tokens.json, as text (standard library only). It is the long text of the service acceptance (accept_service.sh).
 
-    python3 models/deepseek_v2_lite/tests/user_text.py --model MODEL --tokens models/deepseek_v2_lite/evidence/wafer-hw-005/tokens.json --prompt b_32000 > user_32000.txt
+    python3 models/deepseek_v2_lite/tests/user_text.py --model MODEL --tokens models/deepseek_v2_lite/evidence/walk-5d19299/tokens.json --prompt b_32000 > user_32000.txt
 
 A prompt of one user turn is <bos>User: TEXT\\n\\nAssistant: (serve/chat.py). The text of b_32000 is the one that run service-hw-001 used, byte for byte.
 """

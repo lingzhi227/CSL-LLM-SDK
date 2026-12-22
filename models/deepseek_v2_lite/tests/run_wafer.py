@@ -3,7 +3,7 @@
 
     framework/tools/alcf_job.py adds --mode hw --artifact:
     run_wafer.py --dir hw/deepseek_v2_lite --packed PACKED --prompts DIR_OF_TRANSCRIPTS --new 500 --out tokens.json
-    run_wafer.py --dir hw/deepseek_v2_lite --packed PACKED --prompts models/deepseek_v2_lite/evidence/wafer-hw-005/tokens.json --new 700 --out tokens.json
+    run_wafer.py --dir hw/deepseek_v2_lite --packed PACKED --prompts models/deepseek_v2_lite/evidence/walk-5d19299/tokens.json --new 700 --out tokens.json
 
 PACKED: the weights in the wafer's layout (host/packed.py). --prompts: a directory of transcripts of experiments/E1-numerics (prompt ids and the exact model's greedy ids),
 or the tokens.json of an earlier run, whose prompts are read again. The wafer's tokens

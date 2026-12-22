@@ -25,7 +25,7 @@ sh $M/tools/build.sh                                                            
 sh $M/tools/build.sh --link                                                           # also the link check of all 505 program classes (cslc, about 15 minutes)
 python $M/tests/check_service.py --model MODEL --transcripts DIR                      # numpy; DIR: *.json with "generated" ids, e.g. experiments/E1-numerics transcripts
 python framework/tests/check_bpe.py --tokenizer MODEL/tokenizer.json                  # the plain-Python tokenizer against `tokenizers`
-python3 -m framework.accept.check $M/evidence/wafer-hw-005/tokens.json --tokenizer MODEL/tokenizer.json --context 130000
+python3 -m framework.accept.check $M/evidence/walk-5d19299/tokens.json --tokenizer MODEL/tokenizer.json --context 130000
 ```
 
 ## Required when a pool program changes

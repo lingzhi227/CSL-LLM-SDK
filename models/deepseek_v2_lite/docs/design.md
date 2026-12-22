@@ -246,24 +246,24 @@ The programs leave room for Moonshot AI's Moonlight, a model of the same family;
 
 ## 9. The whole model on CS-3: speeds
 
-wafer-hw-005 (the program of wafer-hw-004: no time stamps, a softmax bias per layer and head), one request, greedy, clock 749 MHz. A prompt token costs less than a generated one, because four tokens are under way in the ring.
+walk-5d19299 (the program of wafer-hw-004: no time stamps, a softmax bias per layer and head from data/score_bias.json; built and compiled from the released repository), one request, greedy, clock 749 MHz. wafer-hw-005, the same program with the biases of its own calibration, measured the same plain speeds. A prompt token costs less than a generated one, because four tokens are under way in the ring.
 
 | Prompt | tokens | plain, tok/s | cycles per token | with guesses, tok/s | guesses right | reading, tok/s |
 |---|---:|---:|---:|---:|---:|---:|
-| a_chat_lisbon | 25 | 1,773 | 422,800 | 1,980 | 105 of 646 | 6,424 |
-| a_chinese_history | 25 | 1,800 | 416,103 | 1,897 | 17 of 139 | 6,425 |
-| a_code_lru | 31 | 1,768 | 423,146 | 2,351 | 273 of 997 | 6,577 |
-| a_json_tool | 36 | 1,798 | 416,241 | 2,435 | 66 of 193 | 6,666 |
-| a_math_trains | 80 | 1,789 | 419,968 | 2,394 | 67 of 228 | 6,954 |
-| b_08000 | 8,000 | 1,550 | 483,144 | 1,866 | 51 of 314 | 6,513 |
-| b_16000 | 16,000 | 1,419 | 528,016 | 1,672 | 71 of 476 | 6,139 |
-| b_32000 | 32,000 | 1,231 | 608,550 | 1,704 | 144 of 538 | 5,640 |
-| b_64000 | 64,000 | 991 | 755,070 | 1,129 | 41 of 347 | 4,842 |
-| c_130000 | 130,000 | 728 | 1,028,861 | 808 | 25 of 264 | 3,887 |
+| a_chat_lisbon | 25 | 1,773 | 422,805 | 1,980 | 105 of 646 | 6,424 |
+| a_chinese_history | 25 | 1,800 | 416,132 | 1,897 | 17 of 139 | 6,426 |
+| a_code_lru | 31 | 1,768 | 423,159 | 2,310 | 261 of 1,000 | 6,577 |
+| a_json_tool | 36 | 1,798 | 416,250 | 2,435 | 66 of 194 | 6,666 |
+| a_math_trains | 80 | 1,789 | 419,950 | 2,394 | 67 of 228 | 6,954 |
+| b_08000 | 8,000 | 1,550 | 483,131 | 1,866 | 51 of 314 | 6,513 |
+| b_16000 | 16,000 | 1,419 | 528,029 | 1,723 | 79 of 449 | 6,139 |
+| b_32000 | 32,000 | 1,231 | 608,551 | 1,704 | 144 of 538 | 5,640 |
+| b_64000 | 64,000 | 992 | 755,047 | 1,115 | 70 of 625 | 4,842 |
+| c_130000 | 130,000 | 728 | 1,028,858 | 811 | 26 of 264 | 3,887 |
 
 Plain and guessed tokens are the same for every prompt. Gate against the exact model with the original weights: evidence/gate.json (all ten prompts and the 22 answers of
-service-hw-001): 5,572 tokens, 5,448 equal, 103 ties, 21 fails; at 130,000 tokens 149 / 142 / 6 / 1.
-With the 8-bit weights in the exact model as well: 2,850 tokens up to 64,000, 2,838 equal, 11 ties, 1 fail (13 with the original weights), so the rounding of the weights makes nearly all of them.
+service-hw-001): 5,721 tokens, 5,588 equal, 113 ties, 20 fails; at 130,000 tokens 152 / 145 / 6 / 1.
+With the 8-bit weights in the exact model as well: 2,996 tokens up to 64,000, 2,974 equal, 22 ties, 0 fails (12 with the original weights), so the rounding of the weights makes all of them.
 
 ## 10. Where the scan can still get faster
 

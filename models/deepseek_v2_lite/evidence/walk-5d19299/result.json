@@ -1,0 +1,109 @@
+{
+ "run": "walk of the public CSL-LLM-SDK 5d19299: clean clone, the guide's own environment, build, pack and compile (artifact cs_392f0eaf..)",
+ "date": "2026-12-22",
+ "system": "cer-anl-wse001-cs-sy02",
+ "bias_table": "models/deepseek_v2_lite/data/score_bias.json as shipped (sha256 7c7e09b4a1aaa2c0.., room 10.8)",
+ "clock_hz": 749000000.0,
+ "prompts": {
+  "a_chat_lisbon": {
+   "prompt_tokens": 25,
+   "generated": 619,
+   "plain_tok_s": 1772.9,
+   "guesses_tok_s": 1980.4,
+   "guessed_tokens_equal_plain": true,
+   "overflows": 0,
+   "first_step_unlike_wafer_hw_005": null
+  },
+  "a_chinese_history": {
+   "prompt_tokens": 25,
+   "generated": 180,
+   "plain_tok_s": 1800.2,
+   "guesses_tok_s": 1897.0,
+   "guessed_tokens_equal_plain": true,
+   "overflows": 0,
+   "first_step_unlike_wafer_hw_005": null
+  },
+  "a_code_lru": {
+   "prompt_tokens": 31,
+   "generated": 700,
+   "plain_tok_s": 1768.2,
+   "guesses_tok_s": 2309.8,
+   "guessed_tokens_equal_plain": true,
+   "overflows": 0,
+   "first_step_unlike_wafer_hw_005": 295
+  },
+  "a_json_tool": {
+   "prompt_tokens": 36,
+   "generated": 166,
+   "plain_tok_s": 1798.3,
+   "guesses_tok_s": 2434.8,
+   "guessed_tokens_equal_plain": true,
+   "overflows": 0,
+   "first_step_unlike_wafer_hw_005": null
+  },
+  "a_math_trains": {
+   "prompt_tokens": 80,
+   "generated": 174,
+   "plain_tok_s": 1789.2,
+   "guesses_tok_s": 2394.5,
+   "guessed_tokens_equal_plain": true,
+   "overflows": 0,
+   "first_step_unlike_wafer_hw_005": null
+  },
+  "b_08000": {
+   "prompt_tokens": 8000,
+   "generated": 190,
+   "plain_tok_s": 1549.8,
+   "guesses_tok_s": 1866.0,
+   "guessed_tokens_equal_plain": true,
+   "overflows": 0,
+   "first_step_unlike_wafer_hw_005": null
+  },
+  "b_16000": {
+   "prompt_tokens": 16000,
+   "generated": 269,
+   "plain_tok_s": 1418.6,
+   "guesses_tok_s": 1723.4,
+   "guessed_tokens_equal_plain": true,
+   "overflows": 0,
+   "first_step_unlike_wafer_hw_005": 119
+  },
+  "b_32000": {
+   "prompt_tokens": 32000,
+   "generated": 342,
+   "plain_tok_s": 1230.9,
+   "guesses_tok_s": 1704.2,
+   "guessed_tokens_equal_plain": true,
+   "overflows": 0,
+   "first_step_unlike_wafer_hw_005": null
+  },
+  "b_64000": {
+   "prompt_tokens": 64000,
+   "generated": 356,
+   "plain_tok_s": 991.5,
+   "guesses_tok_s": 1114.7,
+   "guessed_tokens_equal_plain": true,
+   "overflows": 0,
+   "first_step_unlike_wafer_hw_005": 33
+  },
+  "c_130000": {
+   "prompt_tokens": 130000,
+   "generated": 152,
+   "plain_tok_s": 728.0,
+   "guesses_tok_s": 810.9,
+   "guessed_tokens_equal_plain": true,
+   "overflows": 0,
+   "first_step_unlike_wafer_hw_005": 62
+  }
+ },
+ "check_bias005": {
+  "what": "the same public tree with wafer-hw-005's own table (runs/wafer-hw-005/score_bias.json, sha256 3c2225b1607c8b7d.., room 4.8), on cer-anl-wse001-cs-sy01",
+  "tokens_as_wafer_hw_005": {
+   "a_code_lru": true,
+   "a_math_trains": true,
+   "b_16000": true,
+   "b_64000": true,
+   "c_130000": true
+  }
+ }
+}

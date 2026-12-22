@@ -4,28 +4,28 @@ DeepSeek's DeepSeek-V2-Lite-Chat (15.7 billion weights, 2.4 billion per token) r
 64 + 2 experts per layer, the embedding, the vocabulary head, the token loop, and a cache for 163,840 positions per conversation, the model's full context. The host starts a
 turn and reads the tokens; it is not in the loop.
 
-**State: verified, with open points.** The whole model runs on one CS-3, and its chat service passed its acceptance. The token gate does not pass without exception: 21 of 5,572
-judged tokens fail it. They come from the rounding of the experts' weights to 8 bits, not from the engine (below). Whether these 21 are accepted, or the experts get weights with a
+**State: verified, with open points.** The whole model runs on one CS-3, and its chat service passed its acceptance. The token gate does not pass without exception: 20 of 5,721
+judged tokens fail it. They come from the rounding of the experts' weights to 8 bits, not from the engine (below). Whether these 20 are accepted, or the experts get weights with a
 scale per cell, is not decided.
 
 ## Performance (measured on an ALCF CS-3)
 
-Run `wafer-hw-005`, program [`program.json`](program.json), one load, greedy decoding:
+Run `walk-5d19299` (this repository as released, cloned, built and compiled by its own guide), program [`program.json`](program.json), one load, greedy decoding:
 
 | | |
 |---|---|
 | Decode, short prompts | 1,768 to 1,800 tokens/s plainly; 1,897 to 2,435 with guesses from the conversation |
-| Decode after a 32,000 / 64,000 / 130,000-token prompt | 1,231 / 991 / 728 tokens/s plainly; 1,704 / 1,129 / 808 with guesses |
+| Decode after a 32,000 / 64,000 / 130,000-token prompt | 1,231 / 992 / 728 tokens/s plainly; 1,704 / 1,115 / 811 with guesses |
 | Reading a prompt | 6,424 to 6,954 tokens/s for short prompts, 5,640 over 32,000 tokens, 3,887 over 130,000 |
 | Context | 163,840 positions per conversation: per layer and position the normalised latent (512 values) and the rotated shared key (64), f16 |
 | Load | about 12 minutes after the queue (program about 8, weights about 4; `service-hw-001`) |
 | Compile | 21 minutes on the cluster, once (`wafer-hw-004`) |
 
 **Quality.** Judged token by token against an exact model (the published formulas, f32 everywhere, the checkpoint's weights) on the wafer's own answers. A step passes if the wafer's
-token is the exact model's first choice, or its second choice at most 0.5 logits below (a near-tie). Of 5,572 tokens (ten prompts up to 130,000 tokens and the 22 answers of the
-service's acceptance), 5,448 are the first choice, 103 near-ties, and **21 fail** (0.38 %); the answer after 130,000 tokens has 149 tokens with one failure.
+token is the exact model's first choice, or its second choice at most 0.5 logits below (a near-tie). Of 5,721 tokens (ten prompts up to 130,000 tokens and the 22 answers of the
+service's acceptance), 5,588 are the first choice, 113 near-ties, and **20 fail** (0.35 %); the answer after 130,000 tokens has 152 tokens with one failure.
 
-The cause is the 8-bit weights. Judged by the exact model *with the same 8-bit weights*, the nine prompts up to 64,000 tokens have 1 failure in 2,850 tokens instead of 13. The
+The cause is the 8-bit weights. Judged by the exact model *with the same 8-bit weights*, the nine prompts up to 64,000 tokens have no failure in 2,996 tokens instead of 12. The
 wafer's arithmetic adds almost nothing to the distance that the weights' rounding makes. Details: [results](docs/results.md#quality).
 
 ## How it works, in short
@@ -48,11 +48,11 @@ bin/csl-llm deepseek_v2_lite stop
 ```
 
 The server speaks OpenAI's chat completions (streaming included). A conversation stays on the wafer between turns. To check the measurements yourself (the tokens of
-`wafer-hw-005`, the service acceptance, the gate): [running on ALCF, section 5](docs/running-on-alcf.md#5-measure-it-yourself).
+`walk-5d19299`, the service acceptance, the gate): [running on ALCF, section 5](docs/running-on-alcf.md#5-measure-it-yourself).
 
 ## Known limits
 
-* The 21 failures of the gate above: the price of 8-bit weights with one scale per channel. A scale per cell would halve the distance to the exact model for about 10 % more weight
+* The 20 failures of the gate above: the price of 8-bit weights with one scale per channel. A scale per cell would halve the distance to the exact model for about 10 % more weight
   memory (experiment E1, [design](docs/design.md#3-numerics)); it is not built.
 * The model card gives a context of 32,000 tokens. The wafer reads up to 163,840, but the model's answers get weaker: the long test prompts hide three codes, and the model names
   them only in the 32,000-token answer. At 8,000 tokens, where every step of the answer is the exact model's first choice or a near-tie, it does not name them either.
@@ -67,7 +67,7 @@ The server speaks OpenAI's chat completions (streaming included). A conversation
 | `csl/` | the PE programs: cell, stream, mid, router, band, cache, softmax, lookup, fill |
 | `gen/` | generators of the layout (`wafer.py`, `region.py`, `pool.py`), packers of the weights (`pack.py`) |
 | `host/` | loading, turns (`device.py`); the weights in the wafer's layout (`packed.py`); the softmax biases (`score_bias.py`) |
-| `data/` | `score_bias.json`: a bias per layer and head that keeps the attention sums inside f32, measured on the wafer in `wafer-hw-005`; loaded with the model |
+| `data/` | `score_bias.json`: a bias per layer and head that keeps the attention sums inside f32, chosen from the score ranges measured on the wafer in `wafer-hw-005` (a quarter of the room below, three quarters above); loaded with the model |
 | `ref/` | `model.py` (torch: exact, official BF16 and the wafer's arithmetic), `reader.py` (the same layer by layer on a GPU), `region_engine.py`, `pool_engine.py` (numpy, bit for bit the PE programs) |
 | `serve/` | chat format, server, launchers `deepseek` (on the ALCF user node) and `deepseek-mac` |
 | `tests/` | simulator tests, CS-3 runs, the gate (`gate.py`), long prompts (`make_long.py`), service checks; [tests/README.md](tests/README.md) |

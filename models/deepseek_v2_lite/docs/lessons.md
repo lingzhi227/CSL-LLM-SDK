@@ -25,7 +25,7 @@ start). Each point is a fact with the rule that follows from it. Where nothing e
    (`host/score_bias.py`, `data/score_bias.json`); an exponent that leaves its window saturates instead of overflowing; and the band PEs count and record what they see (`stats[4]`,
    `seen`), which the run prints. The count had said 259 at 64,000 tokens, where the tokens were still right.
 5. **The 8-bit weights, not the arithmetic, decide the distance to the exact model.** Experiment E1 showed it before any kernel existed, and the gate confirmed it on the wafer's own
-   tokens: 13 failures against the checkpoint's weights, 1 against the same 8-bit weights ([results](results.md#quality)). Judge an engine against the exact model with its own weights
+   tokens: 12 failures against the checkpoint's weights, none against the same 8-bit weights ([results](results.md#quality)). Judge an engine against the exact model with its own weights
    as well; it separates the two causes at once.
 6. **A full-size run is the fastest way to calibrate.** Reading 130,000 tokens takes 35 s on the CS-3 and about 3.5 hours with the CPU reference.
 
@@ -69,3 +69,12 @@ start). Each point is a fact with the rule that follows from it. Where nothing e
 17. **Hours of CPU reference need a saved state and no private copy of the weights.** The weights are mapped read-only from the checkpoint's files (1.7 GB of private memory instead
     of 33; one mapping per file, since one per tensor runs out of file descriptors), the state is saved every 16,000 tokens under its final name only when complete, and a verdict is
     marked as done only by a job that ended with one.
+
+## Records
+
+18. **A record must come from the data files that ship** (walk of this repository, 22 December). `data/score_bias.json` was recomputed from the ranges measured in `wafer-hw-005`
+    with another rule (a quarter of the room below the measured range, three quarters above, for longer texts), while that run's tokens had been made with the biases of its own
+    calibration (about 10 higher). The bias cancels in exact arithmetic, but it moves the window in which a page's weights stay exact, so 4 of 10 prompts took another token (first at
+    step 33, 62, 119 and 295). Only the walk found it: a clean clone, built, packed, compiled and run as the guide says, compared token by token. The same tree with the run's own
+    biases gave that run's tokens exactly, on another CS-3. The record is now the walk (`evidence/walk-5d19299`), judged again. Rule: after any change of a data file the program
+    reads, the record is made again.

@@ -1,7 +1,7 @@
 {
- "run": "wafer-hw-005 and service-hw-001",
- "date": "2026-12-04",
- "what": "the wafer's greedy tokens judged with the exact model (f32, the checkpoint's weights; ref/reader.py on an Apple M4 GPU). tie: golden's runner-up, at most 0.5 logits below; 'below' = how far the wafer's token is below golden's first choice. service 6 is the same conversation as a_chinese_history (its 180 tokens and 2 fails are counted in both groups)",
+ "run": "walk-5d19299 and service-hw-001",
+ "date": "2026-12-22",
+ "what": "the wafer's greedy tokens judged with the exact model (f32, the checkpoint's weights; ref/reader.py on an Apple M4 GPU). tie: golden's runner-up, at most 0.5 logits below; 'below' = how far the wafer's token is below golden's first choice. service 6 is the same conversation as a_chinese_history (its 180 tokens and 2 fails are counted in both groups); the answers equal to wafer-hw-005 keep that run's verdicts, the four that differ (a_code_lru, b_16000, b_64000, c_130000) were judged on 22 December the same way (a_math_trains judged again as a control: same verdict)",
  "original_weights": {
   "prompts": {
    "a_chat_lisbon": {
@@ -43,9 +43,9 @@
    },
    "a_code_lru": {
     "tokens": 700,
-    "equal": 693,
-    "ties": 4,
-    "fails": 3,
+    "equal": 695,
+    "ties": 3,
+    "fails": 2,
     "failed_steps": [
      {
       "step": 113,
@@ -55,17 +55,10 @@
       "runner_up": true
      },
      {
-      "step": 295,
-      "wafer": 8677,
-      "golden": 16937,
-      "below": 1.234,
-      "runner_up": true
-     },
-     {
-      "step": 328,
-      "wafer": 391,
-      "golden": 595,
-      "below": 1.3177,
+      "step": 407,
+      "wafer": 291,
+      "golden": 1791,
+      "below": 0.6132,
       "runner_up": true
      }
     ]
@@ -100,17 +93,17 @@
     "failed_steps": []
    },
    "b_16000": {
-    "tokens": 279,
-    "equal": 273,
+    "tokens": 269,
+    "equal": 263,
     "ties": 5,
     "fails": 1,
     "failed_steps": [
      {
-      "step": 178,
-      "wafer": 8473,
-      "golden": 7629,
-      "below": 0.6482,
-      "runner_up": true
+      "step": 193,
+      "wafer": 254,
+      "golden": 6177,
+      "below": 0.2978,
+      "runner_up": false
      }
     ]
    },
@@ -144,30 +137,30 @@
     ]
    },
    "b_64000": {
-    "tokens": 200,
-    "equal": 189,
-    "ties": 9,
+    "tokens": 356,
+    "equal": 334,
+    "ties": 20,
     "fails": 2,
     "failed_steps": [
      {
-      "step": 33,
-      "wafer": 2590,
-      "golden": 3038,
-      "below": 1.1817,
+      "step": 284,
+      "wafer": 3850,
+      "golden": 6161,
+      "below": 0.9281,
       "runner_up": true
      },
      {
-      "step": 58,
-      "wafer": 13233,
-      "golden": 46439,
-      "below": 0.4063,
+      "step": 298,
+      "wafer": 47367,
+      "golden": 774,
+      "below": 0.9779,
       "runner_up": false
      }
     ]
    },
    "c_130000": {
-    "tokens": 149,
-    "equal": 142,
+    "tokens": 152,
+    "equal": 145,
     "ties": 6,
     "fails": 1,
     "failed_steps": [
@@ -182,10 +175,10 @@
    }
   },
   "prompts_total": {
-   "tokens": 2999,
-   "equal": 2921,
-   "ties": 64,
-   "fails": 14
+   "tokens": 3148,
+   "equal": 3061,
+   "ties": 74,
+   "fails": 13
   },
   "service": {
    "service 1": {
@@ -404,10 +397,10 @@
    "fails": 7
   },
   "total": {
-   "tokens": 5572,
-   "equal": 5448,
-   "ties": 103,
-   "fails": 21
+   "tokens": 5721,
+   "equal": 5588,
+   "ties": 113,
+   "fails": 20
   }
  },
  "int8c_weights": {
@@ -429,18 +422,10 @@
    },
    "a_code_lru": {
     "tokens": 700,
-    "equal": 699,
-    "ties": 0,
-    "fails": 1,
-    "failed_steps": [
-     {
-      "step": 328,
-      "wafer": 391,
-      "golden": 595,
-      "below": 0.7695,
-      "runner_up": true
-     }
-    ]
+    "equal": 695,
+    "ties": 5,
+    "fails": 0,
+    "failed_steps": []
    },
    "a_json_tool": {
     "tokens": 166,
@@ -464,9 +449,9 @@
     "failed_steps": []
    },
    "b_16000": {
-    "tokens": 279,
-    "equal": 279,
-    "ties": 0,
+    "tokens": 269,
+    "equal": 267,
+    "ties": 2,
     "fails": 0,
     "failed_steps": []
    },
@@ -478,31 +463,26 @@
     "failed_steps": []
    },
    "b_64000": {
-    "tokens": 200,
-    "equal": 197,
-    "ties": 3,
+    "tokens": 356,
+    "equal": 349,
+    "ties": 7,
     "fails": 0,
     "failed_steps": []
    }
   },
   "total": {
-   "tokens": 2850,
-   "equal": 2838,
-   "ties": 11,
-   "fails": 1
+   "tokens": 2996,
+   "equal": 2974,
+   "ties": 22,
+   "fails": 0
   },
   "same_prompts_original_weights": {
-   "tokens": 2850,
-   "equal": 2779,
-   "ties": 58,
-   "fails": 13
+   "tokens": 2996,
+   "equal": 2916,
+   "ties": 68,
+   "fails": 12
   },
-  "fails_with_both": [
-   [
-    "a_code_lru",
-    328
-   ]
-  ],
+  "fails_with_both": [],
   "fails_only_with_int8c": [],
   "fails_only_with_original": [
    [
@@ -523,7 +503,7 @@
    ],
    [
     "a_code_lru",
-    295
+    407
    ],
    [
     "a_math_trains",
@@ -531,7 +511,7 @@
    ],
    [
     "b_16000",
-    178
+    193
    ],
    [
     "b_32000",
@@ -547,11 +527,11 @@
    ],
    [
     "b_64000",
-    33
+    284
    ],
    [
     "b_64000",
-    58
+    298
    ]
   ]
  }

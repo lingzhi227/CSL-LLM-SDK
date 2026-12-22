@@ -137,13 +137,13 @@ R=$P/CSL-LLM-SDK; A=$(ls $R/artifacts/deepseek_v2_lite/cs_*.tar.gz); E=$R/models
 mkdir -p $P/runs/tokens && cd $P/runs/tokens
 ```
 
-**The tokens of `wafer-hw-005`.** The same ten prompts, read and decoded plainly and with guesses (about 15 minutes after the queue, the load included):
+**The recorded tokens** (`evidence/walk-5d19299`, made from this repository exactly as described here). The same ten prompts, read and decoded plainly and with guesses (about 15 minutes after the queue, the load included):
 
 ```sh
 $P/venv-sdk/bin/python $R/models/deepseek_v2_lite/tests/run_wafer.py --dir $R/hw/deepseek_v2_lite --packed $P/deepseek-packed \
-    --prompts $E/wafer-hw-005/tokens.json --new 700 --out tokens.json --mode hw --artifact $A > run.log 2>&1
+    --prompts $E/walk-5d19299/tokens.json --new 700 --out tokens.json --mode hw --artifact $A > run.log 2>&1
 python3 -c 'import json, sys; a, b = (json.load(open(f)) for f in sys.argv[1:]); print([k for k in b if (a[k]["plain"]["generated"], a[k]["guesses"]["generated"]) != (b[k]["plain"]["generated"], b[k]["guesses"]["generated"])] or "all tokens equal")' \
-    tokens.json $E/wafer-hw-005/tokens.json
+    tokens.json $E/walk-5d19299/tokens.json
 (cd $R && python3 -m framework.accept.check $P/runs/tokens/tokens.json --tokenizer $P/DeepSeek-V2-Lite-Chat/tokenizer.json --context 130000)
 ```
 
@@ -153,7 +153,7 @@ The wafer is deterministic: the tokens must be those of the record. The speeds v
 
 ```sh
 mkdir -p $P/runs/service && cd $P/runs/service
-python3 $R/models/deepseek_v2_lite/tests/user_text.py --model $P/DeepSeek-V2-Lite-Chat --tokens $E/wafer-hw-005/tokens.json > user_32000.txt
+python3 $R/models/deepseek_v2_lite/tests/user_text.py --model $P/DeepSeek-V2-Lite-Chat --tokens $E/walk-5d19299/tokens.json > user_32000.txt
 $P/venv-sdk/bin/python $R/models/deepseek_v2_lite/tests/accept_on_cs3.py --model $P/DeepSeek-V2-Lite-Chat --packed $P/deepseek-packed --text user_32000.txt \
     --artifact $A --out accept > accept.log 2>&1                      # ends with "26 checks, 0 wrong"; the server is stopped whatever happens
 ```
