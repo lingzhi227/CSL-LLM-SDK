@@ -10,7 +10,7 @@ A second part, [disaggregated decoding](#disaggregated-decoding), measures what 
 |---|---|---|---|---|---|---|---|
 | [GPT-OSS-20B](models/gptoss20b/README.md) | mixture of experts (32, 4 per token), window and full attention | MXFP4 and BF16, unchanged, 14 GB | 131,072 | 2,199–3,192 (2,053–2,077 plain) | 1,632 | dedicated only, no speed published | verified |
 | [Qwen3.8-27B](models/qwen38/README.md) | dense, Gated DeltaNet and full attention, drafting layer (MTP) | FP8, unchanged, 29 GB; FP8 KV cache | 44,352 | 810–1,227 with MTP | 568 at 40,000–44,352 (its limit) | **about 1,850**, up to 128K | verified |
-| [Gemma 4 26B-A4B](models/gemma4/README.md) | mixture of experts (128, 8 per token) and a dense MLP, window and full attention | Google's 4-bit QAT checkpoint, exact as 4-bit codes and steps, 15 GB | 131,508 | 1,546–2,388 (1,390 plain) | 1,117 (830 plain) | not offered | verified, 2 open points |
+| [Gemma 4 26B-A4B](models/gemma4/README.md) | mixture of experts (128, 8 per token) and a dense MLP, window and full attention | Google's 4-bit QAT checkpoint, exact as 4-bit codes and steps, 15 GB | 131,508 | 1,546–2,388 (1,390 plain) | 1,117 (830 plain) | not offered | verified, 1 failed token |
 | [DeepSeek-V2-Lite-Chat](models/deepseek_v2_lite/README.md) | mixture of experts (64 + 2, 6 per token), multi-head latent attention | experts int8 with a scale per channel, the rest f16, from the BF16 checkpoint | 163,840 | 1,897–2,435 (1,768–1,800 plain) | 808 (728 plain) | not offered | verified, open point |
 | [Muse Glimmer 30B](models/muse/README.md) | dense, window and full attention, with Meta's DFlash drafter on the same wafer | Meta's 4-bit GGUF (Q4_K, Q5_K, Q6_K), unchanged, 19.7 + 1.6 GB | 131,072 | 1,150–1,946, mean 1,554 (687 plain) | 1,284 (459 plain) | not offered | verified, open point |
 | [Inkling 2 Mini](models/inkling2_mini/README.md) | mixture of experts (128, 8 per token), layers 6 to 17 run three times | NVFP4 and MXFP8 experts, BF16 exact as f16, unchanged, 19.6 GB | 1,024 | 864–997 (751 plain) | – | not offered | verified at 1,024 positions, open point |
@@ -23,7 +23,8 @@ token. Every model serves an OpenAI-compatible API with the conversation kept on
 **Verified** means: the whole model runs on one CS-3, and a token gate judged the wafer's own tokens against an exact reference (the published formulas in f32 with
 the checkpoint's weights). At every step the wafer's token must be the reference's first choice, or its second choice at most 0.5 logits below. The open points:
 
-* **Gemma 4:** the answer after a 130,000-token prompt exchanges two room names, and the reference has not finished judging that text; one failed token in 5,289.
+* **Gemma 4:** one failed token in 5,512, 0.532 logits below the reference's choice; it comes from the rounding the wafer was designed with. The answer after a 130,000-token
+  prompt exchanges two room names, and so does the reference.
 * **DeepSeek-V2-Lite:** 21 of 5,572 tokens fail the gate. The cause is the 8-bit weights, not the engine: against the reference with the same 8-bit weights, 1 of 2,850 fails.
   Whether to accept them or to build weights with a scale per cell is open.
 * **Muse:** the chat service's acceptance on the CS-3 ran with an earlier build; on the final build it passed 86 checks on an emulated wafer, not yet on the CS-3.

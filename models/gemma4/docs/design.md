@@ -140,7 +140,7 @@ hand-offs' routes at run time, which needs code in the cells, and there is no ro
 
 ## 9. Results
 
-Speed, the gate and the open points: [results](results.md), from the run records in `evidence/`.
+Speed and the gate: [results](results.md), from the run records in `evidence/`.
 
 ## 10. How correctness is checked
 

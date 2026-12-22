@@ -1,0 +1,52 @@
+{
+ "total": {
+  "golden": {
+   "equal": 220,
+   "near_ties": 0,
+   "failures": 0
+  },
+  "engine": {
+   "equal": 219,
+   "near_ties": 1,
+   "failures": 0
+  },
+  "double": {
+   "equal": 220,
+   "near_ties": 0,
+   "failures": 0
+  }
+ },
+ "texts": [
+  {
+   "text": "long_130000",
+   "prompt": 130000,
+   "tokens": 220,
+   "golden": {
+    "equal": 220,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 698
+   },
+   "engine": {
+    "equal": 219,
+    "near_ties": 1,
+    "failures": 0,
+    "near_gaps": [
+     0.267
+    ],
+    "failed": [],
+    "seconds": 720
+   },
+   "double": {
+    "equal": 220,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 637
+   }
+  }
+ ]
+}

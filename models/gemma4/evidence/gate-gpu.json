@@ -1,0 +1,53 @@
+{
+ "total": {
+  "golden": {
+   "tokens": 5512,
+   "equal": 5504,
+   "near_ties": 8,
+   "failures": 0
+  },
+  "engine": {
+   "tokens": 5512,
+   "equal": 5506,
+   "near_ties": 6,
+   "failures": 0
+  },
+  "double": {
+   "tokens": 485,
+   "equal": 484,
+   "near_ties": 0,
+   "failures": 1
+  }
+ },
+ "texts": [
+  {"text": "json_tool", "prompt": 42, "tokens": 153, "golden": {"equal": 153, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 153, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "chinese_history", "prompt": 33, "tokens": 344, "golden": {"equal": 344, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 344, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "chat_lisbon", "prompt": 31, "tokens": 400, "golden": {"equal": 398, "near_ties": 2, "failures": 0, "near_gaps": [0.081, 0.0], "failed": []}, "engine": {"equal": 399, "near_ties": 1, "failures": 0, "near_gaps": [0.08], "failed": []}},
+  {"text": "code_lru", "prompt": 37, "tokens": 400, "golden": {"equal": 400, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 400, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "math_trains", "prompt": 89, "tokens": 400, "golden": {"equal": 399, "near_ties": 1, "failures": 0, "near_gaps": [0.046], "failed": []}, "engine": {"equal": 399, "near_ties": 1, "failures": 0, "near_gaps": [0.21], "failed": []}},
+  {"text": "long_8000", "prompt": 8000, "tokens": 166, "golden": {"equal": 165, "near_ties": 1, "failures": 0, "near_gaps": [0.266], "failed": []}, "engine": {"equal": 166, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "long_32000", "prompt": 32000, "tokens": 171, "golden": {"equal": 169, "near_ties": 2, "failures": 0, "near_gaps": [0.365, 0.067], "failed": []}, "engine": {"equal": 170, "near_ties": 1, "failures": 0, "near_gaps": [0.123], "failed": []}},
+  {"text": "chat_turn0", "prompt": 35, "tokens": 57, "golden": {"equal": 57, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 57, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "chat_turn1", "prompt": 110, "tokens": 360, "golden": {"equal": 360, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 360, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "chat_turn2", "prompt": 234, "tokens": 46, "golden": {"equal": 46, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 46, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "chat_turn3", "prompt": 302, "tokens": 399, "golden": {"equal": 399, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 399, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "chat_turn4", "prompt": 353, "tokens": 21, "golden": {"equal": 21, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 21, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "request00", "prompt": 37, "tokens": 59, "golden": {"equal": 59, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 59, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "request01", "prompt": 112, "tokens": 86, "golden": {"equal": 85, "near_ties": 1, "failures": 0, "near_gaps": [0.181], "failed": []}, "engine": {"equal": 86, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "request02", "prompt": 221, "tokens": 48, "golden": {"equal": 48, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 48, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "request03", "prompt": 292, "tokens": 33, "golden": {"equal": 33, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 33, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "request04", "prompt": 343, "tokens": 23, "golden": {"equal": 23, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 23, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "request05", "prompt": 47, "tokens": 468, "golden": {"equal": 468, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 468, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "request06", "prompt": 184, "tokens": 275, "golden": {"equal": 275, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 275, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "request07", "prompt": 302, "tokens": 948, "golden": {"equal": 948, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 948, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "request08", "prompt": 28540, "tokens": 64, "golden": {"equal": 64, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 64, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "request09", "prompt": 28631, "tokens": 3, "golden": {"equal": 3, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 3, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "request11", "prompt": 69, "tokens": 16, "golden": {"equal": 16, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 16, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "request12", "prompt": 107, "tokens": 18, "golden": {"equal": 18, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 18, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "request13", "prompt": 22, "tokens": 65, "golden": {"equal": 65, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 64, "near_ties": 1, "failures": 0, "near_gaps": [0.012], "failed": []}},
+  {"text": "request14", "prompt": 29, "tokens": 4, "golden": {"equal": 4, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 4, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "long_64000", "prompt": 64000, "tokens": 186, "golden": {"equal": 186, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 186, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "double": {"equal": 186, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}},
+  {"text": "request10", "prompt": 28659, "tokens": 79, "golden": {"equal": 78, "near_ties": 1, "failures": 0, "near_gaps": [0.5], "failed": []}, "engine": {"equal": 78, "near_ties": 1, "failures": 0, "near_gaps": [0.391], "failed": []}, "double": {"equal": 78, "near_ties": 0, "failures": 1, "near_gaps": [], "failed": [{"at": 71, "token": 12725, "exact": 506, "gap": 0.532, "rank": 1}]}},
+  {"text": "long_130000", "prompt": 130000, "tokens": 220, "golden": {"equal": 220, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}, "engine": {"equal": 219, "near_ties": 1, "failures": 0, "near_gaps": [0.267], "failed": []}, "double": {"equal": 220, "near_ties": 0, "failures": 0, "near_gaps": [], "failed": []}}
+ ]
+}

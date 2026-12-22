@@ -5,7 +5,8 @@ loop, and a KV cache for 131,508 positions. The host writes a prompt and reads t
 (`google/gemma-4-26B-A4B-it-qat-q4_0-unquantized`), taken exactly: every weight of that checkpoint is a 4-bit integer times a step, and the wafer holds the integers and the steps.
 Hidden vectors and sums are f32, the KV cache is f16.
 
-**State: verified, with two open points** (both below): the whole model runs, its chat service was accepted on the CS-3, and its tokens were judged against an exact model.
+**State: verified, with one failed token** (below): the whole model runs, its chat service was accepted on the CS-3, and all its recorded tokens were judged against an exact model. The
+program was built again from a clone of this repository and gave the same tokens on the CS-3 ([evidence](evidence/README.md)).
 
 ## Performance (measured on an ALCF CS-3, run `wafer-hw-004`)
 
@@ -35,16 +36,14 @@ the tokens are the same.
 `tests/gate.py`: an exact model (the published formulas, f32 everywhere, the checkpoint's weights) reads the prompt and the wafer's own tokens. At every step the wafer's token must be the
 exact model's first choice, or its second choice at most 0.5 logits below (a near-tie).
 
-**5,289 tokens judged: 5,280 equal, 8 near-ties, 1 failure.** By text, and the two open points: [results](docs/results.md#quality).
+**5,512 tokens judged: 5,503 equal, 8 near-ties, 1 failure.** By text: [results](docs/results.md#quality).
 
-## Open points
+**The failed token.** In the chat service's acceptance, the answer to `request10` (a question about a text of 28,659 tokens), token 71: the wafer wrote " controlled", the exact model's first
+choice is " the", and " controlled" is its second choice, 0.535 logits below (0.532 in f64; the limit is 0.5). It comes from the rounding the wafer was designed with, not from a fault: the
+wafer's hidden vectors around this token are as far from the exact model as the planned arithmetic is ([results](docs/results.md#the-failed-token)).
 
-1. **The answer after a 130,000-token prompt exchanges two room names.** The prompt hides three access codes, each with a room; the answer names all three codes, but gives the
-   Observatory the Archive room's code and the other way round. The exact model has not finished judging that text, so it is not known whether the model itself gives the same answer.
-   The answers after 8,000, 32,000 and 64,000 tokens are right, and those after 8,000 to 64,000 tokens pass the gate.
-2. **One token fails the gate.** In the chat service's acceptance, the answer to `request10` (a question about a text of 28,659 tokens), token 71: the wafer wrote " controlled", the exact
-   model's first choice is " the", and " controlled" is its second choice, 0.535 logits below (the limit is 0.5). Whether the rounding the wafer was designed with explains it has
-   not been checked.
+**A mistake of the model.** After a 130,000-token prompt with three hidden access codes, the answer names all three codes but exchanges two of the rooms. The exact model chooses the same token
+at all 220 positions of this answer. After 8,000, 32,000 and 64,000 tokens the answers are right.
 
 ## How it works, in short
 
@@ -68,7 +67,6 @@ The server speaks OpenAI's chat completions: streaming, function calls, thinking
 
 ## Known limits
 
-* The two open points above.
 * Greedy decoding only, one conversation at a time, text only (the model also takes images).
 * 131,508 positions; the model is made for 262,144. The KV cache of the full-attention layers is the limit.
 * Loading takes about 28 minutes after the queue, most of it for about 22,000 program images, 18,601 of them cells ([why](docs/design.md#7-hand-offs)).

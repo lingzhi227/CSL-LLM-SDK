@@ -3,9 +3,8 @@
 Measured on an ALCF CS-3. Speeds are the wafer's own: the PE that drives the token loop stamps every token with its cycle counter (749 MHz). Decode is the rate from the first to the last
 generated token. Greedy decoding. The records are in [`evidence/`](../evidence/README.md).
 
-**State: verified, with two open points.** The whole model runs on one CS-3, its chat service was accepted there, and 5,289 of its tokens were judged against an exact model with one
-failure. Not settled: the answer after a 130,000-token prompt exchanges two room names, and the exact model has not finished judging that text; and the one failed token. Both are
-described under [Quality](#quality).
+**State: verified, with one failed token.** The whole model runs on one CS-3, its chat service was accepted there, and all 5,512 tokens on record were judged against an exact model, with one
+failure, which comes from the planned rounding ([below](#the-failed-token)).
 
 ## Speed
 
@@ -47,14 +46,19 @@ exact model's first choice, or its second choice at most 0.5 logits below (a nea
 | `wafer-hw-004`: answer after 8,000 tokens | 166 | 165 | 1 | 0 | `wafer-hw-004/gate-8000.json` |
 | `wafer-hw-004`: answer after 32,000 tokens | 171 | 169 | 2 | 0 | `wafer-hw-004/gate-32000.json` |
 | `wafer-hw-004`: answer after 64,000 tokens | 186 | 185 | 1 | 0 | `wafer-hw-004/gate-64000.json` |
-| `wafer-hw-004`: answer after 130,000 tokens | 220 | **not judged** | | | |
+| `wafer-hw-004`: answer after 130,000 tokens | 220 | 220 | 0 | 0 | `wafer-hw-004/gate-130000.json` |
 | chat service: 12 requests (conversations, a function call) | 2,043 | 2,042 | 1 | 0 | `service-acceptance/gate-short.json` |
-| chat service: 2 answers about a text of 28,540 tokens | 143 | 142 | 0 | **1** | `service-acceptance/gate-long.json` |
-| **all judged** | **5,289** | **5,280** | **8** | **1** | |
+| chat service: 3 answers about a text of 28,540 tokens | 146 | 145 | 0 | **1** | `service-acceptance/gate-long.json`, `gate-gpu.json` |
+| **all** | **5,512** | **5,503** | **8** | **1** | |
 
-The near-ties are 0.0 to 0.27 logits apart. Of the service's 15 requests, one was not judged: the three-token answer "Archive room" to a question about the same text.
+The near-ties are 0.0 to 0.27 logits apart.
 
-### Open point 1: the answer after 130,000 tokens
+All tokens were judged a second time on a GPU (NVIDIA A100, 2026-12-22, `gate-gpu.json`): by the exact model in f32, by the arithmetic planned for the wafer, and the long answers also in f64.
+The verdicts are the same except in two places where the exact model's own f32 rounding decides: the near-tie after 64,000 tokens (0.054 on the CPU) is equal on the GPU, and the failed token
+is 0.500 below there and would pass as a near-tie. In f64 it is 0.532 below, so it is counted as a failure. Against the planned arithmetic the wafer's tokens are 5,506 equal, 6 near-ties,
+no failure.
+
+### The answer after 130,000 tokens
 
 The long prompts are real text (the Python language reference and standard-library sources) with three notes hidden at 10 %, 50 % and 90 % of it: a room and its access code each
 (North laboratory 7319-KESTREL, Archive room 2846-JUNIPER, Observatory 9053-MARLIN). The question asks for the codes and a summary of one section.
@@ -67,17 +71,20 @@ After 8,000, 32,000 and 64,000 tokens the answers name all three rooms with thei
 *   Archive room: 9053-MARLIN
 ```
 
-The exact model has not read this text to its end, so it is not known whether the model makes the same exchange. If it does, the answer is the model's; if not, something in the wafer's long
-contexts is wrong. Until then this answer counts as not verified. What is known: all three codes are found, the output does not repeat itself, decoding with and without guesses gives the
-same 220 tokens, and the same program passes the gate after 64,000 tokens. (The run does not count values that leave their number range, so that check is missing.)
+The model itself makes this exchange. The exact model reads the text to its end and chooses the wafer's token at all 220 positions, in f32 and in f64. One token decides
+the exchange, the first digit after "Observatory:": the model prefers 2 to the right 9 by 1.8 logits (1.7 in f64). (The run does not count values that leave their number range.)
 
-### Open point 2: the failed token
+### The failed token
 
 In the service's acceptance, the answer to `request10` ("Summarise in two sentences what the text says about the `with` statement.", after the text of 28,540 tokens and one more
 question), at token 71 (counted from 0). The wafer wrote "allowing for controlled resource management"; the exact model would have gone on with "allowing for the". The wafer's token
 (12725, " controlled") is the exact model's second choice, 0.535 logits below its first (506, " the"), just outside the 0.5 of a near-tie. So the run does not pass the gate without
-exception. Whether the arithmetic the wafer was designed with (the chain `engine` of `ref/model.py`) chooses " controlled" as well has not been checked; if it does, the difference is the
-planned rounding.
+exception.
+
+It is rounding, not a fault. The wafer's hidden vectors were read out after every region at 19 positions of this answer and compared with the exact model in f64
+(`service-acceptance/probe-request10.json`). The wafer is as far away as the arithmetic planned for it: 0.0012 and 0.0011 (relative distance, median) after the first region, 0.016 and 0.015
+after the last. At this token the lead of " the" is 0.532 logits in f64, 0.32 with the planned arithmetic and -0.01 with the wafer's vector. At other positions of the answer the lead moves
+as much or more (0.05 to 0.66, 4.15 to 2.73) without changing the token. The wafer chooses the same token again when it reads the text instead of writing it.
 
 ### The wafer's arithmetic
 
