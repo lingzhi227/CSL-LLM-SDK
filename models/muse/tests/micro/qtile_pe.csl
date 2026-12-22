@@ -1,0 +1,28 @@
+// one tile of csl/qtile.csl on data from the host, with the cycles of every step
+param memcpy_params;
+param SUM16: bool;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const q = @import_module("../../csl/qtile.csl", .{ .NT = 1024, .SUM16 = SUM16 });
+var w: [768]u16 align(4) = @zeros([768]u16);
+var xs: [34]f16 align(8) = @zeros([34]f16);          // x', then the mean
+var cfg = @zeros([4]u32);                            // inputs, outputs, bits, words before the steps
+var out: [32]f32 align(16) = @zeros([32]f32);
+var tm = @zeros([6]u32);
+var w_ptr: [*]u16 = &w; var xs_ptr: [*]f16 = &xs; var cfg_ptr: [*]u32 = &cfg; var tile_ptr: [*]u16 = &q.tile; var out_ptr: [*]f32 = &out; var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  const ni = @as(u16, cfg[0]); const no = @as(u16, cfg[1]); const b = @as(u16, cfg[2]);
+  tm[0] = now();
+  q.decode(&q.tile, &w, ni * no, b);
+  tm[1] = now();
+  q.sums(&out, &q.tile, q.at(&w, @as(u16, cfg[3])), no, &xs, ni, b); q.mins(&out, q.at(&w, @as(u16, cfg[3])), no, b, xs[32]);
+  tm[2] = now();
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(w_ptr, "w"); @export_symbol(xs_ptr, "xs"); @export_symbol(cfg_ptr, "cfg"); @export_symbol(tile_ptr, "tile"); @export_symbol(out_ptr, "out"); @export_symbol(tm_ptr, "tm");
+  @export_symbol(f_init); @export_symbol(f_run);
+}

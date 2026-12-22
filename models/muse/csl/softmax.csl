@@ -1,0 +1,181 @@
+// softmax.csl — softmax PE of a page: one per page, in the middle of its column (docs/design.md section 7). The arithmetic is csl/weights.csl, who does what at a position csl/fill.csl.
+//
+// Per step, driven by what the page's cache PEs send on the page reduce (this PE is the root of its two arms):
+//   1. the header, the sum over the slices: [squares of the 16 queries | of the new key | position | positions to go back | 0]. It comes while the scores are computed: the norm factors are ready before them.
+//      The PE counts positions itself, as the cache PEs do; the header's position is only compared. Page rows that do not take part get a header too.
+//   2. per chunk of slots (csl/chunks.csl), one after the other while the cache PEs compute the next one's scores:  the scores -> weights [ks | p | r of the new key], sent to the cache PEs;  l += the sum of the weights
+//   3. row reduce of l (16 f32, the sum over the slots of 2^y) over the pages of the page row; the root column chains the page rows' sums to the band
+//
+// Host symbols: ctl, conf, f_init as csl/cache.csl.  stats: last step that did something: 0 header in, 1 last scores in, 2 last weights issued, 3 l issued;  since the start: 4 headers with another position than this PE's.
+//   seen (f16): per head the largest and the smallest k of a chunk so far (the smallest negated), since the host last cleared it: how far the scores go.
+// Completion: l has left and all weights have; then the next step's header is armed; after the last step (a pass) the pass is counted.
+param memcpy_params;
+param LOOP: bool;                   // the passes are not tied to launches (closed token loop)
+param STAMPS: bool;                 // time stamps in `stats` (about 25 cycles each)
+param NH: u16;
+param MC: u16;                      // most chunks of a page
+param wt_par;                       // csl/weights.csl: .E2 .CY .RK .KB .poly
+param fl_par;                       // csl/fill.csl parameters
+param s_rd; param s_rd_res;         // page reduce (root, two arms, no part of its own)
+param p_mc; param p_mc_res;         // weights (root)
+param l_rd; param l_rd_res;         // row reduce of l
+param ch; param ch_res;             // root-column chain (as csl/cache.csl)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const srd = @import_module("lib/reduce_stream.csl", .{ .cfg = s_rd, .res = s_rd_res });
+const pmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = p_mc, .res = p_mc_res });
+const lrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = l_rd, .res = l_rd_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const fl = @import_module("fill.csl", fl_par);
+const chunks = @import_module("chunks.csl");
+const wt = @import_module("weights.csl", .{ .NH = NH, .CM = chunks.CM, .E2 = wt_par.E2, .CY = wt_par.CY, .RK = wt_par.RK, .KB = wt_par.KB, .poly = wt_par.poly });
+
+const N: u16 = NH * chunks.CM;                       // scores of a chunk
+const HW: u16 = NH + 4;                              // words of the header
+const PW: u16 = NH / 2 + N / 2 + 4;                  // words kept for a chunk's weights (a multiple of 4)
+
+var ctl = @zeros([2]u32);
+var dbg = @zeros([NH]f32);                           // l of the last step that did something
+var stats = @zeros([8]u32);
+var seen: [2 * NH]f16 align(16) = @constants([2 * NH]f16, @as(f16, -1000.0));
+var ctl_ptr: [*]u32 = &ctl; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats; var conf_ptr: [*]u16 = &fl.conf; var seen_ptr: [*]f16 = &seen;
+
+var packet: [MC * PW]u32 align(16) = @zeros([MC * PW]u32);
+
+var step: u16 = 0;
+var in_hdr: bool = true;                             // the reduce under way is the header's
+var on: bool = false; var more: bool = false; var new: u16 = 0xFFFF; var hide: u16 = 0xFFFF;
+var n: u16 = 0; var cl: u16 = 0; var nc: u16 = 0; var rest: u16 = 0;       // slots, chunk length, chunks, slots of the last one
+var here: f32 = 0.0;                                 // this PE's position, as the header has it
+var c: u16 = 0; var sent: u16 = 0;                   // chunks: in, weights sent
+var sending: bool = false; var l_out: bool = false;
+
+var t_words = @zeros([2]u32);
+noinline fn now() u32 {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+  return t_words[0];
+}
+fn stamp(comptime i: u16) void { if (STAMPS) { stats[i] = now(); } }
+
+fn slots_in(i: u16) u16 { return if (i + 1 < nc) cl else rest; }
+noinline fn setup() void {
+  const k = (fl.mask() >> step) & 1;
+  on = fl.on[k]; more = fl.more[k]; new = fl.new[k]; hide = fl.hide[k]; n = fl.n[k];
+  nc = chunks.count(n);
+  if (nc > 0) { cl = chunks.len(n); rest = n - (nc - 1) * cl; wt.ready(false, slots_in(0), &packet); }
+}
+noinline fn start_step() void {
+  in_hdr = true; c = 0; sent = 0; sending = false; l_out = false;
+  setup();
+  srd.start_n(&wt.hdr, HW);
+}
+fn arm(i: u16) void { srd.start_n(if ((i & 1) == 1) &wt.y1 else &wt.y0, NH * slots_in(i)); }
+
+noinline fn other_position() void {                  // positions to go back, or not the one this PE counts
+  const back = @as(u16, wt.hdr[NH + 2]);
+  if (back > 0) { fl.back(back); fl.plan(); setup(); }
+  if (@as(u32, wt.hdr[NH + 1]) != fl.t) { stats[4] += 1; }
+}
+fn header_in() void {
+  in_hdr = false;
+  stamp(0);
+  if (step == 0) { if (wt.hdr[NH + 2] != 0.0 or wt.hdr[NH + 1] != here) { other_position(); } }
+  if (!on) { step_done(); return; }
+  if (n == 0) { @fmovs(wt.l_all, 0.0); lrd.start(&wt.l); return; }
+  arm(0);
+  wt.factors();
+  wt.spread(slots_in(0));
+}
+
+task reduced() void {
+  if (in_hdr) { header_in(); return; }
+  const i = c;
+  c += 1;
+  stamp(1);
+  if (c < nc) { arm(c); }                            // before the work on chunk i, which then overlaps the next one's scores
+  const last = c == nc;
+  const m = slots_in(i);
+  const pk = @ptrcast([*]u32, &packet[i * PW]);
+  if (i > 0) { wt.ready((i & 1) == 1, m, pk); }
+  wt.weigh((i & 1) == 1, m, if (last and new != fl.NONE) new - i * cl else fl.NONE, hide, pk);         // (a window layer's page has one chunk)
+  stamp(2);
+  send_weights();
+  wt.sum_up(i == 0, m, pk);
+  if (last) { stamp(3); lrd.start(&wt.l); }
+  const hi = @get_dsd(mem1d_dsd, .{ .tensor_access = |x|{NH} -> seen[x] });
+  const lo = @get_dsd(mem1d_dsd, .{ .tensor_access = |x|{NH} -> seen[@as(i16, NH) + x] });
+  const k = wt.kb_all;                               // k - 15
+  @faddh(k, k, @as(f16, 15.0)); @fmaxh(hi, hi, k);
+  @fnegh(k, k); @fmaxh(lo, lo, k);
+}
+
+// The packets leave one after the other, in the order of the chunks; l leaves when it is complete.
+fn send_weights() void {                             // chunks 0 .. c - 1 are ready
+  if (sending or sent >= c) { return; }
+  sending = true;
+  pmc.send_n(@ptrcast([*]u32, &packet[sent * PW]), NH / 2 + slots_in(sent) * NH / 2 + 1);
+}
+task weights_out() void { sending = false; sent += 1; send_weights(); end_step(); }
+
+const ut_ch = @get_ut_id(if (ch.on) ch_res.ut else 2);
+const iq_ch = @get_input_queue(if (ch.on) ch_res.iq else 2);
+const oq_ch = @get_output_queue(if (ch.on) ch_res.oq else 2);
+const t_ch = @get_local_task_id(if (ch.on) ch_res.done else l_rd_res.done);
+task l_done() void {
+  const l = wt.l_all;
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> dbg[i] }), l);
+  if (!ch.on) { l_out = true; end_step(); return; }
+  const out = @get_dsd(fabout_dsd, .{ .extent = NH, .output_queue = oq_ch });
+  if (more) {
+    @fadds(out, l, @get_dsd(fabin_dsd, .{ .extent = NH, .input_queue = iq_ch }), .{ .async = true, .ut_id = ut_ch, .activate = t_ch });
+  } else {
+    @fmovs(out, l, .{ .async = true, .ut_id = ut_ch, .activate = t_ch });
+  }
+}
+task chain_out() void { l_out = true; end_step(); }
+
+fn end_step() void { if (l_out and sent == nc) { step_done(); } }
+fn step_done() void {
+  step += 1;
+  if (step < fl.nl()) { start_step(); return; }
+  step = 0;
+  fl.next();
+  fl.plan();
+  start_step();
+  here = @as(f32, fl.t);
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (op == 0) { fl.page(ctl[1]); fl.set(ctl[0]); }
+  if (op == 1) { fl.set(0); }
+  if (op == 2) { fl.save(); }
+  if (op == 3) { fl.load(); }
+  fl.plan();
+  here = @as(f32, fl.t);
+  if (!armed) { armed = true; wt.init(); start_step(); } else { setup(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @comptime_assert(NH % 2 == 0);                     // (csl/cache.csl)
+  @bind_local_task(reduced, @get_local_task_id(s_rd_res.done));
+  @bind_local_task(weights_out, @get_local_task_id(p_mc_res.done));
+  @bind_local_task(l_done, @get_local_task_id(l_rd_res.done));
+  if (ch.on) {
+    @bind_local_task(chain_out, t_ch);
+    @initialize_queue(iq_ch, .{ .color = @get_color(ch.c_in) });
+    @initialize_queue(oq_ch, .{ .color = @get_color(ch.c_out) });
+  }
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(conf_ptr, "conf");
+  @export_symbol(seen_ptr, "seen");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

@@ -1,0 +1,90 @@
+// wweights.csl: scores of a page -> softmax weights, for two query heads and S slots. No fabric, no tasks. Module of csl/wsoftmax.csl; tests/micro/wweights_pe.csl runs it on one PE.
+//
+//   y[h][j] = (T[h][j] fq[h]) FK[j], the exponent of two of exp(score); slots that may not be seen: -1000;  at least -(KB - PS) = -50 (2^-50 is nothing beside the largest of the visible)
+//   e[h][j] = 2^y: 2^n (n = y rounded to even) times a degree-3 polynomial of the rest (1.0e-4 relative)
+//   l[h] = sum over j of e, by halving;  k[h] = its exponent;  l leaves times 2^KB
+//   w[h][j] = e FV[j] 2^(PS - k[h]) as f16, and k' = k - PS + KB, shifted to the exponent field of an f32: the cache PEs add it to the exponents of their sums (k' >= 0: a sum of zero stays
+//   next to zero)
+// The scores of this model are bounded (|y| <= 46.3): e and l are far from the limits of f32, so no maximum has to be taken out first; the exponent of l does what it did.
+// Two f32 operands of one instruction lie 4 words apart (mod 8): one product per cycle instead of one in two.
+// FK and FV are never 0.
+param S: u16;
+param PS: u16;
+param KB: u16;
+param poly;                          // coefficients of 2^f, |f| <= 1/2
+
+const N: u16 = 2 * S;
+const S_I: i16 = @as(i16, S);
+var T: [N]f32 align(16) = @zeros([N]f32);            // scores [h][j]
+var y_: [N + 2]f32 align(16) = @zeros([N + 2]f32);   // y = y_[2 ..]
+var e: [N]f32 align(16) = @zeros([N]f32);
+var w: [N]f32 align(16) = @zeros([N]f32);            // the fold
+var n16: [N]i16 align(16) = @zeros([N]i16);
+var l = @zeros([2]f32);
+var packet: [1 + S]u32 align(8) = @zeros([1 + S]u32);          // [k' 2 x u16 | w f16 [h][j]]
+fn v(comptime a: anytype) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> a[i] }); }
+const y = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> y_[2 + i] });
+
+const r_d = @get_dsr(dsr_dest, 4); const r_a = @get_dsr(dsr_src0, 4); const r_b = @get_dsr(dsr_src1, 4);
+const r_xb = @get_xdsr(9);
+const r_xd = @get_xdsr(10); const r_xa = @get_xdsr(11);
+fn rows(p: [*]f32) void {                            // r_b = p[j] for both heads
+  @load_to_dsr_xdsr_sr(r_b, r_xb, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |h, j|{2, S} -> T[j] }));
+  @set_dsr_base_addr(r_b, p);
+}
+fn hide(j: u16, n: u16) void {
+  if (n == 0) { return; }
+  const d = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &y_[2 + j]), .extent = n });
+  @fmovs(d, -1000.0);
+  @fmovs(@increment_dsd_offset(d, S_I, f32), -1000.0);
+}
+fn half(comptime n: u16) void {                      // w[h][0 .. n / 2) += w[h][n - n / 2 .. n)
+  const h = n / 2; const r = @as(i16, n - h);
+  const lo = @get_dsd(mem4d_dsd, .{ .tensor_access = |q, j|{2, h} -> w[S_I * q + j] });
+  @load_to_dsr_xdsr_sr(r_d, r_xd, .{}, lo); @load_to_dsr_xdsr_sr(r_a, r_xa, .{}, lo);
+  @load_to_dsr_xdsr_sr(r_b, r_xb, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |q, j|{2, h} -> w[S_I * q + r + j] }));
+  @fadds(r_d, r_a, r_b);
+}
+
+noinline fn make(fq: [*]f32, fk: [*]f32, fv: [*]f32, filled: u16, old: u16) void {
+  const y0 = @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{S} -> y_[2 + j] }); const y1 = @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{S} -> y_[2 + S_I + j] });
+  @fmuls(y0, @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{S} -> T[j] }), fq[0]);
+  @fmuls(y1, @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{S} -> T[S_I + j] }), fq[1]);
+  rows(fk);
+  @load_to_dsr(r_d, y); @load_to_dsr(r_a, y);
+  @fmuls(r_d, r_a, r_b);
+  hide(filled, S - filled);
+  if (old != 0xFFFF) { hide(old, 1); }
+  @fmaxs(y, y, -@as(f32, KB - PS));
+  @fs2xp16(v(&n16), y);
+  @xp162fs(v(&e), v(&n16));
+  @fsubs(y, y, v(&e));                                // |y| <= 1/2 from here on
+  @fmuls(v(&e), y, poly.c3);
+  @fadds(v(&e), v(&e), poly.c2); @fmuls(v(&e), v(&e), y);
+  @fadds(v(&e), v(&e), poly.c1); @fmuls(v(&e), v(&e), y);
+  @fadds(v(&e), v(&e), poly.c0);
+  @sll16(v(&n16), v(&n16), @as(u16, 7));
+  const hi = @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &e), .extent = N, .stride = 2 }), 1, u16);
+  @add16(hi, hi, v(&n16));
+  // l, and its exponents
+  @fmovs(v(&w), v(&e));
+  @comptime_assert(S == 19 or S == 6 or S == 4);
+  if (S == 19) { half(19); half(10); half(5); half(3); half(2); } else if (S == 6) { half(6); half(3); half(2); } else { half(4); half(2); }
+  l[0] = w[0]; l[1] = w[S];
+  // w = e FV 2^(PS - k)
+  rows(fv);
+  @load_to_dsr(r_d, y); @load_to_dsr(r_a, v(&e));
+  @fmuls(r_d, r_a, r_b);
+  const pk = @ptrcast([*]u16, &packet);
+  const lh = @ptrcast([*]u16, &l);
+  const x0 = lh[1] & 0x7F80; const x1 = lh[3] & 0x7F80;        // (k + 127) << 7
+  pk[0] = x0 - ((127 + PS - KB) << 7);
+  pk[1] = x1 - ((127 + PS - KB) << 7);
+  lh[1] += KB << 7;
+  lh[3] += KB << 7;
+  const yh = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &y_), .extent = S, .stride = 2 });
+  const h0 = @increment_dsd_offset(yh, 5, u16); const h1 = @increment_dsd_offset(yh, 5 + 2 * S_I, u16);
+  @sub16(h0, h0, x0 - ((127 + PS) << 7));
+  @sub16(h1, h1, x1 - ((127 + PS) << 7));
+  @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &packet[1]), .extent = N }), y);
+}

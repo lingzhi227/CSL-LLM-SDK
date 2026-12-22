@@ -1,0 +1,115 @@
+// rsoftmax.csl: softmax PE of a page of the ring, in the middle of the page's line (docs/pool.md).
+//
+// A step is a pipeline over the three query heads h (csl/rcache.csl); kernels: csl/rweights.csl.
+//   1. [where] from the band's root PE, long before the rest;  [fq[3] | fk | fv]. The page that owns the position keeps fk and fv with the slot.
+//   2. h = 0, 1, 2: [T[S] | B[S]] f32 from the cache PEs in the west and from those in the east, both at once. Two buffers are enough: their sum frees them, and the next head's receives start before the work on this one.
+//      -> weights [g | w[j] f16] to the cache PEs, l[h] up the column, added on the way, into the band PE
+// The order is fixed (as in csl/rcache.csl): the only flag is `ready`, because head 0 waits for three things. Task h<n> is activated by the one arm's receive and unblocked by the other's. p<n>: weights n - 1 are gone (activates) and weights n made (unblocks);
+// l<n> the same for the sums.
+//
+// Host symbols: c32 (f32): per application [fk of the slots | fv];  ctl (u32): [page];  stats (TSC, last step): 0 factors in, 1 first scores in, 2 last scores in, 3 last weights made, 4 l gone;  dbg (f32): l of the last step, this page's.
+param memcpy_params;
+param LOOP: bool;
+param LA: u16; param APPS: u16;
+param P: u16; param S: u16;
+param c;                             // colors .q .sw .se .w .ai .ao;  .last, .old: as in csl/rcache.csl
+param res;                           // .iq_q .iq_sw .iq_se .iq_a .oq_w .oq_a .ut_q .ut_sw .ut_se .ut_w .ut_a .t_where .t_in .t_h0 .t_h1 .t_h2 .t_p1 .t_p2 .t_l1 .t_l2 .t_end
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const tile_config = @import_module("<tile_config>");
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const wt = @import_module("rweights.csl", .{ .S = S });
+
+var fkv: [2 * APPS * S]f32 align(8) = @zeros([2 * APPS * S]f32);              // per application [fk of the slots | fv]
+var where = @zeros([1]u32);
+var fac: [5]f32 align(8) = @zeros([5]f32);
+var ready: bool = false;
+var joins: bool = false;                             // the old pool takes part
+var at: u16 = 0; var slot: u16 = 0; var own: bool = false;                     // the application's factors; this page owns the position: its slot
+var ctl = @zeros([1]u32);
+var stats = @zeros([8]u32);
+var fkv_ptr: [*]f32 = &fkv; var ctl_ptr: [*]u32 = &ctl; var stats_ptr: [*]u32 = &stats; var dbg_ptr: [*]f32 = &wt.l;
+var t_words = @zeros([2]u32);
+fn stamp(comptime i: u16) void { if (!LOOP) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[i] = t_words[0]; } }
+var visit: u16 = 0;                                  // steps of the visit so far
+
+const t_where = @get_local_task_id(res.t_where); const t_in = @get_local_task_id(res.t_in); const t_h0 = @get_local_task_id(res.t_h0); const t_h1 = @get_local_task_id(res.t_h1); const t_h2 = @get_local_task_id(res.t_h2);
+const t_p1 = @get_local_task_id(res.t_p1); const t_p2 = @get_local_task_id(res.t_p2); const t_l1 = @get_local_task_id(res.t_l1); const t_l2 = @get_local_task_id(res.t_l2); const t_end = @get_local_task_id(res.t_end);
+
+fn receive(comptime t: local_task_id) void {         // the two arms of the line
+  @fmovs(wt.west_v, @get_dsd(fabin_dsd, .{ .extent = 2 * S, .input_queue = @get_input_queue(res.iq_sw) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_sw), .activate = t });
+  @fmovs(wt.east_v, @get_dsd(fabin_dsd, .{ .extent = 2 * S, .input_queue = @get_input_queue(res.iq_se) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_se), .unblock = t });
+}
+fn send(comptime h: u16, comptime a: anytype) void { // a: what follows
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = wt.WH, .output_queue = @get_output_queue(res.oq_w) }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &wt.packet[wt.WH * h]), .extent = wt.WH }), a);
+}
+fn up(comptime h: u16, comptime t: local_task_id) void {
+  const o = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(res.oq_a) }); const l = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &wt.l[h]), .extent = 1 });
+  const a = .{ .async = true, .ut_id = @get_ut_id(res.ut_a), .activate = t };
+  const in = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(res.iq_a) });
+  if (c.last and !(c.old and joins)) { @fmovs(o, l, a); } else { @fadds(o, l, in, a); }
+}
+
+task where_in() void {
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{5} -> fac[i] }), @get_dsd(fabin_dsd, .{ .extent = 5, .input_queue = @get_input_queue(res.iq_q) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_q), .activate = t_in });
+  receive(t_h0);
+  const w = @ptrcast([*]u16, &where);
+  at = (w[1] & 15) * (2 * S);
+  slot = w[0] >> 8;
+  own = (w[0] & 0xFF) == @as(u16, ctl[0]);
+  joins = (w[1] & 0x200) != 0;
+}
+task factors_in() void {
+  stamp(0);
+  if (own) { fkv[at + slot] = fac[3]; fkv[at + S + slot] = fac[4]; }
+  wt.factors(&fac, @ptrcast([*]f32, &fkv[at]), @ptrcast([*]f32, &fkv[at + S]));
+  if (ready) { head0(); } else { ready = true; }     // the one that comes second begins: the factors or the first scores
+}
+task h0() void { if (ready) { head0(); } else { ready = true; } }
+fn head0() void { ready = false; stamp(1); wt.join(0); receive(t_h1); wt.make(0); send(0, .{ .async = true, .ut_id = @get_ut_id(res.ut_w), .activate = t_p1 }); up(0, t_l1); }
+task h1() void { @unblock(t_p1); @unblock(t_l1); wt.join(1); receive(t_h2); wt.make(1); }          // (the followers run when this task is over: csl/rcache.csl)
+task h2() void { stamp(2); @unblock(t_p2); @unblock(t_l2); wt.join(2); wt.make(2); stamp(3); }
+task p1() void { send(1, .{ .async = true, .ut_id = @get_ut_id(res.ut_w), .activate = t_p2 }); }
+task p2() void { send(2, .{ .async = true, .ut_id = @get_ut_id(res.ut_w) }); }            // (the next step's first weights cannot be made before these are gone)
+task l1() void { up(1, t_l2); }
+task l2() void { up(2, t_end); }
+task end() void {
+  stamp(4);
+  start();
+  visit += 1;
+  if (visit < LA) { return; }
+  visit = 0;
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+fn start() void {
+  @block(t_h0); @block(t_h1); @block(t_h2); @block(t_p1); @block(t_p2); @block(t_l1); @block(t_l2);
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> where[i] }), @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(res.iq_q) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_q), .activate = t_where });
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) { armed = true; wt.init(); start(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(where_in, t_where); @bind_local_task(factors_in, t_in); @bind_local_task(h0, t_h0); @bind_local_task(h1, t_h1); @bind_local_task(h2, t_h2); @bind_local_task(p1, t_p1); @bind_local_task(p2, t_p2);
+  @bind_local_task(l1, t_l1); @bind_local_task(l2, t_l2); @bind_local_task(end, t_end);
+  const prio = tile_config.task_priority;            // the tasks of transfers go first
+  prio.set_task_priority(t_p1); prio.set_task_priority(t_p2); prio.set_task_priority(t_l1);
+  @initialize_queue(@get_input_queue(res.iq_q), .{ .color = @get_color(c.q) });
+  @initialize_queue(@get_input_queue(res.iq_sw), .{ .color = @get_color(c.sw) });
+  @initialize_queue(@get_input_queue(res.iq_se), .{ .color = @get_color(c.se) });
+  @initialize_queue(@get_output_queue(res.oq_w), .{ .color = @get_color(c.w) });
+  @initialize_queue(@get_output_queue(res.oq_a), .{ .color = @get_color(c.ao) });
+  if (!c.last or c.old) { @initialize_queue(@get_input_queue(res.iq_a), .{ .color = @get_color(c.ai) }); }
+  @export_symbol(fkv_ptr, "c32");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

@@ -1,0 +1,159 @@
+{
+ "run": "wafer-hw-003",
+ "commit": "1515cf3",
+ "date": "2026-12-04 UTC",
+ "what": "whole model on one CS-3, time stamps on, one score bias of 48 for all heads. Valid up to 64,000 tokens; 130,000: sums of weights overflowed f32, the tokens are garbage, the speed is real",
+ "clock_hz": 749000000.0,
+ "prompts": {
+  "a_chat_lisbon": {
+   "prompt_tokens": 25,
+   "generated": 619,
+   "reading_tok_s": 6310,
+   "plain_tok_s": 1741.2,
+   "cycles_per_token": 430441.0,
+   "guesses_tok_s": 1945.4,
+   "guesses_fed": 646,
+   "guesses_right": 105,
+   "guessed_tokens_equal_plain": true,
+   "steps_out_of_range": 0,
+   "gate": null
+  },
+  "a_chinese_history": {
+   "prompt_tokens": 25,
+   "generated": 180,
+   "reading_tok_s": 6311,
+   "plain_tok_s": 1767.3,
+   "cycles_per_token": 423711.0,
+   "guesses_tok_s": 1862.5,
+   "guesses_fed": 139,
+   "guesses_right": 17,
+   "guessed_tokens_equal_plain": true,
+   "steps_out_of_range": 0,
+   "gate": null
+  },
+  "a_code_lru": {
+   "prompt_tokens": 31,
+   "generated": 700,
+   "reading_tok_s": 6460,
+   "plain_tok_s": 1736.5,
+   "cycles_per_token": 430812.0,
+   "guesses_tok_s": 2308.7,
+   "guesses_fed": 998,
+   "guesses_right": 273,
+   "guessed_tokens_equal_plain": true,
+   "steps_out_of_range": 0,
+   "gate": null
+  },
+  "a_json_tool": {
+   "prompt_tokens": 36,
+   "generated": 166,
+   "reading_tok_s": 6547,
+   "plain_tok_s": 1765.4,
+   "cycles_per_token": 423757.0,
+   "guesses_tok_s": 2391.0,
+   "guesses_fed": 193,
+   "guesses_right": 66,
+   "guessed_tokens_equal_plain": true,
+   "steps_out_of_range": 0,
+   "gate": null
+  },
+  "a_math_trains": {
+   "prompt_tokens": 80,
+   "generated": 174,
+   "reading_tok_s": 6831,
+   "plain_tok_s": 1756.9,
+   "cycles_per_token": 427525.0,
+   "guesses_tok_s": 2352.4,
+   "guesses_fed": 228,
+   "guesses_right": 67,
+   "guessed_tokens_equal_plain": true,
+   "steps_out_of_range": 0,
+   "gate": null
+  },
+  "b_08000": {
+   "prompt_tokens": 8000,
+   "generated": 190,
+   "reading_tok_s": 6403,
+   "plain_tok_s": 1522.7,
+   "cycles_per_token": 491312.0,
+   "guesses_tok_s": 1833.7,
+   "guesses_fed": 314,
+   "guesses_right": 51,
+   "guessed_tokens_equal_plain": true,
+   "steps_out_of_range": 0,
+   "gate": {
+    "tokens": 190,
+    "equal": 178,
+    "ties": 12,
+    "fails": 0
+   }
+  },
+  "b_16000": {
+   "prompt_tokens": 16000,
+   "generated": 279,
+   "reading_tok_s": 6044,
+   "plain_tok_s": 1399.0,
+   "cycles_per_token": 535447.0,
+   "guesses_tok_s": 1648.5,
+   "guesses_fed": 476,
+   "guesses_right": 71,
+   "guessed_tokens_equal_plain": true,
+   "steps_out_of_range": 0,
+   "gate": {
+    "tokens": 279,
+    "equal": 273,
+    "ties": 5,
+    "fails": 1
+   }
+  },
+  "b_32000": {
+   "prompt_tokens": 32000,
+   "generated": 342,
+   "reading_tok_s": 5557,
+   "plain_tok_s": 1213.4,
+   "cycles_per_token": 617303.0,
+   "guesses_tok_s": 1678.6,
+   "guesses_fed": 539,
+   "guesses_right": 144,
+   "guessed_tokens_equal_plain": true,
+   "steps_out_of_range": 0,
+   "gate": {
+    "tokens": 342,
+    "equal": 334,
+    "ties": 5,
+    "fails": 3
+   }
+  },
+  "b_64000": {
+   "prompt_tokens": 64000,
+   "generated": 200,
+   "reading_tok_s": 4780,
+   "plain_tok_s": 981.0,
+   "cycles_per_token": 762819.0,
+   "guesses_tok_s": 1115.6,
+   "guesses_fed": 348,
+   "guesses_right": 41,
+   "guessed_tokens_equal_plain": true,
+   "steps_out_of_range": 259,
+   "gate": {
+    "tokens": 200,
+    "equal": 189,
+    "ties": 9,
+    "fails": 2
+   }
+  },
+  "c_130000": {
+   "prompt_tokens": 130000,
+   "generated": 700,
+   "reading_tok_s": 3851,
+   "plain_tok_s": 733.7,
+   "cycles_per_token": 1020859.0,
+   "guesses_tok_s": 2822.1,
+   "guesses_fed": 703,
+   "guesses_right": 697,
+   "guessed_tokens_equal_plain": true,
+   "steps_out_of_range": 56662466,
+   "gate": null
+  }
+ }
+}

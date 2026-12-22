@@ -1,0 +1,73 @@
+// echo.csl: test only (gen/vocab.py alone), the stand-in for all regions: one PE per PE of a stream line. It takes the bundles of the entry line and gives them to the exit line, in order, a while later.
+//
+// The rule: the 16 values of slot 5, the embedding, are turned by rot[position mod 128] places. The root's bundle goes back as it came. Up to CAP positions are under way at once.
+// A bundle leaves `lat` cycles after it came and `gap` cycles after the one before, at the earliest, as from a pipeline of regions.
+// Host symbols: ctl (u32): [lat, gap, 1 at the root's place];  look (u32): rot, 128 words;  bundles (u32): the last CAP bundles as they came, number n in place n mod CAP;  stats: [bundles that came, that left].
+param memcpy_params;
+param CAP: u16;                      // a power of two
+param c_in: u16; param c_out: u16;
+param res;                           // .iq .ut_in .t_in .oq .ut_out .t_out .t_look
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const N: u16 = 97;
+var bundles: [CAP * N]u32 align(8) = @zeros([CAP * N]u32);
+var out: [N]u32 align(8) = @zeros([N]u32);
+var ctl = @zeros([3]u32);
+var rot = @zeros([128]u32);
+var stats = @zeros([2]u32);
+var b_ptr: [*]u32 = &bundles; var ctl_ptr: [*]u32 = &ctl; var rot_ptr: [*]u32 = &rot; var stats_ptr: [*]u32 = &stats;
+var came = @zeros([CAP]u32);                         // when
+var left: u32 = 0;                                   // when the last one did
+var w: u16 = 0; var r: u16 = 0; var held: u16 = 0;   // next place to fill, to send; bundles here
+var in_busy: bool = false; var out_busy: bool = false;
+const t_in = @get_local_task_id(res.t_in); const t_out = @get_local_task_id(res.t_out); const t_look = @get_local_task_id(res.t_look);
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+
+fn take() void {
+  if (in_busy or held == CAP) { return; }
+  in_busy = true;
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &bundles[N * w]), .extent = N }), @get_dsd(fabin_dsd, .{ .extent = N, .input_queue = @get_input_queue(res.iq) }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_in), .activate = t_in });
+}
+task got() void {
+  in_busy = false;
+  came[w] = now();
+  w = (w + 1) & (CAP - 1);
+  held += 1;
+  stats[0] += 1;
+  if (held == 1 and !out_busy) { @activate(t_look); }
+  take();
+}
+task look() void {                                   // has the oldest bundle's time come?
+  const t = now();
+  if (t - came[r] < ctl[0] or t - left < ctl[1]) { @activate(t_look); return; }
+  const b = @ptrcast([*]u32, &bundles[N * r]);
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> out[i] }), @get_dsd(mem1d_dsd, .{ .base_address = b, .extent = N }));
+  if (ctl[2] == 0) {
+    const k = @as(u16, rot[@as(u16, b[0]) & 127]);
+    for (@range(u16, 16)) |i| { out[81 + i] = b[81 + ((i + k) & 15)]; }
+  }
+  left = t;
+  out_busy = true;
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = N, .output_queue = @get_output_queue(res.oq) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> out[i] }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_out), .activate = t_out });
+}
+task gone() void {
+  out_busy = false;
+  r = (r + 1) & (CAP - 1);
+  held -= 1;
+  stats[1] += 1;
+  if (held > 0) { @activate(t_look); }
+  take();
+}
+var armed: bool = false;
+fn f_init(op: i16) void { if (!armed) { armed = true; tsc.enable_tsc(); take(); } sys_mod.unblock_cmd_stream(); }
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(got, t_in); @bind_local_task(gone, t_out); @bind_local_task(look, t_look);
+  @initialize_queue(@get_input_queue(res.iq), .{ .color = @get_color(c_in) });
+  @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(c_out) });
+  @export_symbol(b_ptr, "bundles"); @export_symbol(ctl_ptr, "ctl"); @export_symbol(rot_ptr, "look"); @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init); @export_symbol(f_run);
+}

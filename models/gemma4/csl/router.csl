@@ -1,0 +1,293 @@
+// router.csl: the PE where the stream column meets the mid row (docs/design.md section 5). One per region.
+//
+// Feed-forward block
+//   1. the stream PEs' sums [o^2, h^2, h a, a^2] over the column:  r_pa = 1 / sqrt(mean o^2 + eps), the factor of the attention output's post norm, goes back to them at once;
+//      the block's input is h' = h + r_pa a, its mean square (h^2 + 2 r_pa h a + r_pa^2 a^2) / D, and r = 1 / sqrt(that + eps) goes to the mid row
+//      (r_pa goes there too, before r)
+//   2. the logits z = R h + r_pa R a for the 128 experts (up to a common positive factor), from both sides of the mid row (csl/mid.csl)
+//   3. the 8 largest z, in rank order (csl/top8.csl): their ids go to the stream column (and from there to the cells) as soon as they are known, four at a time
+//   4. p_e = softmax over the 8 of z c r, times the expert's own scale, goes to the mid row (c: the router's constant scale / sqrt(D))
+//   5. the stream PEs' sums [d^2, m^2, u^2, u v, v^2]:  rd, rm = factors of the post norms of the dense and of the experts' output, ry = that of rd u + rm v;
+//      (ry rd, ry rm) goes to the stream column
+// Attention block: the pass's tag goes to the mid row. It comes from the stream PE above this one at the start of every pass (csl/stream.csl).
+//
+// Records on the stream column, in order: r_pa (1 word), ids (1 word: 4 bytes, rank 0 in the lowest), ids (1), (cu, cv) (2).  On the mid row: r_pa (1), r (1), p (8);  attention: tag (1).
+// Tag of a pass: bits 17 .. 0 the position. (Bits above are kept free for what travels with a token: framework to be defined.)
+//
+// Host symbols: c32 (f32): per feed-forward block [c | scale 128]; dbg (f32): the last feed-forward block's [r_pa, r, ids (2 words, bits), p 8, cu, cv];
+//   z (f32): its logits; stats.
+param memcpy_params;
+param NB: u16;
+param MOE: u16;
+param LM: u16;
+param LOOP: bool;
+param D: u16;                        // hidden size
+param EPS: f32;
+param NG: u16;                       // router columns on each side
+param n_rd; param n_rd_res;          // root of the column reduce
+param r_mc; param r_mc_res;          // root of the records on the stream column
+param q_mc; param q_mc_res;          // root of the records on the mid row
+param ga; param ga_res;              // the logits: .c_w .c_e; .iq_w .iq_e .ut_w .ut_e .t_w .t_e
+param t_step_id: u16;
+param tg; param tg_res;              // the tag: .c; .iq .ut .t
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const nrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = n_rd, .res = n_rd_res });
+const rmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = r_mc, .res = r_mc_res });
+const qmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = q_mc, .res = q_mc_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const best = @import_module("top8.csl");
+const fm = @import_module("fmath.csl");
+const rsqrt = fm.rsqrt; const inverse = fm.inverse;
+
+const E: u16 = 128;
+const K: u16 = 8;
+const CM: u16 = 1 + E;
+const M1: f32 = 1.0 / @as(f32, D);
+
+var c32: [LM * CM]f32 align(8) = @zeros([LM * CM]f32);
+var dbg = @zeros([14]f32);
+var stats = @zeros([8]u32);                          // last feed-forward block: 0 sums in, 1 r_pa out, 2 logits in, 3 first ids out, 4 p out, 5 post sums in, 6 (cu, cv) out
+var c32_ptr: [*]f32 = &c32; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
+
+var part: [5]f32 align(8) = @zeros([5]f32);
+var z: [E]f32 align(8) = @zeros([E]f32);             // [side][PE, the nearest first][4]
+var z_ptr: [*]f32 = &z;
+var sel = @zeros([K]u16);
+var ids = @zeros([2]u32);
+var r1 = @zeros([1]f32);                             // what is being sent, one buffer per record
+var r2 = @zeros([1]f32);
+var p = @zeros([K]f32);
+var cc = @zeros([2]f32);
+var tag = @zeros([1]u32);
+
+var b: u16 = 0;
+var m: u16 = 0;
+var moe: bool = false;
+var sums: u16 = 0;                                   // norm reduces of the block so far
+var sides: u16 = 0;                                  // sides whose router sums are in
+var have_r: bool = false;
+// what goes out, one at a time on each line: records ready and started
+var r_ready: u16 = 0; var r_out: u16 = 0; var r_busy: bool = false;
+var q_ready: u16 = 0; var q_out: u16 = 0; var q_busy: bool = false;
+
+var t_words = @zeros([2]u32);
+fn stamp(comptime k: u16) void {                     // (20 cycles: not in the closed loop)
+  if (!LOOP) {
+    tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+    stats[k] = t_words[0];
+  }
+}
+fn v(comptime a: [*]f32, comptime at: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, at);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[o + i] });
+}
+fn max(x: f32, y: f32) f32 { return if (x > y) x else y; }
+
+// exp of the 8 numbers in ex, all <= 0: 2^n times a degree-3 polynomial (7.5e-5 relative, csl/wweights.csl), eight at a time
+var ex: [K]f32 align(8) = @zeros([K]f32);
+var ey: [K]f32 align(8) = @zeros([K]f32);
+var en = @zeros([K]i16);
+fn eight(comptime a: [*]f32) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{K} -> a[i] }); }
+noinline fn exps() void {
+  const x = eight(&ex); const y = eight(&ey);
+  const n = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{K} -> en[i] });
+  @fmuls(x, x, 1.4426950408889634);
+  @fmaxs(x, x, -126.0);
+  @fs2xp16(n, x);                                    // round to nearest even
+  @xp162fs(y, n);
+  @fsubs(x, x, y);
+  @fmuls(y, x, 0.0551716610789299);
+  @fadds(y, y, 0.2426111251115799); @fmuls(y, y, x);
+  @fadds(y, y, 0.6932609677314758); @fmuls(y, y, x);
+  @fadds(y, y, 0.9999280571937561);
+  @sll16(n, n, @as(u16, 7));
+  const hi = @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &ey), .extent = K, .stride = 2 }), 1, u16);
+  @add16(hi, hi, n);
+}
+
+// ---- records ----
+noinline fn pump_r() void {                          // stream column
+  if (r_busy or r_out >= r_ready) { return; }
+  r_busy = true;
+  r_out += 1;
+  if (r_out == 1) { rmc.send_n(@ptrcast([*]u32, &r1), 1); return; }
+  if (r_out == 2) { rmc.send_n(&ids, 1); return; }
+  if (r_out == 3) { rmc.send_n(@ptrcast([*]u32, &ids[1]), 1); return; }
+  rmc.send_n(@ptrcast([*]u32, &cc), 2);
+}
+noinline fn pump_q() void {                          // mid row
+  if (q_busy or q_out >= q_ready) { return; }
+  q_busy = true;
+  q_out += 1;
+  if (!moe) { qmc.send_n(&tag, 1); return; }
+  if (q_out == 1) { qmc.send_n(@ptrcast([*]u32, &r1), 1); return; }
+  if (q_out == 2) { qmc.send_n(@ptrcast([*]u32, &r2), 1); return; }
+  qmc.send_n(@ptrcast([*]u32, &p), K);
+}
+task r_sent() void { r_busy = false; pump_r(); block_end(); }
+task q_sent() void { q_busy = false; pump_q(); block_end(); }
+
+// ---- the blocks ----
+fn arm_side(comptime e: bool) void {
+  const at: u16 = if (e) E / 2 else 0;
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &z[at]), .extent = E / 2 }),
+         @get_dsd(fabin_dsd, .{ .extent = E / 2, .input_queue = @get_input_queue(if (e) ga_res.iq_e else ga_res.iq_w) }),
+         .{ .async = true, .ut_id = @get_ut_id(if (e) ga_res.ut_e else ga_res.ut_w), .activate = @get_local_task_id(if (e) ga_res.t_e else ga_res.t_w) });
+}
+fn start_block() void {
+  moe = ((MOE >> b) & 1) == 1;
+  sums = 0; sides = 0; have_r = false;
+  r_ready = 0; r_out = 0; q_ready = 0; q_out = 0;
+  if (!moe) {
+    if (have_tag) { q_ready = 1; pump_q(); }
+    return;
+  }
+  nrd.start_n(&part, 4);
+  arm_side(false);
+  arm_side(true);
+}
+
+task sums_in() void {
+  sums += 1;
+  if (sums == 1) {
+    stamp(0);
+    const rp = rsqrt(part[0] * M1 + EPS);
+    r1[0] = rp;
+    r_ready = 1; pump_r();
+    q_ready = 1; pump_q();
+    stamp(1);
+    const x = part[2] * rp;                          // (one rounding per operation, in this order: ref/region_engine.py)
+    const y = part[3] * rp;
+    const yy = y * rp;
+    const s1 = part[1] + x;
+    const s2 = s1 + x;
+    r2[0] = rsqrt((s2 + yy) * M1 + EPS);
+    nrd.start_n(&part, 5);
+    q_ready = 2; pump_q();
+    have_r = true;
+    choose();
+    return;
+  }
+  stamp(5);
+  const rd = rsqrt(part[0] * M1 + EPS);
+  const rm = rsqrt(part[1] * M1 + EPS);
+  const uu = part[2] * rd * rd;
+  const uv = part[3] * rd * rm;
+  const vv = part[4] * rm * rm;
+  const s = uu + uv + uv + vv;
+  const ry = rsqrt(s * M1 + EPS);
+  cc[0] = ry * rd;
+  cc[1] = ry * rm;
+  r_ready = 4; pump_r();
+  stamp(6);
+}
+task west_in() void { sides += 1; choose(); }
+task east_in() void { sides += 1; choose(); }
+
+fn choose() void {
+  if (!have_r or sides < 2) { return; }
+  stamp(2);
+  best.set(&z);
+  step = 0;
+  four();
+}
+// the rest of the choice in tasks of its own, so that a send's end is seen between them
+const t_step = @get_local_task_id(t_step_id);
+var step: u16 = 0;
+fn four() void {                                     // the next four ids
+  const at = 4 * step;
+  for (@range(u16, 4)) |k| { sel[at + k] = best.pop(); }
+  const hw = @ptrcast([*]u16, &ids[step]);
+  hw[0] = sel[at] | (sel[at + 1] << 8);
+  hw[1] = sel[at + 2] | (sel[at + 3] << 8);
+  if (step == 0) { stamp(3); }
+  step += 1;
+  r_ready = 1 + step;
+  pump_r();
+  @activate(t_step);
+}
+task next_step() void {
+  if (step < 2) { four(); return; }
+  const at = m * CM;
+  const t = c32[at] * r2[0];
+  const z0 = z[sel[0]];
+  for (@range(u16, K)) |k| { ex[k] = (z[sel[k]] - z0) * t; }
+  exps();
+  var sum: f32 = ey[0];
+  for (@range(u16, 1, K, 1)) |k| { sum = sum + ey[k]; }
+  const inv = inverse(sum);
+  for (@range(u16, K)) |k| { const v = ey[k] * inv; p[k] = v * c32[at + 1 + sel[k]]; }
+  q_ready = 3; pump_q();
+  stamp(4);
+}
+
+fn block_end() void {                                // everything of this block has been sent
+  if (r_busy or q_busy) { return; }
+  if (moe) {
+    if (r_out < 4 or q_out < 3) { return; }
+    if (!LOOP) { debug(); }
+    m += 1;
+  } else if (q_out < 1) { return; }
+  b += 1;
+  if (b < NB) { start_block(); } else { finish(); }
+}
+fn debug() void {
+  dbg[0] = r1[0]; dbg[1] = r2[0];
+  dbg[2] = @bitcast(f32, ids[0]); dbg[3] = @bitcast(f32, ids[1]);
+  for (@range(u16, K)) |k| { dbg[4 + k] = p[k]; }
+  dbg[12] = cc[0]; dbg[13] = cc[1];
+}
+
+// ---- the tag ----
+const t_tag = @get_local_task_id(tg_res.t);
+var have_tag: bool = false;
+fn arm_tag() void {
+  have_tag = false;
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> tag[i] }), @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(tg_res.iq) }),
+         .{ .async = true, .ut_id = @get_ut_id(tg_res.ut), .activate = t_tag });
+}
+task tag_in() void {
+  have_tag = true;
+  if (!moe and q_ready == 0) { q_ready = 1; pump_q(); }          // the pass's first block waits for it
+}
+
+fn finish() void {
+  b = 0; m = 0;
+  arm_tag();
+  start_block();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) {
+    armed = true;
+    best.init();
+    arm_tag();
+    start_block();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @comptime_assert(NG * 4 == E / 2);
+  @bind_local_task(sums_in, @get_local_task_id(n_rd_res.done));
+  @bind_local_task(r_sent, @get_local_task_id(r_mc_res.done));
+  @bind_local_task(q_sent, @get_local_task_id(q_mc_res.done));
+  @bind_local_task(west_in, @get_local_task_id(ga_res.t_w));
+  @bind_local_task(east_in, @get_local_task_id(ga_res.t_e));
+  @initialize_queue(@get_input_queue(ga_res.iq_w), .{ .color = @get_color(ga.c_w) });
+  @initialize_queue(@get_input_queue(ga_res.iq_e), .{ .color = @get_color(ga.c_e) });
+  @bind_local_task(next_step, t_step);
+  @bind_local_task(tag_in, t_tag);
+  @initialize_queue(@get_input_queue(tg_res.iq), .{ .color = @get_color(tg.c) });
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(z_ptr, "z");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

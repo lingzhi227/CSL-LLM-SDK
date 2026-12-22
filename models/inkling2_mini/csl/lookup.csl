@@ -1,0 +1,99 @@
+// lookup.csl: one PE of the column that keeps the conversation's tokens and tells the driver what followed the last tokens the last time (docs/vocab.md).
+//
+// The text is dealt out in blocks of S = 2^SB tokens, block b to PE b mod P, P = 2^PB: the work of a question is shared by all PEs whatever the text's length. Before every block lie the two tokens in front of it.
+// Messages of 4 words come from the driver to all PEs of the column by a router multicast:
+//   [p | t0 | t1 | t2]                   token t0 is at position p, t1 and t2 are the two before it (a position may be written again after going back)
+//   [1 << 31 | known | t0 | t1 | t2]     where was the text's end t0 (the newest), t1, t2 before? `known` tokens are known. A place p has token t0 and p + 1 < known; better is a longer match, then a later place.
+//   [1 << 30 | p | - ..]                 what is at p + 1 .. p + G?
+// The two questions are answered by a reduce along the column that takes the maximum, 7 words whose bits are MARK + a number, 0 for nothing (so the numbers are ordered as f32 values are):
+//   [matched 1 .. 3 << 18 | p, 0 ..]     and    [token G]: every PE gives the ones it has.
+// Host symbols: ctl (u32): [number of this PE], read by f_init;  look (u32): its tokens [block][2 + S], for tests.
+param memcpy_params;
+param PB: u16; param SB: u16;
+param BLOCKS: u16;                   // blocks of this PE
+param q_mc; param q_mc_res;
+param a_rd; param a_rd_res;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const qmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = q_mc, .res = q_mc_res });
+const ard = @import_module("../../../framework/csl/lib/reduce_op.csl", .{ .cfg = a_rd, .res = a_rd_res });
+
+const G: u16 = 7;
+const MARK: u32 = 0x10000000;
+const S: u16 = 1 << SB;
+const NONE: u16 = 0xFFFF;
+var tok = @zeros([BLOCKS * (S + 2)]u32);
+var ctl = @zeros([1]u32);
+var tok_ptr: [*]u32 = &tok; var ctl_ptr: [*]u32 = &ctl;
+var msg = @zeros([4]u32);
+var y: [G + 1]f32 align(8) = @zeros([G + 1]f32);
+
+fn index(p: u32) u16 {                               // of position p in tok, or NONE
+  const b = @as(u16, p >> SB);
+  if ((b & ((1 << PB) - 1)) != @as(u16, ctl[0])) { return NONE; }
+  return (b >> PB) * (S + 2) + 2 + (@as(u16, p) & (S - 1));
+}
+
+var at: u16 = 0;                                     // index in tok of the place under look
+var first: u16 = 0; var place: u32 = 0;              // index and position of the block's first token
+var best: u32 = 0;
+fn look(x: u32) void {
+  if (x == msg[1]) {
+    var good = place + @as(u32, at - first) + 0x40000;
+    if (tok[at - 1] == msg[2]) {
+      good += 0x40000;
+      if (tok[at - 2] == msg[3]) { good += 0x40000; }
+    }
+    if (good > best) { best = good; }
+  }
+  at += 1;
+}
+fn find(places: u32) void {                          // among the positions 0 .. places - 1
+  best = 0;
+  first = 2;
+  place = ctl[0] << SB;
+  while (first < BLOCKS * (S + 2) and place < places) {
+    const left = places - place;
+    at = first;
+    @map(look, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &tok[first]), .extent = if (left < @as(u32, S)) @as(u16, left) else S }));
+    first += S + 2;
+    place += @as(u32, S) << PB;
+  }
+  if (best != 0) { y[0] = @bitcast(f32, best + MARK); }
+}
+task message() void {
+  const p = msg[0] & 0x3FFFFFFF;
+  if (msg[0] == p) {
+    const i = index(p);
+    if (i != NONE) {
+      tok[i] = msg[1];
+      if ((@as(u16, p) & (S - 1)) == 0) { tok[i - 1] = msg[2]; tok[i - 2] = msg[3]; }
+    }
+    qmc.arm(&msg);
+    return;
+  }
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{G} -> y[i] }), 0.0);
+  if (msg[0] >= 0x80000000) { find(p - 1); }
+  else {
+    for (@range(u16, G)) |j| {
+      const i = index(p + 1 + @as(u32, j));
+      if (i != NONE) { y[j] = @bitcast(f32, tok[i] + MARK); }
+    }
+  }
+  ard.start(&y, true);
+}
+task answered() void { qmc.arm(&msg); }
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) { armed = true; qmc.arm(&msg); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(message, @get_local_task_id(q_mc_res.done));
+  @bind_local_task(answered, @get_local_task_id(a_rd_res.done));
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(tok_ptr, "look");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

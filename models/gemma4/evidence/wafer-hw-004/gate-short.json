@@ -1,0 +1,238 @@
+{
+ "total": {
+  "golden": {
+   "equal": 2577,
+   "near_ties": 3,
+   "failures": 0
+  },
+  "grid": {
+   "equal": 2576,
+   "near_ties": 4,
+   "failures": 0
+  }
+ },
+ "texts": [
+  {
+   "text": "json_tool",
+   "prompt": 42,
+   "tokens": 153,
+   "golden": {
+    "equal": 153,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 45
+   },
+   "grid": {
+    "equal": 153,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 19
+   }
+  },
+  {
+   "text": "chinese_history",
+   "prompt": 33,
+   "tokens": 344,
+   "golden": {
+    "equal": 344,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 48
+   },
+   "grid": {
+    "equal": 344,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 39
+   }
+  },
+  {
+   "text": "chat_lisbon",
+   "prompt": 31,
+   "tokens": 400,
+   "golden": {
+    "equal": 398,
+    "near_ties": 2,
+    "failures": 0,
+    "near_gaps": [
+     0.081,
+     0.0
+    ],
+    "failed": [],
+    "seconds": 68
+   },
+   "grid": {
+    "equal": 399,
+    "near_ties": 1,
+    "failures": 0,
+    "near_gaps": [
+     0.133
+    ],
+    "failed": [],
+    "seconds": 51
+   }
+  },
+  {
+   "text": "code_lru",
+   "prompt": 37,
+   "tokens": 400,
+   "golden": {
+    "equal": 400,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 54
+   },
+   "grid": {
+    "equal": 400,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 50
+   }
+  },
+  {
+   "text": "math_trains",
+   "prompt": 89,
+   "tokens": 400,
+   "golden": {
+    "equal": 399,
+    "near_ties": 1,
+    "failures": 0,
+    "near_gaps": [
+     0.046
+    ],
+    "failed": [],
+    "seconds": 54
+   },
+   "grid": {
+    "equal": 398,
+    "near_ties": 2,
+    "failures": 0,
+    "near_gaps": [
+     0.202,
+     0.272
+    ],
+    "failed": [],
+    "seconds": 50
+   }
+  },
+  {
+   "text": "chat_turn0",
+   "prompt": 35,
+   "tokens": 57,
+   "golden": {
+    "equal": 57,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 8
+   },
+   "grid": {
+    "equal": 57,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 5
+   }
+  },
+  {
+   "text": "chat_turn1",
+   "prompt": 110,
+   "tokens": 360,
+   "golden": {
+    "equal": 360,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 48
+   },
+   "grid": {
+    "equal": 359,
+    "near_ties": 1,
+    "failures": 0,
+    "near_gaps": [
+     0.098
+    ],
+    "failed": [],
+    "seconds": 45
+   }
+  },
+  {
+   "text": "chat_turn2",
+   "prompt": 234,
+   "tokens": 46,
+   "golden": {
+    "equal": 46,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 27
+   },
+   "grid": {
+    "equal": 46,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 23
+   }
+  },
+  {
+   "text": "chat_turn3",
+   "prompt": 302,
+   "tokens": 399,
+   "golden": {
+    "equal": 399,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 74
+   },
+   "grid": {
+    "equal": 399,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 72
+   }
+  },
+  {
+   "text": "chat_turn4",
+   "prompt": 353,
+   "tokens": 21,
+   "golden": {
+    "equal": 21,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 31
+   },
+   "grid": {
+    "equal": 21,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 30
+   }
+  }
+ ]
+}

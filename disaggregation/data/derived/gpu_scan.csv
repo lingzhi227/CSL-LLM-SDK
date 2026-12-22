@@ -1,0 +1,188 @@
+card_GB,model,batch,context,lower_bound_us,best_kernel_us,best_handshake_us,best_implementation,blocks_per_warp,kernel_over_bound,pytorch_eager_kernel_us,pytorch_graph_kernel_us
+40,deepseek_v2_lite,1,1,0.0,14.04,21.0,"pytorch matmul, graph",,18951.56,182.47,14.04
+40,deepseek_v2_lite,1,128,0.1,22.33,29.3,"pytorch matmul, graph",,235.48,148.02,22.33
+40,deepseek_v2_lite,1,1024,0.8,42.51,50.22,"pytorch matmul, graph",,56.04,148.2,42.51
+40,deepseek_v2_lite,1,2048,1.5,64.07,71.91,"pytorch matmul, graph",,42.23,156.17,64.07
+40,deepseek_v2_lite,1,4096,3.0,33.87,41.47,"pytorch matmul, graph",,11.16,151.19,33.87
+40,deepseek_v2_lite,1,8192,6.1,45.93,53.71,"pytorch matmul, graph",,7.57,137.78,45.93
+40,deepseek_v2_lite,1,16384,12.1,67.87,75.61,"pytorch matmul, graph",,5.59,138.97,67.87
+40,deepseek_v2_lite,1,32768,24.3,130.13,138.6,"pytorch matmul, graph",,5.36,143.5,130.13
+40,deepseek_v2_lite,1,44352,32.9,165.99,174.36,"pytorch matmul, graph",,5.05,177.74,165.99
+40,deepseek_v2_lite,1,65536,48.6,233.68,242.06,"pytorch matmul, graph",,4.81,244.87,233.68
+40,deepseek_v2_lite,1,131072,97.1,435.37,443.9,"pytorch matmul, graph",,4.48,446.29,435.37
+40,deepseek_v2_lite,4,1,0.0,12.61,19.51,"pytorch matmul, graph",,4255.33,178.65,12.61
+40,deepseek_v2_lite,4,128,0.4,25.1,32.06,"pytorch matmul, graph",,66.17,135.17,25.1
+40,deepseek_v2_lite,4,1024,3.0,47.55,55.28,"pytorch matmul, graph",,15.67,133.05,47.55
+40,deepseek_v2_lite,4,2048,6.1,75.95,83.71,"pytorch matmul, graph",,12.51,135.91,75.95
+40,deepseek_v2_lite,4,4096,12.1,61.98,69.82,"pytorch matmul, graph",,5.11,135.29,61.98
+40,deepseek_v2_lite,4,8192,24.3,107.89,116.37,"pytorch matmul, graph",,4.44,132.54,107.89
+40,deepseek_v2_lite,4,16384,48.6,182.7,190.9,"pytorch matmul, graph",,3.76,193.11,182.7
+40,deepseek_v2_lite,4,32768,97.1,348.58,357.04,"pytorch matmul, graph",,3.59,358.13,348.58
+40,deepseek_v2_lite,4,44352,131.4,463.18,471.86,"pytorch matmul, graph",,3.52,474.55,463.18
+40,deepseek_v2_lite,4,65536,194.2,650.07,658.45,"pytorch matmul, graph",,3.35,660.97,650.07
+40,deepseek_v2_lite,4,131072,388.4,1328.01,1336.66,"pytorch matmul, graph",,3.42,1339.75,1328.01
+40,deepseek_v2_lite,16,1,0.0,180.56,199.61,"pytorch matmul, eager",,15232.79,180.56,
+40,deepseek_v2_lite,16,128,1.5,134.3,155.12,"pytorch matmul, eager",,88.52,134.3,
+40,deepseek_v2_lite,16,1024,12.1,133.98,155.62,"pytorch matmul, eager",,11.04,133.98,
+40,deepseek_v2_lite,16,2048,24.3,142.09,184.98,"pytorch matmul, eager",,5.85,142.09,
+40,deepseek_v2_lite,16,4096,48.6,182.32,213.11,"pytorch matmul, eager",,3.76,182.32,
+40,deepseek_v2_lite,16,8192,97.1,339.27,372.81,"pytorch matmul, eager",,3.49,339.27,
+40,deepseek_v2_lite,16,16384,194.2,607.43,641.05,"pytorch matmul, eager",,3.13,607.43,
+40,deepseek_v2_lite,16,32768,388.4,1219.01,1253.49,"pytorch matmul, eager",,3.14,1219.01,
+40,deepseek_v2_lite,16,44352,525.7,1670.38,1705.33,"pytorch matmul, eager",,3.18,1670.38,
+40,deepseek_v2_lite,16,65536,776.8,2424.37,2460.07,"pytorch matmul, eager",,3.12,2424.37,
+40,gptoss20b,1,1,0.0,11.66,18.5,"pytorch matmul, graph",,8853.17,187.76,11.66
+40,gptoss20b,1,128,0.2,18.58,25.43,"pytorch matmul, graph",,110.21,141.67,18.58
+40,gptoss20b,1,1024,1.3,27.96,32.58,cuda kernel,1,20.73,142.71,29.33
+40,gptoss20b,1,2048,2.7,30.44,35.03,cuda kernel,1,11.29,143.4,32.02
+40,gptoss20b,1,4096,5.4,31.41,36.08,cuda kernel,1,5.82,148.02,42.87
+40,gptoss20b,1,8192,10.8,45.76,50.32,cuda kernel,2,4.24,142.09,95.39
+40,gptoss20b,1,16384,21.6,66.63,71.23,cuda kernel,4,3.09,188.39,177.08
+40,gptoss20b,1,32768,43.2,105.3,110.0,cuda kernel,8,2.44,343.92,330.57
+40,gptoss20b,1,44352,58.4,113.13,117.67,cuda kernel,8,1.94,455.75,440.37
+40,gptoss20b,1,65536,86.3,176.97,181.64,cuda kernel,4,2.05,673.75,656.12
+40,gptoss20b,1,131072,172.6,296.48,301.23,cuda kernel,4,1.72,1381.47,1365.75
+40,gptoss20b,4,1,0.0,13.39,20.24,"pytorch matmul, graph",,2541.68,193.26,13.39
+40,gptoss20b,4,128,0.7,22.88,27.48,cuda kernel,1,33.93,145.09,21.05
+40,gptoss20b,4,1024,5.4,29.51,34.17,cuda kernel,1,5.47,146.47,38.08
+40,gptoss20b,4,2048,10.8,43.65,47.19,cuda kernel,2,4.05,145.98,50.83
+40,gptoss20b,4,4096,21.6,63.77,68.61,cuda kernel,4,2.96,143.93,87.55
+40,gptoss20b,4,8192,43.2,104.71,109.72,cuda kernel,8,2.43,275.53,260.98
+40,gptoss20b,4,16384,86.3,176.03,180.85,cuda kernel,4,2.04,523.13,505.46
+40,gptoss20b,4,32768,172.6,291.19,296.12,cuda kernel,4,1.69,1065.04,1047.73
+40,gptoss20b,4,44352,233.7,396.86,401.78,cuda kernel,4,1.7,1450.57,1434.21
+40,gptoss20b,4,65536,345.3,511.43,516.31,cuda kernel,8,1.48,2130.27,2116.88
+40,gptoss20b,4,131072,690.5,991.65,996.09,cuda kernel,8,1.44,4219.84,4207.09
+40,gptoss20b,16,1,0.0,195.29,213.72,"pytorch matmul, eager",,9267.45,195.29,
+40,gptoss20b,16,128,2.7,27.02,31.81,cuda kernel,1,10.02,143.94,
+40,gptoss20b,16,1024,21.6,62.98,67.77,cuda kernel,4,2.92,144.95,
+40,gptoss20b,16,2048,43.2,103.01,107.81,cuda kernel,8,2.39,156.18,
+40,gptoss20b,16,4096,86.3,176.69,181.81,cuda kernel,4,2.05,281.15,
+40,gptoss20b,16,8192,172.6,297.04,302.2,cuda kernel,4,1.72,1035.13,
+40,gptoss20b,16,16384,345.3,514.51,519.4,cuda kernel,8,1.49,2004.77,
+40,gptoss20b,16,32768,690.5,995.62,1000.46,cuda kernel,8,1.44,4085.67,
+40,gptoss20b,16,44352,934.6,1302.83,1307.51,cuda kernel,8,1.39,5581.27,
+40,gptoss20b,16,65536,1381.0,1888.21,1892.78,cuda kernel,8,1.37,8268.55,
+40,qwen38_27b,1,1,0.0,9.71,16.56,"pytorch matmul, graph",,3686.29,56.4,9.71
+40,qwen38_27b,1,128,0.3,15.53,22.44,"pytorch matmul, graph",,46.06,59.82,15.53
+40,qwen38_27b,1,1024,2.7,25.79,33.48,"pytorch matmul, graph",,9.56,84.29,25.79
+40,qwen38_27b,1,2048,5.4,34.36,41.99,"pytorch matmul, graph",,6.37,118.95,34.36
+40,qwen38_27b,1,4096,10.8,40.94,48.67,"pytorch matmul, graph",,3.79,118.24,40.94
+40,qwen38_27b,1,8192,21.6,70.35,75.06,cuda kernel,1,3.26,116.96,68.16
+40,qwen38_27b,1,16384,43.2,108.0,112.82,cuda kernel,2,2.5,123.95,112.22
+40,qwen38_27b,1,32768,86.3,172.54,177.39,cuda kernel,4,2.0,216.84,206.6
+40,qwen38_27b,1,44352,116.8,193.1,197.73,cuda kernel,4,1.65,285.73,275.58
+40,qwen38_27b,1,65536,172.6,298.12,302.65,cuda kernel,8,1.73,399.11,389.31
+40,qwen38_27b,1,131072,345.3,534.88,525.78,cuda kernel,2,1.55,761.02,750.29
+40,qwen38_27b,4,1,0.0,9.78,16.68,"pytorch matmul, graph",,928.22,54.35,9.78
+40,qwen38_27b,4,128,1.3,18.35,25.98,"pytorch matmul, graph",,13.61,60.28,18.35
+40,qwen38_27b,4,1024,10.8,35.78,43.47,"pytorch matmul, graph",,3.32,116.18,35.78
+40,qwen38_27b,4,2048,21.6,55.55,63.63,"pytorch matmul, graph",,2.57,116.01,55.55
+40,qwen38_27b,4,4096,43.2,79.07,86.68,"pytorch matmul, graph",,1.83,115.03,79.07
+40,qwen38_27b,4,8192,86.3,142.25,149.56,"pytorch matmul, graph",,1.65,150.71,142.25
+40,qwen38_27b,4,16384,172.6,258.32,265.8,"pytorch matmul, graph",,1.5,267.22,258.32
+40,qwen38_27b,4,32768,345.3,484.02,491.83,"pytorch matmul, graph",,1.4,494.25,484.02
+40,qwen38_27b,4,44352,467.3,652.27,660.5,"pytorch matmul, graph",,1.4,664.7,652.27
+40,qwen38_27b,4,65536,690.5,919.38,924.36,cuda kernel,4,1.33,984.08,972.3
+40,qwen38_27b,16,1,0.0,54.95,88.6,"pytorch sdpa, eager",,1303.82,54.95,
+40,qwen38_27b,16,128,5.4,62.83,67.57,cuda kernel,1,11.65,115.49,
+40,qwen38_27b,16,1024,43.2,111.46,116.65,cuda kernel,2,2.58,117.02,
+40,qwen38_27b,16,2048,86.3,174.36,179.0,cuda kernel,4,2.02,154.84,
+40,qwen38_27b,16,4096,172.6,295.11,300.1,cuda kernel,8,1.71,269.59,
+40,qwen38_27b,16,8192,345.3,507.1,538.61,"pytorch matmul, eager",,1.47,507.1,
+40,qwen38_27b,16,16384,690.5,924.89,929.79,cuda kernel,4,1.34,976.97,
+80,deepseek_v2_lite,1,1,0.0,13.77,20.58,"pytorch matmul, graph",,24372.42,184.69,13.77
+80,deepseek_v2_lite,1,128,0.1,22.04,28.97,"pytorch matmul, graph",,304.77,149.74,22.04
+80,deepseek_v2_lite,1,1024,0.6,42.59,50.37,"pytorch matmul, graph",,73.62,150.09,42.59
+80,deepseek_v2_lite,1,2048,1.2,63.81,71.61,"pytorch matmul, graph",,55.15,157.57,63.81
+80,deepseek_v2_lite,1,4096,2.3,33.34,40.99,"pytorch matmul, graph",,14.41,152.76,33.34
+80,deepseek_v2_lite,1,8192,4.6,45.42,53.02,"pytorch matmul, graph",,9.81,139.27,45.42
+80,deepseek_v2_lite,1,16384,9.3,65.64,73.3,"pytorch matmul, graph",,7.09,140.1,65.64
+80,deepseek_v2_lite,1,32768,18.5,118.97,127.2,"pytorch matmul, graph",,6.43,150.42,118.97
+80,deepseek_v2_lite,1,44352,25.1,151.22,159.53,"pytorch matmul, graph",,6.03,163.05,151.22
+80,deepseek_v2_lite,1,65536,37.0,212.45,220.75,"pytorch matmul, graph",,5.74,223.03,212.45
+80,deepseek_v2_lite,1,131072,74.1,392.67,400.87,"pytorch matmul, graph",,5.3,402.9,392.67
+80,deepseek_v2_lite,4,1,0.0,12.37,19.27,"pytorch matmul, graph",,5473.62,181.89,12.37
+80,deepseek_v2_lite,4,128,0.3,24.95,32.06,"pytorch matmul, graph",,86.25,137.43,24.95
+80,deepseek_v2_lite,4,1024,2.3,47.14,54.95,"pytorch matmul, graph",,20.37,136.11,47.14
+80,deepseek_v2_lite,4,2048,4.6,74.76,82.56,"pytorch matmul, graph",,16.15,159.32,74.76
+80,deepseek_v2_lite,4,4096,9.3,59.23,67.14,"pytorch matmul, graph",,6.4,138.1,59.23
+80,deepseek_v2_lite,4,8192,18.5,100.94,109.15,"pytorch matmul, graph",,5.45,135.64,100.94
+80,deepseek_v2_lite,4,16384,37.0,167.53,175.81,"pytorch matmul, graph",,4.52,177.79,167.53
+80,deepseek_v2_lite,4,32768,74.1,319.71,327.83,"pytorch matmul, graph",,4.32,329.02,319.71
+80,deepseek_v2_lite,4,44352,100.2,423.03,431.45,"pytorch matmul, graph",,4.22,436.59,423.03
+80,deepseek_v2_lite,4,65536,148.1,591.87,600.14,"pytorch matmul, graph",,4.0,602.45,591.87
+80,deepseek_v2_lite,4,131072,296.2,1197.27,1205.89,"pytorch matmul, graph",,4.04,1210.14,1197.27
+80,deepseek_v2_lite,16,128,1.2,245.46,250.38,cuda kernel,1,212.14,,
+80,deepseek_v2_lite,16,1024,9.3,299.33,292.84,cuda kernel,1,32.34,,
+80,deepseek_v2_lite,16,2048,18.5,295.66,300.6,cuda kernel,1,15.97,,
+80,deepseek_v2_lite,16,4096,37.0,461.66,466.7,cuda kernel,2,12.47,,
+80,deepseek_v2_lite,16,8192,74.1,733.35,738.43,cuda kernel,4,9.9,,
+80,deepseek_v2_lite,16,16384,148.1,1289.58,1294.36,cuda kernel,2,8.71,,
+80,deepseek_v2_lite,16,32768,296.2,2102.6,2107.46,cuda kernel,4,7.1,,
+80,deepseek_v2_lite,16,44352,400.9,2784.05,2789.03,cuda kernel,4,6.94,,
+80,deepseek_v2_lite,16,65536,592.4,3538.13,3542.74,cuda kernel,4,5.97,,
+80,gptoss20b,1,1,0.0,11.65,18.46,"pytorch matmul, graph",,11598.8,186.36,11.65
+80,gptoss20b,1,128,0.1,18.36,25.09,"pytorch matmul, graph",,142.81,138.6,18.36
+80,gptoss20b,1,1024,1.0,29.37,33.92,cuda kernel,1,28.56,141.21,28.96
+80,gptoss20b,1,2048,2.1,29.8,34.27,cuda kernel,1,14.49,141.05,31.51
+80,gptoss20b,1,4096,4.1,30.51,34.96,cuda kernel,1,7.42,140.88,42.82
+80,gptoss20b,1,8192,8.2,43.54,48.1,cuda kernel,2,5.29,137.62,95.69
+80,gptoss20b,1,16384,16.5,63.68,68.31,cuda kernel,4,3.87,187.66,175.29
+80,gptoss20b,1,32768,32.9,103.54,108.44,cuda kernel,8,3.15,340.98,327.83
+80,gptoss20b,1,44352,44.5,108.16,113.06,cuda kernel,8,2.43,451.58,437.7
+80,gptoss20b,1,65536,65.8,170.02,174.94,cuda kernel,4,2.58,663.72,651.71
+80,gptoss20b,1,131072,131.7,281.77,286.47,cuda kernel,4,2.14,1344.01,1331.21
+80,gptoss20b,4,1,0.0,12.81,19.52,"pytorch matmul, graph",,3188.43,187.31,12.81
+80,gptoss20b,4,128,0.5,20.87,27.6,"pytorch matmul, graph",,40.58,139.11,20.87
+80,gptoss20b,4,1024,4.1,33.0,37.51,cuda kernel,1,8.02,140.62,37.01
+80,gptoss20b,4,2048,8.2,45.69,49.34,cuda kernel,2,5.55,142.24,48.35
+80,gptoss20b,4,4096,16.5,65.23,69.88,cuda kernel,4,3.96,139.31,80.5
+80,gptoss20b,4,8192,32.9,104.32,109.16,cuda kernel,8,3.17,266.88,253.51
+80,gptoss20b,4,16384,65.8,166.2,170.97,cuda kernel,4,2.52,506.89,491.81
+80,gptoss20b,4,32768,131.7,271.36,276.25,cuda kernel,4,2.06,1016.92,1000.36
+80,gptoss20b,4,44352,178.2,365.94,370.64,cuda kernel,8,2.05,1375.52,1359.02
+80,gptoss20b,4,65536,263.3,466.28,471.08,cuda kernel,8,1.77,2021.12,2007.69
+80,gptoss20b,4,131072,526.6,904.69,909.37,cuda kernel,8,1.72,4015.33,3999.65
+80,gptoss20b,16,1,0.0,16.65,23.41,"pytorch matmul, graph",,1036.05,189.77,16.65
+80,gptoss20b,16,128,2.1,27.53,35.04,"pytorch matmul, graph",,13.38,138.97,27.53
+80,gptoss20b,16,1024,16.5,71.33,76.03,cuda kernel,4,4.33,139.51,78.62
+80,gptoss20b,16,2048,32.9,110.45,115.27,cuda kernel,8,3.36,142.36,129.1
+80,gptoss20b,16,4096,65.8,177.74,182.43,cuda kernel,4,2.7,254.04,240.78
+80,gptoss20b,16,8192,131.7,282.36,287.26,cuda kernel,4,2.14,984.69,968.07
+80,gptoss20b,16,16384,263.3,475.5,480.28,cuda kernel,8,1.81,1905.31,1890.39
+80,gptoss20b,16,32768,526.6,908.62,913.22,cuda kernel,8,1.73,3887.15,3872.48
+80,gptoss20b,16,44352,712.8,1188.12,1192.87,cuda kernel,8,1.67,5297.65,5281.18
+80,gptoss20b,16,65536,1053.2,1727.85,1732.14,cuda kernel,8,1.64,,
+80,gptoss20b,16,131072,2106.4,3410.76,3415.39,cuda kernel,8,1.62,,
+80,qwen38_27b,1,1,0.0,9.91,17.19,"pytorch matmul, graph",,4933.23,59.0,9.91
+80,qwen38_27b,1,128,0.3,15.34,22.55,"pytorch matmul, graph",,59.66,65.27,15.34
+80,qwen38_27b,1,1024,2.1,25.29,33.41,"pytorch matmul, graph",,12.29,81.78,25.29
+80,qwen38_27b,1,2048,4.1,33.62,41.66,"pytorch matmul, graph",,8.17,132.21,33.62
+80,qwen38_27b,1,4096,8.2,39.96,47.88,"pytorch matmul, graph",,4.86,129.38,39.96
+80,qwen38_27b,1,8192,16.5,64.87,73.11,"pytorch matmul, graph",,3.94,128.43,64.87
+80,qwen38_27b,1,16384,32.9,104.8,109.59,cuda kernel,2,3.18,127.81,106.74
+80,qwen38_27b,1,32768,65.8,161.45,166.32,cuda kernel,4,2.45,209.63,198.19
+80,qwen38_27b,1,44352,89.1,176.91,178.44,cuda kernel,4,1.99,274.79,263.67
+80,qwen38_27b,1,65536,131.7,292.02,292.68,cuda kernel,2,2.22,381.97,371.01
+80,qwen38_27b,1,131072,263.3,477.31,475.67,cuda kernel,2,1.81,728.42,717.8
+80,qwen38_27b,4,1,0.0,9.59,16.35,"pytorch matmul, graph",,1193.48,52.84,9.59
+80,qwen38_27b,4,128,1.0,17.95,25.62,"pytorch matmul, graph",,17.45,64.26,17.95
+80,qwen38_27b,4,1024,8.2,33.23,41.05,"pytorch matmul, graph",,4.04,125.9,33.23
+80,qwen38_27b,4,2048,16.5,49.87,58.08,"pytorch matmul, graph",,3.03,122.28,49.87
+80,qwen38_27b,4,4096,32.9,69.84,77.3,"pytorch matmul, graph",,2.12,126.19,69.84
+80,qwen38_27b,4,8192,65.8,126.23,133.65,"pytorch matmul, graph",,1.92,135.23,126.23
+80,qwen38_27b,4,16384,131.7,225.81,233.71,"pytorch matmul, graph",,1.72,235.08,225.81
+80,qwen38_27b,4,32768,263.3,419.17,427.31,"pytorch matmul, graph",,1.59,429.62,419.17
+80,qwen38_27b,4,44352,356.4,564.01,572.1,"pytorch matmul, graph",,1.58,575.58,564.01
+80,qwen38_27b,4,65536,526.6,809.73,813.26,cuda kernel,4,1.54,845.96,833.42
+80,qwen38_27b,4,131072,1053.2,1508.58,1512.95,cuda kernel,8,1.43,1690.84,1678.9
+80,qwen38_27b,16,1,0.0,10.91,17.93,"pytorch matmul, graph",,339.44,57.51,10.91
+80,qwen38_27b,16,128,4.1,24.47,32.5,"pytorch matmul, graph",,5.95,123.79,24.47
+80,qwen38_27b,16,1024,32.9,74.82,82.45,"pytorch matmul, graph",,2.27,113.6,74.82
+80,qwen38_27b,16,2048,65.8,128.26,135.82,"pytorch matmul, graph",,1.95,138.63,128.26
+80,qwen38_27b,16,4096,131.7,225.19,233.28,"pytorch matmul, graph",,1.71,235.11,225.19
+80,qwen38_27b,16,8192,263.3,435.16,442.9,"pytorch matmul, graph",,1.65,445.38,435.16
+80,qwen38_27b,16,16384,526.6,817.74,822.45,cuda kernel,4,1.55,849.22,837.52
+80,qwen38_27b,16,32768,1053.2,1508.9,1513.46,cuda kernel,8,1.43,1713.19,1700.23
+80,qwen38_27b,16,44352,1425.5,2079.75,2084.34,cuda kernel,4,1.46,2334.23,2322.17

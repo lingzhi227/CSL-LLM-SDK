@@ -1,0 +1,211 @@
+// dcell.csl: weight cell of the drafter (docs/drafter.md section 5). 64 hidden values of its column; of its row: 24 MLP channels, 8 dims of a head (in 16 of 26 rows), 32 hidden values of one or two layers of the target,
+// and 48 to 192 tokens of the short vocabulary.
+//
+// A pass is a fixed sequence of phases. A phase: a packet comes in (from the column's mid PE or the row PE), its tiles (csl/dtile.csl) are applied to it, the sums go into a reduce (along the row or the column). The next
+// packet is the answer to the sums, so that one buffer for values and one for sums are enough. C context positions, P positions of a block (0: only K and V of the context are made), T = C + P.
+//     phase       in                                                 tiles                                  out
+//     CMD         column: [C | P << 4, ..] 3 words                   -                                      row: zeros (the lane PE at the row's end adds its packets: 32 C per source)
+//     SRC         row: the same in f16                               2 per source                           column: 64 C
+//     EMB         row: the anchor's embedding, f16 (P > 0, strip 1)  -                                      column: 64 (P > 0): its values that belong to the column, zeros elsewhere
+//     FEAT        column: f(t), kept for all layers                  -                                      -
+//     per layer:
+//     ATT         column: x (P > 0)                                  q | k | v, on f and x                  row: [T][q 8 | k 8 | v 8]        (rows without a part of a head: x is dropped, nothing goes out)
+//     OUT         row: attention output [P][8]                       o                                      column: [P][64]                  (these rows: zeros)
+//     MLP         column: x                                          2 halves of gate | up                  row: [P][gate 24 | up 24]
+//     DOWN        row: activations [P][24]                           down                                   column: [P][64]
+//     VOC         column: x, positions 1 ..                          2 halves per part of 48 tokens         row: [P - 1][48], part after part
+// A position's values in a packet are followed by the sums of its K-quant blocks (64 values: 2; 32 or 8: 1 and a zero; activations: none).
+//
+// The embedding comes later than the target's hidden vectors, and only the first layer's input needs it. So it has a row reduce of its own (strip 1; zeros again, started when the first one has left), which waits while the cell
+// works on the sources.
+// One tile buffer: the next tile is decoded as soon as the sums are under way, while the fabric works. Nothing that comes in the meantime could be used without it, and the reduces hand over without a task
+// (csl/lib/reduce_stream.csl), so the decode runs through. The tiles stand in w in the order of their use.
+//
+// Host symbols: w (u16): the tiles' words, sources [2 halves each], per layer [(q|k|v, o), gate|up 2 halves, down], then the vocabulary's parts [2 halves each] (gen/draft_pack.cell_words); its last two words are the cell's role: bit 0 a part
+// of a head, bit 1 two sources (strip 1), bit 2 this cell passes on 32 values of the embedding, bit 3 they are the second half of the column's; second word: parts of the vocabulary.
+param memcpy_params;
+param NL: u16;                       // layers
+param PM: u16;                       // most positions of a block, and of context in a pass
+param NW: u16;                       // words of the tiles
+param DBG: bool;                     // time stamps of the phases: stats (u32) [phase][packet in, first tile begun, sums under way], of the last pass's last layer
+param cm; param cm_res;              // column multicast (receiver)
+param cr; param cr_res;              // column reduce
+param rm; param rm_res;              // row multicast (receiver)
+param rr; param rr_res;              // row reduce
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const cmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = cm, .res = cm_res });
+const crd = @import_module("lib/reduce_stream.csl", .{ .cfg = cr, .res = cr_res });
+const rmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = rm, .res = rm_res });
+const rrd = @import_module("lib/reduce_stream.csl", .{ .cfg = rr, .res = rr_res });
+const tl = @import_module("dtile.csl", .{});
+const tsc = @import_module("<time>");
+
+var w: [NW + 2]u16 align(4) = @zeros([NW + 2]u16);
+var w_ptr: [*]u16 = &w;
+
+const XF: u16 = 66;                                  // f16 of a position in a packet of the column: 64 values, 2 sums
+const X0: u16 = PM * XF;                             // the block's packets start here, the features end here; the command and the sources' packet stand at 0
+var xs: [2 * PM * XF]f16 align(16) = @zeros([2 * PM * XF]f16);
+var acc: [64 * PM]f32 align(16) = @zeros([64 * PM]f32);
+var zero: [32]f32 align(8) = @zeros([32]f32);        // this cell's part of the embedding's row reduce
+
+// ---- phases (columns: CMD, SRC, FEAT, ATT, OUT, MLP, DOWN, VOC, EMB)
+const CMD: u16 = 0; const SRC: u16 = 1; const FEAT: u16 = 2; const ATT: u16 = 3; const OUT: u16 = 4; const MLP: u16 = 5; const DOWN: u16 = 6; const VOC: u16 = 7; const EMB: u16 = 8;
+const IN   = [9]u16 {  3, 17, 33, 33,     5,   33,   12,   33, 16 };             // words of a position's packet;  SRC, OUT, DOWN, EMB come along the row, the others along the column, and the sums leave the other way
+const ROW  = [9]bool { false, true, false, false, true, false, true, false, true };
+const SUMS = [9]u16 {  32, 64, 0,  24,    64,  48,   64,   48, 64 };             // f32 of a position's sums: distance from position to position
+// tiles: format, words of the codes, of everything; inputs, inputs of a block;  outputs: as many as sums, sources 32
+const KIND = [9]u16 {  0, 4,  0,   tl.QKV, 4,  4,    6,    5, 0 };
+const CODE = [9]u16 {  0, 256, 0,  448,   128, 384,  576,  512, 0 };
+const ALL  = [9]u16 {  0, 320, 0,  544,   256, 480,  704,  608, 0 };
+const INP  = [9]u16 {  0, 32, 0,   64,    8,   32,   24,   32, 0 };
+const BLK  = [9]u16 {  0, 32, 0,   16,    8,   32,   16,   32, 0 };
+const SX   = [9]u16 {  0, 34, 0,   XF,    10,  XF,   24,   XF, 0 };             // f16 from position to position (the last two are the sums of its values, or a sum and a zero)
+var n_in  = [9]u16 { 1, 0, 0, 0, 0, 0, 0, 0, 0 };       // positions in the phases' packets, and with sums (set for every pass)
+var n_out = [9]u16 { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+var n_tiles = [9]u16 { 0, 0, 0, 0, 0, 2, 1, 2, 0 };
+
+var stats = @zeros([if (DBG) 27 else 1]u32);
+var stats_ptr: [*]u32 = &stats;
+var t_words = @zeros([2]u32);
+noinline fn now(k: u16) void { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[3 * ph + k] = t_words[0]; }
+fn stamp(k: u16) void { if (DBG) { now(k); } }
+
+var ph: u16 = CMD; var l: u16 = 0; var part: u16 = 0;
+var C: u16 = 1; var P: u16 = 0;
+var wp: u16 = 0;                                     // first word of the tile under way
+
+noinline fn new_pass() void {
+  const w0 = @ptrcast([*]u16, &xs);
+  C = w0[0] & 15; P = w0[0] >> 4;
+  const on = w[NW] & 1;
+  const ns = 1 + ((w[NW] >> 1) & 1);
+  const b: u16 = if (P > 0) 1 else 0;
+  l = 0; part = 0;
+  e_next = b * (ns - 1) == 1;
+  n_in[SRC] = C * ns; n_in[FEAT] = C; n_in[ATT] = P; n_in[OUT] = P * on; n_in[MLP] = P; n_in[DOWN] = P; n_in[VOC] = P - b;
+  n_in[EMB] = b * (ns - 1);
+  n_out[CMD] = C * ns; n_out[SRC] = C; n_out[EMB] = b; n_out[ATT] = (C + P) * on; n_out[OUT] = P; n_out[MLP] = P; n_out[DOWN] = P; n_out[VOC] = P - b;
+}
+noinline fn behind(q: u16) u16 {                     // the phase after q
+  if (q == DOWN) { return if (l + 1 < NL) ATT else VOC; }
+  if (q == EMB) { return FEAT; }
+  if (P == 0) {
+    if (q == ATT) { return if (l + 1 < NL) ATT else CMD; }
+    if (q == FEAT and n_tiles[ATT] == 0) { return CMD; }
+  } else if (q == SRC) { return EMB; }
+  return (q + 1) & 7;
+}
+
+fn outs(q: u16) u16 { return if (q == SRC) 32 else SUMS[q]; }
+noinline fn decode(q: u16) void { tl.decode(tl.at(&w, wp), INP[q] * outs(q), KIND[q]); }
+
+// ---- a phase
+var vals: bool = false;                              // its packet is there
+var busy: bool = false;                              // the last reduce has not left
+var k: u16 = 0;                                      // its tile under way
+
+noinline fn arm() void {                             // the packet of the phase
+  const n = IN[ph] * n_in[ph];
+  vals = n == 0;                                     // (attention of a pass without a block, output of a row without attention, embedding outside strip 1)
+  if (vals) { return; }
+  const to = @ptrcast([*]u32, &xs[if (ph < FEAT or ph == EMB) @as(u16, 0) else if (ph == FEAT) X0 - C * XF else X0]);
+  if (ROW[ph]) { rmc.arm_n(to, n); } else { cmc.arm_n(to, n); }
+}
+task got_c() void { vals = true; stamp(0); go(); }
+task got_r() void { vals = true; stamp(0); go(); }
+
+noinline fn apply() void {                           // tile k of the phase
+  const q = ph;
+  const code = tl.at(&w, wp + CODE[q]);              // its steps, and behind them its mins
+  const no = outs(q); const sx = SX[q]; const sy = SUMS[q];
+  const np = if (q == SRC) C else n_out[q];
+  var x: u16 = X0;                                   // the first value, the first position's sum
+  var y = @ptrcast([*]f32, &acc);
+  if (q == ATT) { x -= C * XF; }
+  if (q == SRC) { x = (k >> 1) * C * sx; y = @ptrcast([*]f32, &acc[(k & 1) << 5]); }
+  var sum = x + sx - 2;
+  if (no == 48) { x += k << 5; sum += k; }           // (the halves of the column's values)
+  var b: u16 = 0;
+  var from: u16 = 0;
+  while (from < INP[q]) : (b += 1) {
+    const left = INP[q] - from;
+    const ni = if (left < BLK[q]) left else BLK[q];
+    tl.block(tl.at(&tl.tile, from * no), ni, no, if (q == ATT) tl.qkv_steps(code, b) else tl.at(code, b * no), @ptrcast([*]f16, &xs[x + from]), sx, np, y, sy);
+    from += ni;
+  }
+  if (q == DOWN) { return; }
+  b = if (q == ATT) 2 else 1;
+  const mo = if (q == ATT) @as(u16, 16) else no;
+  var m = tl.at(code, if (q == ATT) @as(u16, 32) else no);
+  while (b > 0) : (b -= 1) { tl.mins(m, mo, @ptrcast([*]f16, &xs[sum]), sx, np, y, sy); m = tl.at(m, mo); sum += 1; }
+}
+
+noinline fn go() void {                              // whatever can be done now
+  while (vals and !busy) {
+    const q = ph;
+    if (q == CMD) { new_pass(); }
+    const n = SUMS[q] * n_out[q];
+    const nt = n_tiles[q];
+    stamp(1);
+    if (n > 0) { @fmovs(tl.f32_at(&acc, n), 0.0); }
+    k = 0;
+    while (k < nt) {                                 // the first tile stands in the buffer already
+      apply();
+      wp += ALL[q];
+      k += 1;
+      if (k < nt) { decode(q); }
+    }
+    if (q == EMB and (w[NW] & 4) != 0) {             // the embedding's values that belong to this column
+      @fh2s(tl.f32_at(@ptrcast([*]f32, &acc[(w[NW] & 8) << 2]), 32), tl.f16_at(@ptrcast([*]u16, &xs), 32));
+    }
+    if (n > 0) {
+      stamp(2);
+      busy = true;
+      if (ROW[q]) { crd.start_n(&acc, n); } else { rrd.start_n(&acc, n); }
+    }
+    if (q == VOC) { part += 1; if (part < w[NW + 1]) { decode(VOC); continue; } }
+    ph = behind(q);
+    if (ph == ATT and q != FEAT) { l += 1; if (P == 0) { wp += 256 + 2 * 480 + 704; } }
+    arm();
+    if (nt > 0) {                                    // the next tile: of the next phase that has one
+      var f = ph;
+      while (true) { if (f == CMD) { wp = 0; } if (n_tiles[f] > 0) { break; } f = behind(f); }
+      decode(f);
+    }
+  }
+}
+task c_gone() void { busy = false; go(); }
+var e_next: bool = false;                            // the embedding's row reduce is to follow the first one
+var e_out: bool = false;                             // it is under way: nobody waits for it
+task r_gone() void {
+  if (e_out) { e_out = false; return; }
+  if (e_next) { e_next = false; e_out = true; rrd.start_n(&zero, 32); }
+  busy = false;
+  go();
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) {
+    armed = true;
+    if (DBG) { tsc.enable_tsc(); }
+    n_tiles[SRC] = 2 + (w[NW] & 2); n_tiles[ATT] = w[NW] & 1; n_tiles[OUT] = w[NW] & 1;
+    decode(SRC);
+    arm();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+
+comptime {
+  @bind_local_task(got_c, @get_local_task_id(cm_res.done));
+  @bind_local_task(got_r, @get_local_task_id(rm_res.done));
+  @bind_local_task(c_gone, @get_local_task_id(cr_res.done));
+  @bind_local_task(r_gone, @get_local_task_id(rr_res.done));
+  @export_symbol(w_ptr, "w");
+  if (DBG) { @export_symbol(stats_ptr, "stats"); }
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

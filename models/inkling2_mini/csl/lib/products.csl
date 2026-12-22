@@ -1,0 +1,21 @@
+// products.csl: out += T x, an f16 matrix times an f16 vector into f32 sums. No fabric, no tasks.
+//   out[0 .. rows) += sum over the n inputs c of column c of T (rows contiguous values) times x[c], one f32 rounding per addition, inputs in order. rows * .5 + 5 cycles per input.
+// run(.., xs: a descriptor of the n scalars): they need not be contiguous.
+const g_dst = @get_dsr(dsr_dest, 2);
+const g_acc = @get_dsr(dsr_src0, 2);
+const g_col = @get_dsr(dsr_src1, 2);
+fn mac(x: f16) void { @fmachs(g_dst, g_acc, g_col, x); }
+fn load(out: [*]f32, rows: u16, t: [*]u16) void {
+  const o = @get_dsd(mem1d_dsd, .{ .base_address = out, .extent = rows });
+  @load_to_dsr(g_dst, o, .{ .save_address = false });
+  @load_to_dsr(g_acc, o, .{ .save_address = false });
+  @load_to_dsr(g_col, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, t), .extent = rows }), .{ .save_address = true });
+}
+noinline fn run(out: [*]f32, rows: u16, t: [*]u16, xs: [*]f16, n: u16) void {
+  load(out, rows, t);
+  @map(mac, @get_dsd(mem1d_dsd, .{ .base_address = xs, .extent = n }));
+}
+noinline fn run_stride(out: [*]f32, rows: u16, t: [*]u16, xs: [*]f16, n: u16, stride: i8) void {
+  load(out, rows, t);
+  @map(mac, @get_dsd(mem1d_dsd, .{ .base_address = xs, .extent = n, .stride = stride }));
+}

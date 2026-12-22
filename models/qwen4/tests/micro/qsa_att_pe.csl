@@ -1,0 +1,89 @@
+// csl/qsa/att.csl on data from the host, one function per launch; cycles in tm
+param memcpy_params; param SF: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const SG: u16 = (SF + 3) >> 2;
+const k = @import_module("../../csl/qsa/att.csl", .{ .SF = SF, .SG = SG });
+const f = @import_module("../../csl/qsa/fill.csl", .{ .SF = SF, .SG = SG });
+var w: [136]i16 align(16) = @zeros([136]i16);
+var ctl = @zeros([2]f32);
+var blk = @zeros([4]u16);
+var tm = @zeros([3]u32);
+var p_p1: [*]f16 = &k.p1;
+var p_p2: [*]f16 = &k.p2;
+var p_raw: [*]f16 = &k.raw;
+var p_rq: [*]f16 = &k.rq;
+var p_blk: [*]u16 = &blk;
+var p_w: [*]i16 = &w;
+var p_score: [*]f32 = &k.score;
+var p_acc: [*]f32 = &k.acc;
+var p_ctl: [*]f32 = &ctl;
+var p_tm: [*]u32 = &tm;
+var tb = @zeros([2]u32); var hs: u16 = 0;
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &tb)); return tb[0]; }
+fn u_(p: [*]f16) [*]u16 { return @ptrcast([*]u16, p); }
+fn mix(x: u16) void { hs = hs * 25173 + x; }
+fn hash(p: [*]u16, n: u16) u32 {
+  hs = 0;
+  @map(mix, @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }));
+  return @as(u32, hs);
+}
+
+fn f_init() void {
+  tsc.enable_tsc();
+  k.init();
+  f.slice(77, &k.kv, &k.ex, &k.ix, u_(&k.is), u_(&k.part), u_(&k.raw));
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run(what: i16, n: i16, fresh: i16) void {
+  const a = @as(u16, n);
+  const slot = a >> 2;
+  const qp = a & 3;
+  const fr = @as(u16, fresh);
+  if (what == 9) {
+    tm[1] = (hash(&k.kv, SF * 64) << 16) | hash(&k.ex, SF * 2);
+    tm[2] = (hash(&k.ix, 8 * SG) << 16) | hash(u_(&k.is), SG);
+    sys_mod.unblock_cmd_stream();
+    return;
+  }
+  tm[0] = now();
+  if (what == 0) { } else if (what == 1) {
+    k.index_sums(SG);
+  } else if (what == 2) {
+    k.score_chunk(&k.score, &blk, a, fr);
+  } else if (what == 3) {
+    k.value_chunk(&w, &blk, a, fr, true);
+  } else if (what == 4) {
+    k.value_chunk(&w, &blk, a, fr, false);
+  }
+  else if (what == 5) {
+    k.store(qp, ctl[0]);
+  } else if (what == 6) {
+    k.encode(slot, 0);
+    k.encode(slot, 1);
+    k.encode(slot, 2);
+    k.encode(slot, 3);
+  } else if (what == 7) {
+    k.store_index(slot >> 2, qp);
+  } else if (what == 8) {
+    k.index_sums(16);
+  }
+  tm[1] = now();
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(p_p1, "p1");
+  @export_symbol(p_p2, "p2");
+  @export_symbol(p_raw, "raw");
+  @export_symbol(p_rq, "rq");
+  @export_symbol(p_blk, "blk");
+  @export_symbol(p_w, "w");
+  @export_symbol(p_score, "score");
+  @export_symbol(p_acc, "acc");
+  @export_symbol(p_ctl, "ctl");
+  @export_symbol(p_tm, "tm");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

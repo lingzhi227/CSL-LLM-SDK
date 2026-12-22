@@ -1,0 +1,266 @@
+// cell.csl: weight cell of a region (docs/design.md section 6).
+//
+// The cell of row i and column j holds, for every layer of the region, what meets hidden values 16 i .. 16 i + 15 and channels 4 j .. 4 j + 3 (experts) or the column's 32 outputs and 12 inputs (attention).
+//
+// Attention block
+//   [tag | xq | xk | xv] from the row (3 x 16 f16) -> 32 sums up the column -> 12 f16 from the column -> 16 sums into the row reduce
+// Expert block
+//   [tag | P] (the states, [input 16][slot 6] f16): the router columns multiply them with their 4 experts' router weights, 24 sums up the column;  [x 16 f16];  [4 ids] twice (the first four do not wait for the others):
+//   products of the chosen slices, 64 sums up the column -> 32 activations from the column -> 16 sums into the row reduce
+// Gated (tag's pass > 0, looped layers): both blocks start with [tag | P]. The column's rank, one of the numbers z of one gate, is made here: 6 sums up the column, z comes back, F z and G z go into a row reduce of
+//   [gate][f | g][16] (attention: 3 gates, experts: 1). Columns without a rank for the block send zeros. Then the block goes on with x, which depends on the gate; the router's products are made from x (4 sums).
+//
+// Host symbol w (u16): [role of the column's rank: 0 q, 1 k, 2 v, 3 experts, 4 none | filler], then layers of a kind one after the other
+//   expert layers: A slices 0 .. EX - 1, B slices 0 .. EX - 1 (formats and kernels: csl/nvfp4.csl, csl/mxfp8.csl)
+//   attention layers (f16): q and gate [input 16][24], k [16][4], v [16][4], o [12][output 16]
+//   GATES: ranks, per layer [Du 16 | Dm 16 | F 16 | G 16]
+//   RT: router weights, per layer [input 16][expert 4]
+//
+// A two-level reduce needs a short task between its parts (csl/lib/reduce.csl), so long work starts when that is over (free_again). The expansion of the B slices is hidden behind the column reduce.
+param memcpy_params;
+param NB: u16;             // blocks per visit
+param MOE: u16;            // bit b: block b is an expert block, else attention
+param LM: u16;             // expert blocks
+param GATES: bool;         // a region of looped layers
+param RT: bool;            // a router column
+param FMT: u16;            // 4: NVFP4, 8: MXFP8
+param EX: u16;             // experts held: 128 (tests: a smaller power of two, an expert's id is taken modulo it)
+param LOOP: bool;          // the visits are not tied to launches (closed token loop)
+param a_mc; param a_mc_res;
+param a_rd; param a_rd_res;
+param b_mc; param b_mc_res;
+param b_rd; param b_rd_res;
+param t_more_id: u16;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const amc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = a_mc, .res = a_mc_res });
+const ard = @import_module("lib/reduce.csl", .{ .cfg = a_rd, .res = a_rd_res, .free = free_again });
+const bmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = b_mc, .res = b_mc_res });
+const brd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = b_rd, .res = b_rd_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const tile_config = @import_module("<tile_config>");
+const ex = @import_module(if (FMT == 4) "nvfp4.csl" else "mxfp8.csl", .{ .EX = EX, .ids = &ids, .w = &w });
+const pr = @import_module("lib/products.csl");
+
+const t_more = @get_local_task_id(t_more_id);
+const X: u16 = 16;
+const LA: u16 = NB - LM;                             // attention blocks
+const AS: u16 = if (FMT == 4) 36 else 66; const BS: u16 = if (FMT == 4) 24 else 36;          // words of a slice (ex.AS, ex.BS)
+const MW: u16 = EX * (AS + BS);                      // words of an expert layer
+const TW: u16 = X * 32 + 12 * X;                     // and of an attention layer
+const RW: u16 = 4 * X;                               // of a rank and of a router tile
+const W0: u16 = 2;
+const AT_A: u16 = W0 + LM * MW;
+const AT_R: u16 = AT_A + LA * TW;                    // ranks, one per pair of blocks of a layer
+const NR: u16 = if (GATES) (if (LM > LA) LM else LA) else 0;
+const AT_RT: u16 = AT_R + NR * RW;
+const NW: u16 = AT_RT + (if (RT) LM * RW else 0);
+
+var w: [NW]u16 align(4) = @zeros([NW]u16);
+var w_ptr: [*]u16 = &w;
+const STAMPS: bool = !LOOP;
+var stats = @zeros([if (STAMPS) 10 else 1]u32);      // TSC: expert block 0 P in, 1 x in, 2 ids in, 3 A sums done, 4 activations in, 5 B sums done;  attention 6 x in, 7 sums done, 8 o in, 9 o sums done
+var stats_ptr: [*]u32 = &stats;
+
+var packet = @zeros([49]u32);                        // [tag | P], or [tag | xq xk xv]
+var xs = @zeros([8]u32);                             // an expert block's x
+var ids = @zeros([2]u32);
+var acts = @zeros([16]u32);                          // from the column: activations, o, or z
+var acc_a: [64]f32 align(16) = @zeros([64]f32);
+var rs: [24]f32 align(8) = @zeros([if (RT) 24 else 1]f32);
+var zs: [12]f32 align(8) = @zeros([if (GATES) 12 else 1]f32);
+const FG: u16 = if (GATES) 96 else X;
+var acc_b: [FG]f32 align(8) = @zeros([FG]f32);
+
+var b: u16 = 0;                                      // block
+var moe: bool = false;
+var gated: bool = false;
+var part: u16 = 0;                                   // packets of the row so far
+var z_next: bool = false;                            // the next word from the column is z
+var tiles: bool = false;                             // the B phase's weights are ready
+var acts_in: bool = false;
+var ended: bool = false;                             // the totals have left
+var at_m: u16 = 0; var at_a: u16 = 0; var lm: u16 = 0; var la: u16 = 0;
+
+var t_words = @zeros([2]u32);
+fn stamp(comptime k: u16) void {
+  if (STAMPS) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[k] = t_words[0]; }
+}
+fn pw(p: [*]u16, at: u16) [*]u16 { return @ptrcast([*]u16, &p[at]); }
+fn fp(p: [*]u32, at: u16) [*]f16 { return @ptrcast([*]f16, &p[at]); }
+fn fa(p: [*]f32, at: u16) [*]f32 { return @ptrcast([*]f32, &p[at]); }
+noinline fn clear(p: [*]f32, n: u16) void { @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }), 0.0); }
+
+// ---- the lines ----
+noinline fn next_row(to: [*]u32, n: u16) void { amc.arm_n(to, n); }
+noinline fn next_col(n: u16) void { bmc.arm_n(&acts, n); }
+var a_busy: bool = false; var a_len: u16 = 0;        // the column reduce under way, and one that waits for its end
+var a_wait: u16 = 0; var a_ptr: [*]f32 = &acc_a;
+noinline fn column(y: [*]f32, n: u16) void {
+  if (a_busy) { a_ptr = y; a_wait = n; return; }
+  a_busy = true; a_len = n;
+  ard.start_n(y, n);
+}
+task a_done() void {
+  a_busy = false;
+  if (a_wait > 0) { const n = a_wait; a_wait = 0; column(a_ptr, n); return; }
+  block_end();
+}
+noinline fn row(n: u16) void { brd.start_n(&acc_b, n); }                       // (never while another one is under way: z_phase)
+task b_done() void {
+  if (GATES) { if (z_phase) { z_phase = false; clear(&acc_b, FG); work_b(); return; } }              // the gates' numbers have left
+  ended = true;
+  block_end();
+}
+
+// ---- the gate phase ----
+var z_phase: bool = false;                           // acc_b belongs to the gates' numbers
+fn rank() [*]u16 { return pw(&w, AT_R + (if (moe) lm else la) * RW); }
+fn mine() bool { return if (moe) w[0] == 3 else w[0] < 3; }
+fn z_sums() void {                                   // [Du . S in the first four slots of the fabric's order | Dm . S in the last two]
+  if (GATES) {
+    clear(&zs, 12);
+    if (mine()) {
+      const r = rank();
+      pr.run(&zs, 6, @ptrcast([*]u16, &packet[1]), @ptrcast([*]f16, r), X);
+      pr.run(fa(&zs, 6), 6, @ptrcast([*]u16, &packet[1]), @ptrcast([*]f16, pw(r, X)), X);
+      zs[4] = zs[10]; zs[5] = zs[11];
+    }
+    z_phase = true; z_next = true;
+    next_col(1);
+    column(&zs, 6);
+  }
+}
+fn z_in() void {
+  if (GATES) {
+    z_next = false;
+    if (mine()) { pr.run(fa(&acc_b, if (moe) 0 else 32 * w[0]), 32, pw(rank(), 2 * X), fp(&acts, 0), 1); }
+    row(if (moe) 32 else 96);
+    next_col(if (moe) X else 6);
+  }
+}
+
+// ---- packets of the row ----
+task got_row() void {
+  part += 1;
+  if (part == 1) { gated = GATES and (packet[0] & 0x300000) != 0; }
+  if (moe) { experts(); } else { attention(); }
+}
+fn experts() void {
+  if (part == 1) {                                   // [tag | P]
+    stamp(0);
+    next_row(&xs, 8);
+    if (gated) { z_sums(); return; }
+    next_col(X);
+    if (RT) {                                        // the router's products of every state
+      clear(&rs, 24);
+      const r = @ptrcast([*]f16, pw(&w, AT_RT + lm * RW));
+      for (@range(u16, 4)) |e| { pr.run_stride(fa(&rs, 6 * e), 6, @ptrcast([*]u16, &packet[1]), @ptrcast([*]f16, &r[e]), X, 4); }
+      column(&rs, 24);
+    }
+  } else if (part == 2) {                            // x
+    stamp(1);
+    next_row(&ids, 1);
+    if (RT) {
+      if (gated) { clear(&rs, 4); pr.run(&rs, 4, pw(&w, AT_RT + lm * RW), fp(&xs, 0), X); column(&rs, 4); }
+    }
+  } else {                                           // the ids, four and four
+    if (part == 3) { stamp(2); next_row(@ptrcast([*]u32, &ids[1]), 1); }
+    ex.expand_a(at_m, part - 3);
+    if (part == 4) { @activate(t_more); }            // (the products in a task of their own: a reduce's task gets its turn)
+  }
+}
+fn attention() void {
+  if (part == 1) {
+    if (gated) { next_row(@ptrcast([*]u32, &packet[25]), 24); return; }            // the rest of P
+    next_col(6);
+  } else if (part == 2) {
+    next_row(@ptrcast([*]u32, &packet[1]), 24);      // (x depends on the gates' numbers: when it comes, P has been used)
+    z_sums();
+    return;
+  }
+  stamp(6);
+  clear(&acc_a, 32);
+  const t = pw(&w, at_a);
+  pr.run(&acc_a, 24, t, fp(&packet, 1), X);
+  pr.run(fa(&acc_a, 24), 4, pw(t, X * 24), fp(&packet, 9), X);
+  pr.run(fa(&acc_a, 28), 4, pw(t, X * 28), fp(&packet, 17), X);
+  stamp(7);
+  tiles = true;
+  column(&acc_a, 32);
+}
+
+var summed: bool = false;                            // the experts' sums are made: what comes next are the B tiles
+task more() void {
+  if (!summed) {
+    clear(&acc_a, 64);
+    pr.run(&acc_a, 64, &ex.tile, fp(&xs, 0), X);
+    ex.scale_a(&acc_a);
+    stamp(3);
+    summed = true;
+    column(&acc_a, 64);
+  } else {                                           // (while the sums travel)
+    ex.expand_b(at_m + EX * AS);
+    tiles = true;
+    work_b();
+  }
+}
+fn free_again() void { if (a_len == 64) { @activate(t_more); } }          // the rest of the column reduce of the experts' sums runs by itself
+
+// ---- the column's answer: z, or activations, or o ----
+task got_col() void {
+  if (GATES) { if (z_next) { z_in(); return; } }
+  if (moe) { stamp(4); } else { stamp(8); }
+  acts_in = true;
+  work_b();
+}
+noinline fn work_b() void {
+  if (!acts_in or !tiles) { return; }
+  if (GATES) { if (z_phase) { return; } }
+  acts_in = false;
+  if (moe) { pr.run(&acc_b, X, &ex.tile, fp(&acts, 0), 32); stamp(5); } else { pr.run(&acc_b, X, pw(&w, at_a + X * 32), fp(&acts, 0), 12); stamp(9); }
+  row(X);
+}
+
+fn block_end() void {                                // the totals have left, and every column reduce has been reported
+  if (!ended or a_busy) { return; }
+  if (moe) { at_m += MW; lm += 1; } else { at_a += TW; la += 1; }
+  b += 1;
+  if (b < NB) { arm_block(); } else { finish(); }
+}
+noinline fn arm_block() void {
+  moe = ((MOE >> b) & 1) == 1;
+  part = 0; tiles = false; acts_in = false; summed = false; ended = false; z_next = false; z_phase = false;
+  clear(&acc_b, FG);
+  next_row(&packet, if (moe) 49 else 25);
+}
+fn arm_visit() void { b = 0; at_m = W0; at_a = AT_A; lm = 0; la = 0; arm_block(); }
+fn finish() void {
+  arm_visit();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (STAMPS) { tsc.enable_tsc(); }
+  if (!armed) { armed = true; arm_visit(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @comptime_assert(AS == ex.AS and BS == ex.BS);
+  @comptime_assert(NB <= 16 and LM <= NB and EX <= 128 and (EX & (EX - 1)) == 0);
+  @bind_local_task(got_row, @get_local_task_id(a_mc_res.done));
+  @bind_local_task(a_done, @get_local_task_id(a_rd_res.done));
+  @bind_local_task(got_col, @get_local_task_id(b_mc_res.done));
+  @bind_local_task(b_done, @get_local_task_id(b_rd_res.done));
+  @bind_local_task(more, t_more);
+  tile_config.task_priority.set_task_priority(@get_local_task_id(a_rd_res.step)); tile_config.task_priority.set_task_priority(@get_local_task_id(a_rd_res.done));
+  tile_config.task_priority.set_task_priority(@get_local_task_id(b_rd_res.step)); tile_config.task_priority.set_task_priority(@get_local_task_id(b_rd_res.done));
+  @export_symbol(w_ptr, "w");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

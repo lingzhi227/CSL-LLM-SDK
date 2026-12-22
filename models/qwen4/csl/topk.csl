@@ -1,0 +1,80 @@
+// topk.csl: the largest of E f32 values, one after the other (E a power of two, 64 .. 256). No fabric, no tasks.
+//
+// The keys are the first E numbers of lv, written by whoever uses this module: values whose lowest log2 E mantissa bits
+// are E - 1 - index, so a winner carries its index and the lower index wins a tie (of positive values); a value moves
+// by less than 2^-15 of itself. set() prepares the tournament, pop() gives the index of the largest key that is left
+// (and the key itself in `top`) and takes it out: -3e38 stays.
+//   Levels: the E keys, then maxima of halves, level[i] = max(above[i], above[n + i]), n = E / 2, E / 4, .. 16. The
+//   last 16 are folded with three vector operations for every pop; a pop replays the levels for its key only. The
+//   levels are unrolled: their places are known when the program is compiled, and their descriptors are constants of
+//   the module (csl/mid.csl says why).
+param E: u16;
+const M: u16 = E - 1;
+// level of n values at 2 E - 2 n (the keys at 0); the folds: 8 at 2 E, 4 at + 8, 2 at + 12
+var lv: [2 * E + 16]f32 align(16) = @zeros([2 * E + 16]f32);
+var top: f32 = 0.0;
+
+fn v(comptime at: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, at);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> lv[o + i] });
+}
+
+const last_a = v(2 * E - 32, 8); const last_b = v(2 * E - 24, 8);
+const f8 = v(2 * E, 8);
+const f8a = v(2 * E, 4);
+const f8b = v(2 * E + 4, 4);
+const f4 = v(2 * E + 8, 4);
+const f4a = v(2 * E + 8, 2);
+const f4b = v(2 * E + 10, 2);
+const f2 = v(2 * E + 12, 2);
+// levels of E / 2, E / 4, E / 8, E / 16 values (the ones below 16 do not exist)
+const n1: u16 = E / 2;
+const n2: u16 = E / 4;
+const n3: u16 = E / 8;
+const n4: u16 = E / 16;
+const l1 = v(E, n1);
+const l1a = v(0, n1);
+const l1b = v(n1, n1);
+const l2 = v(E + n1, n2);
+const l2a = v(E, n2);
+const l2b = v(E + n2, n2);
+const l3 = v(if (n3 >= 16) E + n1 + n2 else 0, n3);
+const l3a = v(if (n3 >= 16) E + n1 else 0, n3);
+const l3b = v(if (n3 >= 16) E + n1 + n3 else 0, n3);
+const l4 = v(if (n4 >= 16) E + n1 + n2 + n3 else 0, n4);
+const l4a = v(if (n4 >= 16) E + n1 + n2 else 0, n4);
+const l4b = v(if (n4 >= 16) E + n1 + n2 + n4 else 0, n4);
+
+fn crown() void {                                    // the largest of the last 16: its low half holds the index
+  @fmaxs(f8, last_a, last_b);
+  @fmaxs(f4, f8a, f8b);
+  @fmaxs(f2, f4a, f4b);
+  const a = lv[2 * E + 12]; const b = lv[2 * E + 13];
+  top = if (a > b) a else b;
+}
+
+noinline fn set() void {
+  @fmaxs(l1, l1a, l1b);
+  @fmaxs(l2, l2a, l2b);
+  if (n3 >= 16) { @fmaxs(l3, l3a, l3b); }
+  if (n4 >= 16) { @fmaxs(l4, l4a, l4b); }
+  crown();
+}
+
+// one value of the level of n values, which lies 2 n behind the one above
+fn replay(id: u16, comptime above: u16, comptime n: u16) void {
+  const i = id & (n - 1);
+  const x = lv[above + i]; const y = lv[above + n + i];
+  lv[above + 2 * n + i] = if (x > y) x else y;
+}
+
+noinline fn pop() u16 {
+  const id = M - (@as(u16, @bitcast(u32, top)) & M);
+  lv[id] = -3.0e38;
+  replay(id, 0, n1);
+  replay(id, E, n2);
+  if (n3 >= 16) { replay(id, E + n1, n3); }
+  if (n4 >= 16) { replay(id, E + n1 + n2, n4); }
+  crown();
+  return id;
+}

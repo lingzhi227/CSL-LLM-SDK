@@ -1,0 +1,14 @@
+{
+ "source": "Qwen3.8-27B run int-run-001 (rc3, 44,352 positions), long turn: seconds from the first to the n-th prompt result, from the corner log time stamps at 749 MHz",
+ "prefill_seconds_after_positions": {
+  "1024": 0.47039379305740986,
+  "2048": 0.9682376568758344,
+  "4096": 2.0016548130841123,
+  "8192": 4.182067835781042,
+  "16384": 8.936014182910547,
+  "32768": 20.02553570493992,
+  "40417": 25.924738255006677
+ },
+ "prefill_cycles_total": 19417628953,
+ "n_prompt": 40417
+}

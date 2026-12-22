@@ -13,7 +13,8 @@ cache_kv's 528 B on the production region).
 
     python3 framework/tools/mini_link.py debug/prod/layout.csl [--min-stack 512] [--json OUT.json] [--keep]
 
-Exit status 1 if a program has less than --min-stack bytes of room (or the link fails). The layout's own
+Before the link, framework/tools/stride_check.py computes every descriptor stride with the classes' values.
+Exit status 1 if a program has less than --min-stack bytes of room, a stride does not fit, or the link fails. The layout's own
 `param` declarations get --params values from its header comments (`--params=NAME:V`), else 10.
 Conditions the walker cannot evaluate (calls of header functions) take every branch: a superset of the
 classes, never fewer.
@@ -88,13 +89,57 @@ def statement_end(text: str, i: int) -> int:
 
 
 # ------------------------------------------------------------------ expressions
+IF, ELSE = "\x01IF\x01", "\x01ELSE\x01"             # stand for Python's keywords until the end, so that no `if (` is translated twice
+
+
+def _close(e: str, i: int) -> int:
+    """The index after the ')' that closes the '(' just before i."""
+    depth = 1
+    while depth:
+        depth += {"(": 1, ")": -1}.get(e[i], 0)
+        i += 1
+    return i
+
+
+def _ifs(e: str) -> str:
+    """Every CSL `if (C) A else B` in e, also inside a larger expression, as `((A) if (C) else (B))`. The expression ends where the bracket around
+    it closes, at a comma outside brackets, or at the end of e."""
+    m = re.search(r"\bif\s*\(", e)
+    if not m:
+        return e
+    j = _close(e, m.end())
+    k, depth = j, 0
+    while k < len(e) and not (depth == 0 and e[k] in ")]},"):
+        depth += _BRACKETS.get(e[k], 0)
+        k += 1
+    body, depth, inner = e[j:k], 0, 0                 # inner: `if`s of the then-branch whose `else` is still to come
+    for p, c in enumerate(body):
+        depth += _BRACKETS.get(c, 0)
+        if depth or (p and (body[p - 1].isalnum() or body[p - 1] == "_")):
+            continue
+        if re.match(r"if\s*\(", body[p:]):
+            inner += 1
+        elif re.match(r"else\b", body[p:]):
+            if inner:
+                inner -= 1
+                continue
+            a, b, cond = _ifs(body[:p].strip()), _ifs(body[p + 4:].strip()), _ifs(e[m.end():j - 1])
+            return f"{e[:m.start()]}(({a}) {IF} ({cond}) {ELSE} ({b})){_ifs(e[k:])}"
+    raise ValueError(f"`if` without `else` in `{e}`")
+
+
+_BRACKETS = {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}
+
+
 def to_py(expr: str) -> str:
-    e = re.sub(r"@as\(\s*\w+\s*,", "(", expr)
+    """A CSL expression of a layout or a header as Python: casts dropped, booleans, `!`, integer division, `if (C) A else B`."""
+    e = _ifs(expr) if "if" in expr else expr
+    e = re.sub(r"@as\(\s*\w+\s*,", "(", e)
     e = re.sub(r"\btrue\b", "True", e)
     e = re.sub(r"\bfalse\b", "False", e)
     e = re.sub(r"!(?!=)", " not ", e)
     e = re.sub(r"(?<![/])/(?![/])", "//", e)
-    return e
+    return e.replace(IF, "if").replace(ELSE, "else")
 
 
 def evaluate(expr: str, env: dict):
@@ -102,6 +147,16 @@ def evaluate(expr: str, env: dict):
         return eval(to_py(expr), {"__builtins__": {}}, env)
     except Exception:
         return None
+
+
+ARRAY = re.compile(r"\[[^\]]*\]\s*\w+\s*\{([^{}]*)\}\s*$", re.S)
+
+
+def array_of(expr: str, env: dict):
+    """The values of an array constant (`[3]u16{ 1, n, 5 }`), or None: something else, or not evaluable."""
+    m = ARRAY.match(expr.strip())
+    vals = [evaluate(v.strip(), env) for v in m.group(1).split(",") if v.strip()] if m else [None]
+    return None if None in vals else vals
 
 
 def literal(v) -> str:
@@ -118,9 +173,9 @@ class Header:
         self.env: dict = {}
         self.arrays: dict = {}
         flat = strip_comments(text)
-        for m in re.finditer(rf"const\s+({IDENT})\s*=\s*\[\s*\d+\s*\]\s*\w+\s*\{{([^}}]*)\}}\s*;", flat):
-            vals = [evaluate(v.strip(), {}) for v in m.group(2).split(",") if v.strip()]
-            if all(v is not None for v in vals):
+        for m in re.finditer(rf"const\s+({IDENT})\s*=\s*(\[\s*\d+\s*\]\s*\w+\s*\{{[^}}]*\}})\s*;", flat):
+            vals = array_of(m.group(2), {})
+            if vals is not None:
                 self.arrays[m.group(1)] = vals
         for m in re.finditer(rf"const\s+({IDENT})\s*:\s*\w+\s*=\s*([^;]+);", flat):
             v = evaluate(m.group(2), self.env)
@@ -191,9 +246,11 @@ def parse_block(text: str, i: int, end: int) -> list:
 
 
 _PATS: dict = {}
+LOOKUP = re.compile(rf"(?<![.\w])({IDENT})\[\s*([\d][\d\s+*/%()-]*|\([\d\s+*/%()-]*)\]")       # NAME[index without names]
 
 
 def substitute(text: str, subst: dict, arrays: dict) -> str:
+    """The text with names replaced by `subst` and lookups in constant arrays (the lists in `arrays`) by their values."""
     if subst:
         names = tuple(sorted(subst, key=len, reverse=True))
         pat = _PATS.get(names)
@@ -202,9 +259,10 @@ def substitute(text: str, subst: dict, arrays: dict) -> str:
         text = pat.sub(lambda m: subst[m.group(1)], text)
 
     def look(m):
-        a, k = m.group(1), int(m.group(2))
-        return literal(arrays[a][k]) if a in arrays and 0 <= k < len(arrays[a]) else m.group(0)
-    return re.sub(rf"(?<![.\w])({IDENT})\[\s*(\d+)\s*\]", look, text)
+        a, i = arrays.get(m.group(1)), m.group(2)
+        k = int(i) if i.isdigit() else evaluate(i, {})
+        return literal(a[k]) if isinstance(a, list) and isinstance(k, int) and 0 <= k < len(a) else m.group(0)
+    return LOOKUP.sub(look, text) if "[" in text else text
 
 
 TILE = re.compile(r'@set_tile_code\(\s*(.*?)\s*,\s*(.*?)\s*,\s*"([^"]+)"\s*,\s*(\.\{.*\})\s*\)\s*;\s*$', re.S)
@@ -215,11 +273,12 @@ def key_of(params: str) -> str:
 
 
 def walk(nodes, header: Header, env: dict, subst: dict, out: dict):
+    """env: values of the names in scope (numbers, and the constant arrays as lists); subst: the text that replaces them."""
     for nd in nodes:
         kind = nd[0]
         if kind == "for":
             _, var, args, body = nd
-            a = [evaluate(substitute(x, subst, header.arrays), env) for x in split_args(args)]
+            a = [evaluate(substitute(x, subst, env), env) for x in split_args(args)]
             if any(v is None for v in a):
                 raise ValueError(f"loop range not evaluable: {args}")
             rng = range(a[0]) if len(a) == 1 else range(*a)
@@ -231,7 +290,7 @@ def walk(nodes, header: Header, env: dict, subst: dict, out: dict):
             _, branches, other = nd
             taken = False
             for cond, body in branches:
-                c = evaluate(substitute(cond, subst, header.arrays), env)
+                c = evaluate(substitute(cond, subst, env), env)
                 if c is None:                                   # unknown: walk it, and keep looking
                     walk(body, header, env, subst, out)
                 elif c:
@@ -242,11 +301,14 @@ def walk(nodes, header: Header, env: dict, subst: dict, out: dict):
                 walk(other, header, env, subst, out)
         elif kind == "const":
             _, name, expr = nd
-            text = substitute(expr, subst, header.arrays)
+            text = substitute(expr, subst, env)
             v = evaluate(text, env)
+            a = array_of(expr, env)
             env = dict(env)
             subst = dict(subst)
-            if isinstance(v, (int, bool)):
+            if a is not None:
+                env[name] = a
+            elif isinstance(v, (int, bool)):
                 env[name] = v
                 subst[name] = literal(v)
             else:
@@ -255,7 +317,7 @@ def walk(nodes, header: Header, env: dict, subst: dict, out: dict):
             m = TILE.match(nd[1])
             if not m:
                 raise ValueError(f"tile statement not understood: {nd[1][:120]}")
-            prog, params = m.group(3), substitute(m.group(4), subst, header.arrays)
+            prog, params = m.group(3), substitute(m.group(4), subst, env)
             out.setdefault((prog, key_of(params)), params)
 
 
@@ -293,7 +355,7 @@ def classes_fast(layout: Path) -> tuple:
                 if nd[0] == "tile":
                     _, _, _, prog, params, ids = nd
                     if "[" in params or not ids.isdisjoint(subst):
-                        params = substitute(params, subst, self.h.arrays)
+                        params = substitute(params, subst, env)
                     out.setdefault((prog, self.canon.key(params)), params)
                 elif nd[0] != "color":
                     super().walk([nd], env, subst)
@@ -336,7 +398,7 @@ def link_layout(layout: Path, dst: Path, fast: bool = False) -> dict:
                 lines.append(f'  @set_tile_code({x}, {y}, "{fill[0]}", {p});')
     lines += ["  " + e for e in exports] + ["}"]
     dst.write_text("\n".join(lines) + "\n")
-    return dict(classes=len(reps), width=W, height=H, params={p: header.param_values.get(p, 10) for p in header.params})
+    return dict(classes=len(reps), width=W, height=H, params={p: header.param_values.get(p, 10) for p in header.params}, found=(header, cls))
 
 
 def main():
@@ -352,6 +414,8 @@ def main():
     dst = layout.with_name(layout.stem + "-link.csl")
     out = layout.with_name(layout.stem + "-link-out")
     info = link_layout(layout, dst, a.fast)
+    import stride_check                                             # (imports this module)
+    strides_fit = stride_check.report(layout, *info["found"])       # before the minutes of the link: cslc says nothing about a stride that is too long
     shutil.rmtree(out, ignore_errors=True)
     cmd = [CSLC, os.path.relpath(dst, ROOT), "--arch=wse3", f"--fabric-dims={FABRIC[0]},{FABRIC[1]}", "--fabric-offsets=4,1",
            "--memcpy", "--channels=1", "-o", os.path.relpath(out, ROOT)]
@@ -371,8 +435,8 @@ def main():
     if not a.keep:
         shutil.rmtree(out, ignore_errors=True)
         dst.unlink()
-    ok = worst >= a.min_stack
-    print(f"{'ok' if ok else 'FAIL'}: {info['classes']} classes, least stack room {worst} B (floor {a.min_stack})")
+    ok = worst >= a.min_stack and strides_fit
+    print(f"{'ok' if ok else 'FAIL'}: {info['classes']} classes, least stack room {worst} B (floor {a.min_stack})" + ("" if strides_fit else "; strides that do not fit, see above"))
     sys.exit(0 if ok else 1)
 
 

@@ -1,0 +1,479 @@
+// cell.csl: weight cell of a region that holds one Gated DeltaNet layer (docs/design.md section 2).
+//
+// The cell of row r and column c holds, for the layer's hidden values 16 r .. 16 r + 15 (of each residual stream) and
+// the column's channels, ranks and GDN dims: one tile of every expert (csl/experts.csl), the tiles of the two mixes, of
+// the GDN's in and out matrices, the router's (some columns), and its 32 values of the GDN state, one for every (head,
+// row = k dim, column = v dim), in V versions.
+//
+// What comes and goes (row multicast a_mc, column reduce a_rd, column multicast b_mc, row reduce b_rd), in this order:
+//   a_mc  MA  [stream 4][hidden 16] f16                    b_mc  MA  2 f16 gates
+//         GX  x 16 f16 | tag word                                  KQ  [q 16 | k 16] f16 (the column's dim): goes on to
+//           the row's stream PE (KQ)
+//         KQ  [q 16 | k 16] f16 (the row's dim)                    O   32 f16 (head h, the column's dim)
+//         MB  as MA                                                UP  [decay 32 | delta r_k 32] f32
+//         EX  x 16 f16                                             MB  2 f16 gates
+//         ID  8 expert numbers (u8)                                EX  [channel 4][slice 9] f16
+//   a_rd  MA  [rank 2][stream 4] | GX AO | SS [S k 32 | S q 32] | MB 8 | RT 8 (router columns) | EX 72
+//   b_rd  MA  [stream 4][hidden 16] | KQ [q 16 | k 16] | O 16 | MB 64 | EX 16
+// A layer with sparse attention (SP) has no KQ, SS and UP: GX are the 84 sums that the column's mid PE needs for the
+// pool and the output gate, O is the pool's answer times the gate (csl/mid.csl); the rest is the same.
+// The layer with the n-gram block before its first mix (NGRAM): the first packet of the column is e, 16 f16 of the
+// token's 16 table rows, and the first sums of the row are its [key 4 streams x 16 | value 16].
+// The last layer (FIN, sparse attention only) has a third mix behind the experts, the model's final mixer: MC as MA on
+// the row, 8 sums, 2 gates on the column, 64 sums; no injection, nothing is added to the streams.
+// The drafting layer (DRAFT, with SP and FIN): the first packet of the row is [e' 16 | h' 4 x 16] f16 (the row's values
+//   of the normed embedding and streams), its 80 sums [Fe e' 16 | Fh h' 4 x 16] go down the column; the column's first
+//   packet is x0 (64 f32 of the column's values), which the diagonal cell hands over to the row as KQ. The tag's bit 20
+//   says whether the pass has the final mixer.
+// The transposition KQ: only the cell on the diagonal (column = row) holds the values the row needs; the others add
+// -0.0, the additive identity.
+//
+// Host symbols: hd (u32): 1 on the diagonal (column = row), a filler;  wx (u16): the experts (csl/experts.csl);  wm
+//   (u16): mix A down [rank 2][stream 4][hidden 16], up [rank 2][stream 4][hidden 16]; the same for mix B; GDN in
+//   [hidden 16][output AO], out [input 32][hidden 16]; FIN: the final mixer as the mixes; DRAFT: Fe, Fh [input
+//   16][output 16]; NGRAM: [input 16][key 64 | value 16]; router [hidden 16][expert 8] (router columns). All f16,
+//   powers of two folded into the constants (gen/pack.py).
+//   s (f32): the GDN state [version V][32]: position t (the tag) reads version (t - 1) mod V and writes t mod V, so a
+//     position can be repeated after up to V - 1 wrong ones. Position 0 reads zeros.
+param memcpy_params;
+param EX: u16;                       // experts held
+param RT: bool;                      // this column holds router weights
+param V: u16;                        // versions of the GDN state, a power of two
+// attention in: outputs of a column, even, in two parts: GDN [q 16, k 16, v 32, head gates | z 32]; sparse [link 50 |
+// gate 32, 2 more] (gen/pack.py: split_ao)
+param AO: u16;
+const AO1: u16 = if (SP) 50 else AO - 32;           // the first part: its column sums leave while the second is made
+param SP: bool;                      // sparse attention made by a pool instead of a GDN
+// the routes of the region's own lines are set here at run time (f_init), from the host's words rtw (gen/region.py
+// route_words)
+param RTR: bool = false;
+param NRT: u16 = 1;                  // route words
+param DRAFT: bool = false;                 // the drafting layer
+param FIN: bool;                     // the final mixer behind the experts
+param NGRAM: bool;                      // the n-gram block is before this layer
+param LOOP: bool;
+param a_mc; param a_mc_res;
+param a_rd; param a_rd_res;
+param b_mc; param b_mc_res;
+param b_rd; param b_rd_res;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const amc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = a_mc, .res = a_mc_res });
+const ard = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = a_rd, .res = a_rd_res });
+const bmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = b_mc, .res = b_mc_res });
+const brd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = b_rd, .res = b_rd_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+
+const AT_GDN: u16 = 512;                             // wm: the two mixes before it
+const AT_OUT: u16 = AT_GDN + 16 * AO;
+const AT_FIN: u16 = AT_OUT + 512;
+const AT_DR: u16 = AT_FIN + (if (FIN) @as(u16, 256) else 0);
+const AT_NG: u16 = AT_DR + (if (DRAFT) @as(u16, 512) else 0);
+const AT_RT: u16 = AT_NG + (if (NGRAM) @as(u16, 1280) else 0);
+const NX: u16 = (EX + 1) * 51;
+const NM: u16 = AT_RT + (if (RT) @as(u16, 128) else 0);
+
+var hd = @zeros([2]u32);
+// per word: config register of a colour (low half), its value (high half); 0: none
+var rtw = @zeros([if (RTR) NRT else 0]u32);
+var rtw_ptr: [*]u32 = &rtw;
+var wx: [NX + (NX & 1)]u16 align(4) = @zeros([NX + (NX & 1)]u16);
+var wm: [NM]u16 align(4) = @zeros([NM]u16);
+var ids = @zeros([8]u16);
+var xp: [if (DRAFT) 40 else 34]u32 align(16) = @zeros([if (DRAFT) 40 else 34]u32);         // what comes along the row
+var kqh: [32]f16 align(16) = @zeros([32]f16);        // [q 16 | k 16] of the row's k dim
+var pp: [18]u32 align(16) = @zeros([18]u32);         // what comes down the column
+var acc_a: [AO]f32 align(16) = @zeros([AO]f32);
+const NB_: u16 = if (NGRAM) 80 else 64;
+var acc_b: [NB_]f32 align(16) = @zeros([NB_]f32);
+var s: [if (SP) 2 else V * 32]f32 align(16) = @zeros([if (SP) 2 else V * 32]f32);
+var free: bool = false;                              // tests: launches do not wait for the passes (f_init(1))
+// 8 packets of the row, 9 of the column, 10 row reduces, 11 column reduces that left;  0 MA in, 1 GX in, 2 KQ in, 3 O
+// in, 4 MB in, 5 EX in, 6 ids in, 7 EX activations in
+var stats = @zeros([12]u32);
+var hd_ptr: [*]u32 = &hd;
+var wx_ptr: [*]u16 = &wx;
+var wm_ptr: [*]u16 = &wm;
+var s_ptr: [*]f32 = &s;
+var stats_ptr: [*]u32 = &stats;
+
+const tl = @import_module("experts.csl", .{ .EX = EX, .w = &wx, .ids = &ids });
+
+var ia: u16 = 0;                                     // packets of the row and of the column so far
+var ib: u16 = 0;
+var tag: u32 = 0;
+var tiles_b: bool = false;                           // the down tiles are expanded
+var have_p: bool = false;                            // the experts' activations are in
+var a_busy: bool = false;                            // column reduces: one at a time
+
+var t_words = @zeros([2]u32);
+fn stamp(comptime k: u16) void {
+  if (!LOOP) {
+    tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+    stats[k] = t_words[0];
+  }
+}
+
+const pw = tl.pw;
+const f16_at = tl.f16_at;
+const f32_at = tl.f32_at;
+const products = tl.products;
+fn fp(p: [*]u16, at: u16) [*]f16 { return @ptrcast([*]f16, &p[at]); }
+
+// ---- vector pieces. Scratch is the experts' workspace tl.ws, used within one task only
+fn vs(comptime a: [*]f32, comptime from: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, from);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[o + i] });
+}
+
+// Fixed operands, <array>_<from>_<length>: constants of the module, loaded by one instruction (csl/mid.csl says why)
+const acc_a_0_32 = vs(&acc_a, 0, 32);
+const acc_a_0_8 = vs(&acc_a, 0, 8);
+const acc_a_0_AO1 = vs(&acc_a, 0, AO1);
+const acc_a_AO1_AO2 = vs(&acc_a, AO1, AO - AO1);
+const acc_a_0_NA = vs(&acc_a, 0, tl.NA);
+const acc_a_32_32 = vs(&acc_a, 32, 32);
+const acc_a_0_16 = vs(&acc_a, 0, 16);
+const acc_a_16_16 = vs(&acc_a, 16, 16);
+const acc_a_32_16 = vs(&acc_a, 32, 16);
+const acc_a_48_16 = vs(&acc_a, 48, 16);
+const acc_a_64_16 = vs(&acc_a, 64, 16);
+const acc_b_0_16 = vs(&acc_b, 0, 16);
+const acc_b_0_32 = vs(&acc_b, 0, 32);
+const acc_b_0_64 = vs(&acc_b, 0, 64);
+const k32_2_32 = vs(&tl.ws, K32 + 2, 32);
+const acc_b_0_80 = vs(&acc_b, 0, NB_);
+const up_0_32 = vs(&tl.ws, UP, 32);
+const up_32_32 = vs(&tl.ws, UP + 32, 32);
+const ws_0_128 = vs(&tl.ws, 0, 128);
+const ws_2_32 = vs(&tl.ws, 2, 32);
+const m_d = @get_dsr(dsr_dest, 8);
+const m_s = @get_dsr(dsr_src0, 8);
+const m_v = @get_dsr(dsr_src1, 8);
+const m_xd = @get_xdsr(10);
+const m_xs = @get_xdsr(11);
+const m_xv = @get_xdsr(9);
+fn half(comptime a: [*]f32, comptime n: u16) void {  // a[i 8][j < n] += a[i][n + j]
+  const nn = @as(i16, n);
+  const lo = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{8, n} -> a[16 * i + j] });
+  @load_to_dsr_xdsr_sr(m_d, m_xd, .{}, lo);
+  @load_to_dsr_xdsr_sr(m_s, m_xs, .{}, lo);
+  @load_to_dsr_xdsr_sr(m_v, m_xv, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{8, n} -> a[16 * i + nn + j] }));
+  @fadds(m_d, m_s, m_v);
+}
+
+const first = folded(&tl.ws, 0); const second = folded(&tl.ws, 1);
+fn folded(comptime a: [*]f32, comptime j: i16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> a[16 * i + j] });
+}
+
+// acc_a[rank 2][stream 4] = sum over the 16 hidden values of D x': products in f16, their sums in f32 by halving
+noinline fn mix_down(at: u16) void {
+  const xs = f16_at(@ptrcast([*]f16, &xp), 64);
+  const o = @ptrcast([*]f16, &tl.ws[160]);              // (the widened products go up to ws[127])
+  @fmulh(f16_at(o, 64), f16_at(fp(&wm, at), 64), xs);
+  @fmulh(f16_at(@ptrcast([*]f16, &o[64]), 64), f16_at(fp(&wm, at + 64), 64), xs);
+  @fh2s(ws_0_128, f16_at(o, 128));
+  half(&tl.ws, 8);
+  half(&tl.ws, 4);
+  half(&tl.ws, 2);
+  @fadds(acc_a_0_8, first, second);
+}
+
+// out[rows] = sum over the n inputs of the tile at wm[at ..] times x; one copy of the code for every length
+noinline fn matrix(comptime out: mem1d_dsd, comptime rows: u16, at: u16, x: [*]f16, n: u16) void {
+  @fmovs(out, 0.0);
+  products(out, rows, pw(&wm, at), x, n);
+}
+
+// ---- GDN state ----
+// Two arrays that live from KQ to the state's update lie in the workspace, above what the mixes' and the state's own
+// work uses (ws[0 .. 224)): the experts' tiles come only after the update (the column's packets are taken in order)
+// ws[K32 + 2 ..]: this row's k for the 32 value heads (each key head serves two neighbours); 4 words off the state's
+// alignment
+const K32: u16 = 576;
+const UP: u16 = 624;                                 // ws[UP ..]: decay 32, delta r_k 32
+const twice_q = @get_dsd(mem4d_dsd, .{ .tensor_access = |h, z|{16, 2} -> kqh[h] });
+const twice_k = @get_dsd(mem4d_dsd, .{ .tensor_access = |h, z|{16, 2} -> kqh[16 + h] });
+fn version(p: u16) mem1d_dsd { return f32_at(@ptrcast([*]f32, &s[32 * (p & (V - 1))]), 32); }
+noinline fn state_sums() void {                      // acc_a = [S k 32 | S q 32], S the version before this position
+  const t = @as(u16, tag);
+  const old = version(t - 1);
+  if (tag == 0) { @fmovs(old, 0.0); }                // a conversation starts
+  @fh2s(k32_2_32, twice_k);
+  @fh2s(ws_2_32, twice_q);
+  @fmuls(acc_a_0_32, old, k32_2_32);
+  @fmuls(acc_a_32_32, old, ws_2_32);
+}
+
+noinline fn state_update() void {                    // S' = decay S + k (r_k delta), two roundings
+  const t = @as(u16, tag);
+  const n = version(t);
+  @fmuls(ws_2_32, k32_2_32, up_32_32);
+  @fmuls(n, version(t - 1), up_0_32);
+  @fadds(n, n, ws_2_32);
+}
+
+noinline fn identity() void {  // the diagonal cell hands [q 16 | k 16] over to the row, the others add nothing
+  if (hd[0] != 0) { @fh2s(acc_b_0_32, f16_at(@ptrcast([*]f16, &pp), 32)); } else { @fmovs(acc_b_0_32, -0.0); }
+}
+
+// ---------------------------------------------------------------- the pass
+// No packet comes before this PE's part of the reduces it depends on has left (every block waits for all rows and all
+// columns of the one before it: KQ is a sum over the whole row, the ids need all logits), so the sums' buffers are free
+// when a packet arrives.
+noinline fn row_next(to: [*]u32, n: u16) void { amc.arm_n(to, n); }  // (one copy each of the collectives' start code)
+noinline fn column_next(to: [*]u32, n: u16) void { bmc.arm_n(to, n); }
+noinline fn row_out(n: u16) void { brd.start_n(&acc_b, n); }
+// the column reduce that waits for the one before (0: none): its length and where it starts in acc_a
+var a_len: u16 = 0; var a_off: u16 = 0;
+noinline fn a_start(n: u16) void { a_start_at(0, n); }
+noinline fn a_start_at(off: u16, n: u16) void {
+  if (a_busy) {
+    a_off = off;
+    a_len = n;
+    return;
+  }
+  a_busy = true; ard.start_n(@ptrcast([*]f32, &acc_a[off]), n);
+}
+
+task a_done() void {
+  a_busy = false;
+  if (!LOOP) { stats[11] += 1; }
+  if (a_len != 0) {
+    const n = a_len;
+    a_len = 0;
+    a_start_at(a_off, n);
+  }
+}
+
+fn fin_now() bool { return FIN and (!DRAFT or (tag & 0x100000) != 0); }          // does this pass run the final mixer?
+noinline fn draft_in() void {                        // 80 sums of the drafting layer's input: Fe e', Fh h'_s
+  const x = @ptrcast([*]f16, &xp);
+  matrix(acc_a_0_16, 16, AT_DR, x, 16);
+  matrix(acc_a_16_16, 16, AT_DR + 256, @ptrcast([*]f16, &x[16]), 16);
+  matrix(acc_a_32_16, 16, AT_DR + 256, @ptrcast([*]f16, &x[32]), 16);
+  matrix(acc_a_48_16, 16, AT_DR + 256, @ptrcast([*]f16, &x[48]), 16);
+  matrix(acc_a_64_16, 16, AT_DR + 256, @ptrcast([*]f16, &x[64]), 16);
+  a_start(80);
+  row_next(&xp, 32);
+}
+
+task got_a() void {
+  if (DRAFT) {
+    if (ia == 0xFFFF) {
+      ia = 0;
+      draft_in();
+      return;
+    }
+  }
+  const k = if (SP and ia >= 2) ia + 1 else ia;      // (no KQ)
+  ia += 1;
+  if (!LOOP) { stats[8] = ia; }
+  const x = @ptrcast([*]f16, &xp);
+  var n: u16 = 8;                                    // sums for the column, words of the next packet
+  var next: u16 = 8;
+  var to: [*]u32 = &xp;
+  if (k == 0 or k == 3) {                            // MA, MB
+    if (k == 0) {
+      stamp(0);
+      next = 9;
+    } else {
+      stamp(4);
+    }
+    mix_down(if (k == 0) @as(u16, 0) else 256);
+  } else if (k == 1) {                               // GX
+    stamp(1);
+    tag = xp[8];
+    matrix(acc_a_0_AO1, AO1, AT_GDN, x, 16);            // the first part's sums leave while the second is made
+    a_start(AO1);
+    matrix(acc_a_AO1_AO2, AO - AO1, AT_GDN + 16 * AO1, x, 16);
+    a_start_at(AO1, AO - AO1);
+    n = 0;
+    if (SP) {
+      next = 32;
+    } else {
+      next = 16;
+      to = @ptrcast([*]u32, &kqh);
+    }
+  } else if (k == 2) {                               // KQ
+    if (!SP) { stamp(2); state_sums(); }
+    n = 64; next = 32;
+  } else if (k == 4) {                               // EX
+    stamp(5);
+    if (RT) { matrix(acc_a_0_8, 8, AT_RT, x, 16); a_start(8); }
+    row_next(&idw, 2);
+    tl.start_a(x);
+    return;
+  } else if (FIN and k == 6) {                       // MC
+    mix_down(AT_FIN);
+    next = 0;
+  } else {                                           // ID
+    stamp(6);
+    const h = @ptrcast([*]u16, &idw);
+    var i: u16 = 0;
+    while (i < 8) : (i += 2) {
+      const two = h[i >> 1];
+      ids[i] = two & 0xFF;
+      ids[i + 1] = two >> 8;
+    }
+    tl.prepare_a();
+    tl.products_a(acc_a_0_NA);
+    n = tl.NA; next = 0;
+    if (fin_now()) { next = 32; }                    // MC
+    @activate(t_more);
+  }
+  if (n != 0) { a_start(n); }
+  if (next != 0) { row_next(to, next); }
+}
+
+var idw = @zeros([2]u32);
+const t_more = @get_local_task_id(a_rd_res.more);
+// (a task of its own: the reduce's steps run first)
+task more() void {
+  tl.prepare_b();
+  tiles_b = true;
+  experts_out();
+}
+
+noinline fn experts_out() void {
+  if (!tiles_b or !have_p) { return; }
+  tiles_b = false; have_p = false;
+  tl.products_b(acc_b_0_16, @ptrcast([*]f16, &pp));
+  row_out(16);
+  if (fin_now()) { column_next(&pp, 1); }            // (not before: the activations were in pp)
+}
+
+task got_b() void {
+  const x = @ptrcast([*]f16, &pp);
+  if (DRAFT) {  // x0 of the column's values, in acc_b: the diagonal hands it over to the row, the others add -0.0
+    if (ib == 0xFFFF) {
+      ib = 0;
+      if (hd[0] == 0) {
+        @fmovs(acc_b_0_64, -0.0);
+      }
+      row_out(64);
+      column_next(&pp, 1);
+      return;
+    }
+  }
+  if (NGRAM) {                                          // (a packet before all others: ib starts at 0xFFFF)
+    if (ib == 0xFFFF) {
+      ib = 0;
+      matrix(acc_b_0_80, 80, AT_NG, x, 16);
+      row_out(80);
+      column_next(&pp, 1);
+      return;
+    }
+  }
+  const k = if (SP and ib >= 1) (if (ib == 1) @as(u16, 2) else ib + 2) else ib;          // (no KQ, no UP)
+  ib += 1;
+  if (!LOOP) { stats[9] = ib; }
+  var n: u16 = 0;                                    // sums for the row, words of the next packet
+  var next: u16 = 16;
+  var to: [*]u32 = &pp;
+  if (k == 0 or k == 4) {                            // gates of MA, MB
+    matrix(acc_b_0_64, 64, if (k == 0) @as(u16, 128) else 384, x, 2);
+    n = 64;
+    if (k == 4) { next = 18; }
+  } else if (k == 1) { if (!SP) { identity(); } n = 32; }                                // KQ
+  else if (k == 2) {                                 // O
+    stamp(3);
+    matrix(acc_b_0_16, 16, AT_OUT, x, 32);
+    n = 16;
+    if (SP) {
+      next = 1;
+    } else {
+      next = 64;
+      to = @ptrcast([*]u32, &tl.ws[UP]);
+    }
+  } else if (k == 3) { if (!SP) { state_update(); } next = 1; }                            // UP
+  // gates of MC
+  else if (FIN and k == 6) {
+    matrix(acc_b_0_64, 64, AT_FIN + 128, x, 2);
+    row_out(64);
+    return;
+  }
+  else {                                             // EX
+    stamp(7);
+    have_p = true;
+    experts_out();
+    return;
+  }
+  if (n != 0) { row_out(n); }
+  column_next(to, next);
+}
+
+var b_parts: u16 = 0;
+const B_PARTS: u16 = (if (SP) @as(u16, 4) else 5) + (if (NGRAM) @as(u16, 1) else 0) + (if (FIN) @as(u16, 1) else 0);
+task b_done() void {                                 // the last reduce along the row ends the pass
+  b_parts += 1;
+  if (!LOOP) { stats[10] = b_parts; }
+  if (b_parts == (if (DRAFT) (if (fin_now()) @as(u16, 6) else 5) else B_PARTS)) {
+    b_parts = 0;
+    arm();
+    if (!LOOP) {
+      if (rc.pass_done() and !free) {
+        sys_mod.unblock_cmd_stream();
+      }
+    }
+  }
+}
+
+noinline fn arm() void {
+  if (DRAFT) {
+    ia = 0xFFFF;
+    ib = 0xFFFF;
+    row_next(&xp, 40);
+    column_next(@ptrcast([*]u32, &acc_b), 64);
+    return;
+  }
+  ia = 0;
+  ib = if (NGRAM) @as(u16, 0xFFFF) else 0;
+  row_next(&xp, 32);
+  column_next(&pp, if (NGRAM) 8 else 1);
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!LOOP) { tsc.enable_tsc(); }
+  if (!armed) {
+    // before any traffic
+    if (RTR) {
+      for (@range(u16, NRT)) |i| {
+        const w = rtw[i];
+        if (w != 0) {
+          @set_config(@as(u16, w & 0xFFFF), @as(u16, w >> 16), .{ 0x7c00, 0x7c17 });
+        }
+      }
+    }
+    armed = true; arm();
+  }
+  if (!LOOP) { free = op == 1; }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void {
+  if (LOOP or free) {
+    sys_mod.unblock_cmd_stream();
+  } else if (rc.run()) {
+    sys_mod.unblock_cmd_stream();
+  }
+}
+
+comptime {
+  @comptime_assert((V & (V - 1)) == 0 and (EX & (EX - 1)) == 0 and (!DRAFT or (SP and FIN)));
+  @bind_local_task(got_a, @get_local_task_id(a_mc_res.done));
+  @bind_local_task(a_done, @get_local_task_id(a_rd_res.done));
+  @bind_local_task(got_b, @get_local_task_id(b_mc_res.done));
+  @bind_local_task(b_done, @get_local_task_id(b_rd_res.done));
+  @bind_local_task(more, t_more);
+  if (RTR) { @export_symbol(rtw_ptr, "rtw"); }
+  @export_symbol(hd_ptr, "hd");
+  @export_symbol(wx_ptr, "wx");
+  @export_symbol(wm_ptr, "wm");
+  @export_symbol(s_ptr, "s");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init); @export_symbol(f_run);
+}

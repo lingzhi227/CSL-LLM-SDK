@@ -1,0 +1,48 @@
+// guess_m.csl: the driver's side of the drafting layer M (docs/design.md section 6): proposes what M answers.
+// (csl/vocab/driver.csl says what a source does.) M takes the streams of position p behind the last region and the
+// token at p + 1, and drafts the token at p + 2. Its messages are [token, tag]; tag: bit 31 for M only, bit 30 go on
+// from your own streams of the last pass with an answer, bit 29 an answer is wanted, bits 19 .. 0 p.
+//   passed()   every certain token at q once, in order: [token, q - 1], so M's cache holds what is certain. With an
+//     answer if nothing stands behind the token and nobody has been asked about it.
+//   want()     the chain's end is a draft at q: [draft, q - 1] from M's own streams. They are those of the pass that
+//     made this draft: no other pass with an answer has been asked for since.
+// Answers come in the order of the questions. Each belongs to an end of the chain (its serial); the end may be old by
+// then.
+param propose: fn (u32, u32) bool;
+param post: fn (u32, u32) void;
+param c; param res;
+const FOR_M: u32 = 0x80000000;
+const OWN: u32 = 0x40000000;
+const ANSWER: u32 = 0x20000000;
+const Q: u16 = 16;                                   // questions under way, at most
+var ends = @zeros([Q]u32);
+var asked: u16 = 0; var back: u16 = 0;               // mod 2^16, compared by difference
+var old: u32 = 0;
+var questions: u32 = 0;
+var answers: u32 = 0;
+fn init() void {}
+fn certain(x: u32, p: u32) void {}
+fn ask(x: u32, tag: u32, s: u32) void {
+  ends[asked & (Q - 1)] = s;
+  asked += 1; questions += 1;
+  post(x, tag | FOR_M | ANSWER);
+}
+
+fn passed(x: u32, q: u32, with: bool, s: u32) bool {
+  if (with and asked - back < Q) { ask(x, q - 1, s); return true; }
+  post(x, (q - 1) | FOR_M);
+  return false;
+}
+
+fn want(s: u32, known: u32, tail: [*]u32, q: u32, proposed: bool) void {
+  // (a certain end is asked about with passed(); the prompt's last token has to be passed first)
+  if (proposed and asked - back < Q) { ask(tail[0], (q - 1) | OWN, s); }
+}
+
+fn answer(x: u32, number: bool) void {
+  const s = ends[back & (Q - 1)];
+  back += 1; answers += 1;
+  var taken = false;
+  if (number) { taken = propose(s, x); }
+  if (!taken) { old += 1; }
+}

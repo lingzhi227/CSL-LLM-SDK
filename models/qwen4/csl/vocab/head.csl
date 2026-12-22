@@ -1,0 +1,93 @@
+// head.csl: PE of the vocabulary head (docs/vocab.md): the weights of NT tokens for 64 hidden values, BITS bits each
+// (csl/vocab/logits.csl).
+//
+// [64 x f16, start value] comes along the PE's line from csl/vocab/hroot.csl. The tokens go in NB batches: products,
+// the tokens' scales, then the line's reduce takes the batch's sums to the pick PE (csl/vocab/pick.csl) while the next
+// batch is made in the other buffer. A task does PIECE values (about 2,000 cycles): while a task runs, nothing passes
+// through the PE that the program itself relays, the host's transfers among it.
+// Host symbol: vw (u16): the weights;  stats (u32): TSC of the last x, TSC of its last product, positions done.
+param memcpy_params;
+param NT: u16;
+param NB: u16;
+param BITS: u16;
+param x_mc; param x_mc_res;          // x along the line (receiver)
+param r_rd; param r_rd_res;          // the logits along the other line
+param res;                           // .t_go
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const xmc = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = x_mc, .res = x_mc_res });
+const rrd = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = r_rd, .res = r_rd_res });
+
+const D: u16 = 64;
+const n: u16 = NT / NB;
+const PIECE: u16 = if (n <= 256) 16 else if (n <= 512) 8 else 4;           // values per task
+const WORDS: u16 = NT + NB * D * (if (BITS == 6) 3 * (n / 8) else n / (16 / BITS));
+const BUFS: u16 = if (NB > 1) 2 else 1;
+var w: [WORDS + WORDS % 2]u16 align(16) = @zeros([WORDS + WORDS % 2]u16);
+var w_ptr: [*]u16 = &w;
+const lg = @import_module("logits.csl", .{ .NT = NT, .NB = NB, .BITS = BITS, .w = &w });
+var stats = @zeros([3]u32);
+var stats_ptr: [*]u32 = &stats;
+var x: [D / 2 + 1]u32 align(8) = @zeros([D / 2 + 1]u32);
+var acc: [BUFS * n]f32 align(16) = @zeros([BUFS * n]f32);
+
+var t_words = @zeros([2]u32);
+noinline fn now() u32 {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+  return t_words[0];
+}
+
+const t_go = @get_local_task_id(res.t_go);
+var at: u16 = 0;                                     // value of the batch under work
+var made: u16 = 0;                                   // batches of this position: done,
+var gone: u16 = 0;                                   // sent
+fn buf(b: u16) [*]f32 { return @ptrcast([*]f32, &acc[(b & (BUFS - 1)) * n]); }
+task got_x() void {
+  stats[0] = now();
+  at = 0;
+  made = 0;
+  gone = 0;
+  @activate(t_go);
+}
+
+task go() void {
+  const a = buf(made);
+  if (at == 0) { lg.begin(a, @bitcast(f32, x[D / 2])); }
+  lg.products(a, @ptrcast([*]f16, &x), made, at, PIECE);
+  at += PIECE;
+  if (at < D) { @activate(t_go); return; }
+  lg.finish(a, made);
+  at = 0;
+  made += 1;
+  if (made - gone == 1) { rrd.start(a); }            // (else the batch before is still on its way)
+  if (made < NB and made - gone < BUFS) { @activate(t_go); }
+  if (made == NB) { stats[1] = now(); stats[2] += 1; }
+}
+
+task logits_out() void {
+  gone += 1;
+  if (gone == NB) { xmc.arm(&x); return; }
+  if (made > gone) { rrd.start(buf(gone)); }
+  if (made < NB and made - gone == BUFS - 1) { @activate(t_go); }            // it waited for this buffer
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) {
+    armed = true;
+    tsc.enable_tsc();
+    xmc.arm(&x);
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(got_x, @get_local_task_id(x_mc_res.done));
+  @bind_local_task(go, t_go);
+  @bind_local_task(logits_out, @get_local_task_id(r_rd_res.done));
+  @export_symbol(w_ptr, "vw");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

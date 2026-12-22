@@ -1,0 +1,72 @@
+// arm.csl: part of csl/vocab/pick.csl: the largest of the NT logits of a row of head PEs, which come in NB batches
+// through the row's reduce. Calls finished() with best[0 .. 1] = [logit, token] set.
+// Maximum of n values: neighbours are folded, above[i] = max(below[2 i], below[2 i + 1]) (an odd last value moves up
+//   alone), every level is kept, and the winner's place is found by going back down: the left child if it equals the
+//   maximum. So the first of several equal logits wins, within a batch; a later batch has to be larger.
+param NT: u16; param NB: u16;
+param cfg; param res;                // the reduce: root
+param first: [*]u32; param I: u16;    // first[I]: first token of the row
+param finished: fn() void;
+const rrd = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = cfg, .res = res });
+
+const N0: u16 = NT / NB;
+const LV: u16 = 10;                                  // n <= 1024
+fn up(n: u16) u16 { return (n + 1) / 2; }
+const L1 = up(N0);
+const L2 = up(L1);
+const L3 = up(L2);
+const L4 = up(L3);
+const L5 = up(L4);
+const L6 = up(L5);
+const L7 = up(L6);
+const L8 = up(L7);
+const L9 = up(L8);
+const L10 = up(L9);
+const LEN = [LV + 1]u16{ N0, L1, L2, L3, L4, L5, L6, L7, L8, L9, L10 };
+const S1 = N0;
+const S2 = S1 + L1;
+const S3 = S2 + L2;
+const S4 = S3 + L3;
+const S5 = S4 + L4;
+const S6 = S5 + L5;
+const S7 = S6 + L6;
+const S8 = S7 + L7;
+const S9 = S8 + L8;
+const S10 = S9 + L9;
+const START = [LV + 1]u16{ 0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10 };
+var a: [S10 + 1]f32 align(8) = @zeros([S10 + 1]f32);
+var best = @zeros([2]u32);
+var b: u16 = 0;
+
+fn start() void { b = 0; rrd.start(&a); }
+task batch() void {
+  for (@range(u16, LV)) |l| {
+    const n = LEN[l]; const h = n / 2;
+    const s = @ptrcast([*]f32, &a[START[l]]);
+    const d = @ptrcast([*]f32, &a[START[l + 1]]);
+    if (h > 0) {
+      const v = @get_dsd(mem1d_dsd, .{ .base_address = s, .extent = h, .stride = 2 });
+      @fmaxs(@get_dsd(mem1d_dsd, .{ .base_address = d, .extent = h }), v, @increment_dsd_offset(v, 1, f32));
+    }
+    if (n > 2 * h) { d[h] = s[n - 1]; }
+  }
+  const top = a[START[LV]];
+  if (b == 0 or top > @bitcast(f32, best[0])) {
+    var i: u16 = 0;
+    var l: u16 = LV;
+    while (l > 0) {
+      l -= 1;
+      i = 2 * i;
+      if (i + 1 < LEN[l] and a[START[l] + i] != top) { i += 1; }
+    }
+    best[0] = @bitcast(u32, top);
+    best[1] = first[I] + (b * N0 + i);
+  }
+  b += 1;
+  if (b < NB) { rrd.start(&a); } else { finished(); }
+}
+
+comptime {
+  @comptime_assert(L10 == 1);
+  @bind_local_task(batch, @get_local_task_id(res.done));
+}

@@ -1,0 +1,37 @@
+// one tile of csl/dtile.csl on data from the host, with the cycles of decoding and of the sums
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const q = @import_module("../../csl/dtile.csl", .{});
+var w: [1024]u16 align(4) = @zeros([1024]u16);
+var xs: [12 * 66]f16 align(16) = @zeros([12 * 66]f16);               // [positions][values | sums]
+var cfg = @zeros([12]u32);                                           // kind, elements, inputs of a block, outputs, blocks, word of the steps, stride of x, positions, word of the mins, K-quant blocks, outputs with mins, inputs of the last block
+var out: [12 * 64]f32 align(8) = @zeros([12 * 64]f32);
+var tm = @zeros([4]u32);
+var w_ptr: [*]u16 = &w; var xs_ptr: [*]f16 = &xs; var cfg_ptr: [*]u32 = &cfg; var tile_ptr: [*]u16 = &q.tile; var out_ptr: [*]f32 = &out; var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn c(comptime i: u16) u16 { return @as(u16, cfg[i]); }
+fn f_run() void {
+  const no = c(3); const ni = c(2); const np = c(7); const sx = c(6);
+  tm[0] = now();
+  q.decode(&w, c(1), c(0));
+  tm[1] = now();
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{768} -> out[i] }), 0.0);
+  tm[2] = now();
+  var b: u16 = 0;
+  while (b < c(4)) : (b += 1) {
+    var s = q.at(&w, c(5) + b * no);
+    if (c(0) == q.QKV) { s = q.qkv_steps(q.at(&w, c(5)), b); }
+    q.block(q.at(&q.tile, b * ni * no), if (b + 1 == c(4)) c(11) else ni, no, s, @ptrcast([*]f16, &xs[b * ni]), sx, np, &out, 64);
+  }
+  b = 0;
+  while (b < c(9)) : (b += 1) { q.mins(q.at(&w, c(8) + b * c(10)), c(10), @ptrcast([*]f16, &xs[64 + b]), sx, np, &out, 64); }
+  tm[3] = now();
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(w_ptr, "w"); @export_symbol(xs_ptr, "xs"); @export_symbol(cfg_ptr, "cfg"); @export_symbol(tile_ptr, "tile"); @export_symbol(out_ptr, "out"); @export_symbol(tm_ptr, "tm");
+  @export_symbol(f_init); @export_symbol(f_run);
+}

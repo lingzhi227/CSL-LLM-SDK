@@ -1,0 +1,113 @@
+// hash.csl: one of the PEs that make a token's 16 requests to the n-gram table (docs/ngram.md). Each makes those of its
+// heads FROM .. TO - 1, the first PE sends them to the second, which puts its own behind them, and so on; the last
+// one's 16 words go to all table PEs.
+//
+// In: [token, tag] of every token that is fed, in order (bits 19 .. 0 of the tag: the position; bit 31: the message is
+//   for the drafting layer only and means nothing here). The two tokens before it come from a ring by
+// position: a position may be fed again with another token, then the ring is written again, and no PE needs another
+//   word. Position 0 starts a new text.
+// Request of head h: pe << 15 | slot << 4 | h, row = (pe - h PB) ROWS + slot.
+// Host symbols: stats (u32): tokens made, cycles of the last one.
+param memcpy_params;
+// csl/ngram_hash.csl
+param M: [9]u16;
+param P: [16]u32;
+param EOT: u32;
+param FROM: u16; param TO: u16;
+param PB: u32;                       // table PEs of a band
+param ROWS: u32;                     // rows of a table PE
+param c;                             // .id .in .out
+param res;                           // .iq_id .iq_in .oq .ut_id .ut_in .ut_out .t_id .t_in .t_out
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const hash = @import_module("../ngram_hash.csl", .{ .M = M, .P = P, .EOT = EOT, .FROM = FROM, .TO = TO });
+
+var ring = @zeros([16]u32);
+var word = @zeros([2]u32);
+var req = @zeros([16]u32);
+var stats = @zeros([2]u32); var stats_ptr: [*]u32 = &stats;
+var own: bool = false; var before: bool = FROM == 0;
+const IR: f32 = 1.0 / @as(f32, ROWS);
+const t_id = @get_local_task_id(res.t_id);
+const t_in = @get_local_task_id(res.t_in);
+const t_out = @get_local_task_id(res.t_out);
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+
+fn arm_id() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> word[i] }),
+      @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(res.iq_id) }),
+      .{ .async = true, .ut_id = @get_ut_id(res.ut_id), .activate = t_id });
+}
+
+fn arm_in() void {
+  if (FROM > 0) {
+    @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{FROM} -> req[i] }),
+        @get_dsd(fabin_dsd, .{ .extent = FROM, .input_queue = @get_input_queue(if (FROM > 0) res.iq_in else 2) }),
+        .{ .async = true, .ut_id = @get_ut_id(res.ut_in), .activate = t_in });
+  }
+}
+
+task token() void {
+  if (word[1] >= 0x80000000) { arm_id(); return; }
+  const t0 = now();
+  const p = @as(u16, word[1] & 0xFFFFF);             // (its low bits are enough for the ring)
+  ring[p & 15] = word[0];
+  const n = word[1] & 0xFFFFF;
+  hash.hash(word[0], if (n > 0) ring[(p - 1) & 15] else EOT, if (n > 1) ring[(p - 2) & 15] else EOT);
+  var h: u16 = FROM;
+  while (h < TO) : (h += 1) {
+    const r = hash.rows[h];
+    var q = @as(u32, @as(f32, r) * IR);              // r < 2^24: at most one off
+    var s = r - q * ROWS;
+    if (s >= 0x80000000) {
+      q -= 1;
+      s += ROWS;
+    } else if (s >= ROWS) {
+      q += 1;
+      s -= ROWS;
+    }
+    req[h] = ((@as(u32, h) * PB + q) << 15) | (s << 4) | @as(u32, h);
+  }
+  stats[0] += 1; stats[1] = now() - t0;
+  own = true;
+  send();
+}
+
+fn send() void {
+  if (!own or !before) { return; }
+  own = false; before = FROM == 0;
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = TO, .output_queue = @get_output_queue(res.oq) }),
+      @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{TO} -> req[i] }),
+      .{ .async = true, .ut_id = @get_ut_id(res.ut_out), .activate = t_out });
+}
+
+task chain_in() void { before = true; send(); }
+task sent() void { arm_id(); arm_in(); }
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) {
+    armed = true;
+    tsc.enable_tsc();
+    hash.init();
+    arm_id();
+    arm_in();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @comptime_assert(FROM < TO and TO <= 16 and ROWS <= 2048);
+  @bind_local_task(token, t_id);
+  @bind_local_task(sent, t_out);
+  @initialize_queue(@get_input_queue(res.iq_id), .{ .color = @get_color(c.id) });
+  @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(c.out) });
+  if (FROM > 0) {
+    @bind_local_task(chain_in, t_in);
+    @initialize_queue(@get_input_queue(res.iq_in), .{ .color = @get_color(c.in) });
+  }
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

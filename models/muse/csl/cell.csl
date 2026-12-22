@@ -1,0 +1,275 @@
+// cell.csl: weight cell of a region (docs/design.md sections 4 to 6).
+//
+// The cell of row i and column j holds, for every layer of the region, up to six tiles (csl/qtile.csl):
+//   0 gate, 1 up, 2 down of the MLP                32 inputs x 32 outputs each
+//   3, 4 the attention A tiles                     query column (role 1): q and gate, 32 x 8 each;   k or v column (role 2): one, 32 x 16;   other columns (role 0): none
+//   5 o                                            query column: 8 x 32
+// Blocks alternate, attention first. A block has two phases, A and B, of the same shape: the values x of the row (A: 32 f16) or of the column (B: 32, attention 8) and then their mean in a
+// word of its own come in; the sums of the phase's tiles go into the column reduce (A: 64 f32 [gate | up], attention 16) or the row reduce (B: 32 f32). A phase without tiles sends zeros.
+// A and B of a block never overlap (the column's packet is the answer to the sums), so they share the buffers.
+//
+// Decode ahead. A tile is expanded while the fabric works on something else: the down tile and then the next layer's attention tiles after the MLP's A products, the MLP's gate tile after the
+// attention block's A products, its up tile after the B products (until then the o tile stands in its place). The last layer's successor is the first one (of the next position): tiles do not depend on the position. A tile is decoded in small steps by a task
+// of its own (`dec`). Between two steps it looks whether the packet this PE waits for has come (the last word of the buffer is marked before it is armed) and if so, stands back: tasks are not preempted, and
+// what waits behind a whole turn of decoding makes a line wait. It also stands back while a phase has its values and tiles. A phase whose tiles are not ready waits for them.
+//   tile[0 .. 2047]  MLP A: gate, up.   From the MLP's B phase to the end of the attention block behind it: [0 .. 1023] down, then the next gate; [1024 .. 1535] tiles 3, 4; [1536 .. 1791] o
+//
+// Vocabulary head (HEAD > 0: tokens per column; last region): one more phase after the last MLP. x' comes along the row; the sums of the column's HEAD tokens go into the column reduce, 32 at
+// a time (the last part is shorter). Its 5-bit tiles, 32 inputs x 32 tokens, are the first words of w; every part is decoded while the part before it is on its way.
+//
+// Host symbols: w (u16): the tiles' words one after the other; fmt (u16): per layer, 6 tiles: word offset / 2 | (bits - 4) << 14; role (one word, low half); stats (u32): time stamps of the last
+// block of each kind and phase (MLP A, MLP B, attention A, attention B), 5 each: values in, mean in, products begun (tiles ready), products made, sums sent.
+param memcpy_params;
+param NL: u16;                       // layers: 2 NL blocks per pass
+param NW: u16;                       // words of w
+param LOOP: bool;                    // the passes are not tied to launches (closed token loop)
+param a_mc; param a_mc_res;          // values along the row
+param a_rd; param a_rd_res;          // sums along the column
+param b_mc; param b_mc_res;          // values along the column
+param b_rd; param b_rd_res;          // sums along the row
+param t_dec_id: u16;
+param HEAD: u16;                     // 0: no vocabulary head
+param SUM16: bool;                   // f16 sums inside a tile's blocks
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const amc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = a_mc, .res = a_mc_res });
+const ard = @import_module("lib/reduce_stream.csl", .{ .cfg = a_rd, .res = a_rd_res });
+const bmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = b_mc, .res = b_mc_res });
+const brd = @import_module("lib/reduce_stream.csl", .{ .cfg = b_rd, .res = b_rd_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const qt = @import_module("qtile.csl", .{ .NT = 2048, .SUM16 = SUM16 });
+
+const STAMPS: bool = !LOOP;
+const t_dec = @get_local_task_id(t_dec_id);
+
+var w: [NW]u16 align(4) = @zeros([NW]u16);
+var w_ptr: [*]u16 = &w;
+var fmt: [6 * NL]u16 align(4) = @zeros([6 * NL]u16);
+var fmt_ptr: [*]u16 = &fmt;
+var role: [2]u16 align(4) = @zeros([2]u16);
+var role_ptr: [*]u16 = &role;
+var stats = @zeros([if (STAMPS) 20 else 1]u32);
+var stats_ptr: [*]u32 = &stats;
+
+var xs: [34]f16 align(8) = @zeros([34]f16);          // values, then their mean
+var acc: [64]f32 align(16) = @zeros([64]f32);
+
+// ---- the tiles ----
+const AT = [7]u16 { 0, 1024, 0, 1024, 1280, 1536, 0 };  // place in qt.tile
+const OUT = [6]u16 { 0, 32, 0, 0, 8, 0 };            // and of its sums in acc
+fn outs(i: u16) u16 { return if (i < 3 or i == 5) 32 else if (role[0] == 2) 16 else 8; }
+fn ins(i: u16) u16 { return if (i == 5) 8 else 32; }
+// set by look():
+var d_bits: u16 = 4;
+var d_c: u16 = 0;                                    // word of the codes
+var d_at: u16 = 0;                                   // word of its steps in w
+var d_o: u16 = 0; var d_n: u16 = 0;                  // and its outputs, elements
+const HT: u16 = 320 + 64;                            // words of a head tile (32 x 32, 5 bits)
+const PARTS: u16 = (HEAD + 31) / 32;
+noinline fn look(i: u16, layer: u16) void {
+  d_bits = 5;
+  if (HEAD > 0 and i == 6) {
+    d_c = layer * HT;
+    d_o = if (layer + 1 < PARTS) 32 else HEAD - 32 * (PARTS - 1);
+    d_n = d_o << 5;
+  } else {
+    const e = fmt[6 * layer + i];
+    d_c = (e & 0x3FFF) << 1;
+    d_o = outs(i);
+    d_n = d_o * ins(i);
+    d_bits = 4 + (e >> 14);
+  }
+  d_at = d_c + qt.code_words(d_n, d_bits);
+}
+
+// ---- decoding, a queue of (tile | layer << 4) ----
+var jobs = @zeros([8]u16);
+var q_in: u16 = 0; var q_out: u16 = 0;
+var busy: bool = false;                              // the task is under way or pending
+var open: bool = false;                              // a tile is begun
+var ready: u16 = 0;                                  // bit i: tile i of the phase to come is decoded
+noinline fn push(first: u16, last: u16, layer: u16) void {
+  var i = first;
+  while (i < last) : (i += 1) { jobs[q_in & 7] = i | (layer << 4); q_in += 1; }
+  kick();
+}
+noinline fn kick() void { if (!busy and q_in != q_out) { busy = true; @activate(t_dec); } }
+noinline fn push_attention(layer: u16) void {
+  if (role[0] == 1) { push(3, 6, layer); } else if (role[0] == 2) { push(3, 4, layer); }
+}
+// How a decode gets its time. Steps (csl/qtile.csl) per turn of the task at most: 8, or what stands in bits 3..0 of the high half of the role word (tests and measurements). Bit 4 there, only in programs with time stamps: the next
+// tiles are queued when this cell's part of a reduce has left, not when it starts (a tree's leader hands over between two streams by a task, which waits for a decode that is running).
+fn turn() u16 { const k = role[1] & 15; return if (k != 0) k else 8; }      // (not a constant: the compiler would unroll the loop in dec(), half a kilobyte)
+fn late() bool { return STAMPS and (role[1] & 16) != 0; }
+var need: u16 = 0;                                   // tiles of the phase to come, as bits of `ready`
+fn arrived() bool { const words = @ptrcast([*]u32, &xs); return awaited and words[(nv >> 1) - 1] != MARK; }
+task dec() void {                                    // one step of the first tile in the queue; then again, if something is left. Not while a phase has what it needs: the fabric waits for that
+  if (vals and (made or (ready & need) == need) and !(HEAD > 0 and b == 2 * NL)) { busy = false; return; }
+  if (q_in != q_out) {
+    const j = jobs[q_out & 7];
+    const i = j & 15;
+    if (!open) { open = true; look(i, j >> 4); qt.dec_start(qt.at(&qt.tile, AT[i]), qt.at(&w, d_c), d_n, d_bits); }
+    var k = turn();
+    while (k > 0) : (k -= 1) {
+      if (arrived()) { busy = false; return; }          // got() comes next and starts this task again
+      if (qt.dec_step()) {
+        open = false;
+        ready |= @as(u16, 1) << i;
+        q_out += 1;
+        advance();
+        break;
+      }
+    }
+  }
+  if (q_in == q_out) { busy = false; } else { @activate(t_dec); }
+}
+
+// ---- a block: phase A, then phase B ----
+var b: u16 = 0;                                      // block: 2 l is attention, 2 l + 1 the MLP
+var l: u16 = 0;
+var ph: u16 = 0;                                     // 0 A, 1 B
+var t0: u16 = 0; var t1: u16 = 0;                    // the phase's tiles
+var nv: u16 = 0;                                     // and number of values
+const MARK: u32 = 0xFFFFFFFF;                        // no pair of values (two NaNs)
+var awaited: bool = false;                           // a packet of values is awaited, its last word is marked
+var vals: bool = false;                              // the values are there, the mean, the products are made
+var mean: bool = false;
+var made: bool = false;
+var gone: u16 = 0;                                   // reduces of the block that this cell's part has left
+
+var t_words = @zeros([2]u32);
+fn stamp(k: u16) void { if (STAMPS) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[(if ((b & 1) == 0) 10 else 0) + 5 * ph + k] = t_words[0]; } }
+
+noinline fn arm() void {                             // the phase to come
+  const att = (b & 1) == 0;
+  t0 = if (att) 3 else 0;
+  t1 = if (att) (if (role[0] == 1) 5 else if (role[0] == 2) 4 else 3) else 2;
+  nv = 32;
+  if (ph == 1) {
+    t0 = if (att) 5 else 2;
+    t1 = if (!att) 3 else if (role[0] == 1) 6 else 5;
+    if (att) { nv = 8; }
+  }
+  need = (@as(u16, 1) << t1) - (@as(u16, 1) << t0);
+  var i = t0;
+  var k: u16 = 0;
+  while (i < t1) : (i += 1) { look(i, l); p_steps[k] = d_at; p_bits[k] = d_bits; p_o[k] = d_o; k += 1; }
+  vals = false; mean = false; made = false;
+  const words = @ptrcast([*]u32, &xs);
+  words[(nv >> 1) - 1] = MARK; awaited = true;
+  receive(words, nv >> 1);
+}
+noinline fn receive(to: [*]u32, n: u16) void { if (ph == 0) { amc.arm_n(to, n); } else { bmc.arm_n(to, n); } }
+noinline fn got() void {
+  if (vals) { mean = true; stamp(1); } else { vals = true; awaited = false; stamp(0); receive(@ptrcast([*]u32, &xs[nv]), 1); }
+  advance();
+  kick();
+}
+task got_x() void { got(); }
+task got_p() void { got(); }
+
+var p_steps = @zeros([2]u16);                        // the phase's tiles, looked up when it was armed: the fabric is busy then
+var p_bits = @zeros([2]u16); var p_o = @zeros([2]u16);
+noinline fn each(products: bool) void {              // their products and steps, or their mins
+  var i = t0;
+  var k: u16 = 0;
+  while (i < t1) : (i += 1) {
+    const y = @ptrcast([*]f32, &acc[OUT[i]]);
+    if (products) { qt.sums(y, qt.at(&qt.tile, AT[i]), qt.at(&w, p_steps[k]), p_o[k], &xs, nv, p_bits[k]); } else { qt.mins(y, qt.at(&w, p_steps[k]), p_o[k], p_bits[k], xs[nv]); }
+    k += 1;
+  }
+}
+// ---- the head: parts of 32 tokens ----
+const NBL: u16 = 2 * NL + (if (HEAD > 0) @as(u16, 1) else 0);          // blocks of a pass
+var h_made: u16 = 0; var h_sent: u16 = 0;            // parts summed, parts gone
+var h_busy: bool = false;
+noinline fn head() void {
+  if (!mean) { return; }
+  if (!made) { made = true; h_made = 0; h_sent = 0; push(6, 7, 0); return; }
+  if ((ready & 64) != 0 and h_made < h_sent + 2) {
+    look(6, h_made);
+    const y = @ptrcast([*]f32, &acc[(h_made & 1) << 5]);
+    const st = qt.at(&w, d_at);
+    qt.sums(y, &qt.tile, st, d_o, &xs, 32, 5);
+    qt.mins(y, st, d_o, 5, xs[nv]);
+    ready &= ~@as(u16, 64);
+    h_made += 1;
+    if (h_made < PARTS) { push(6, 7, h_made); }
+  }
+  if (!h_busy and h_sent < h_made) {
+    h_busy = true;
+    ard.start_n(@ptrcast([*]f32, &acc[(h_sent & 1) << 5]), if (h_sent + 1 < PARTS) 32 else HEAD - 32 * (PARTS - 1));
+  }
+}
+noinline fn advance() void {                         // whatever can be done now
+  if (!vals) { return; }
+  if (HEAD > 0 and b == 2 * NL) { head(); return; }
+  if (!made) {
+    if ((ready & need) != need) { return; }
+    stamp(2);
+    if (t0 == t1) { @fmovs(qt.f32_at(&acc, 32), 0.0); }
+    each(true);
+    stamp(3);
+    made = true;
+    ready &= ~need;
+  }
+  if (!mean) { return; }
+  each(false);
+  stamp(4);
+  if (ph == 0) {
+    ard.start_n(&acc, if ((b & 1) == 0) 16 else 64);
+    ph = 1;
+    arm();
+    if (!late()) { queue_next(0); }
+  } else {
+    vals = false;
+    brd.start_n(&acc, 32);
+    if (!late()) { queue_next(1); }
+  }
+}
+noinline fn queue_next(p: u16) void {                // what is decoded after phase p of the block: attention: the gate tile, the up tile; MLP: the down tile and the next attention block's, nothing
+  if ((b & 1) == 0) { push(p, p + 1, l); } else if (p == 0) { push(2, 3, l); push_attention(if (l + 1 < NL) l + 1 else 0); } else { kick(); }
+}
+task a_done() void { part_gone(); }
+task b_done() void { part_gone(); }
+noinline fn part_gone() void {                       // both gone: nothing of the block comes later
+  if (HEAD > 0 and b == 2 * NL) {
+    h_busy = false;
+    h_sent += 1;
+    if (h_sent < PARTS) { head(); return; }
+    gone = 1;                                        // (there is no second reduce)
+  } else if (late()) { queue_next(gone); }
+  gone += 1;
+  if (gone < 2) { return; }
+  gone = 0;
+  ph = 0;
+  b += 1;
+  l += (b & 1) ^ 1;
+  const over = b == NBL;
+  if (over) { b = 0; l = 0; }
+  arm();
+  if (!LOOP and over) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (STAMPS) { tsc.enable_tsc(); }
+  if (!armed) { armed = true; push_attention(0); arm(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(dec, t_dec);
+  @bind_local_task(got_x, @get_local_task_id(a_mc_res.done));
+  @bind_local_task(a_done, @get_local_task_id(a_rd_res.done));
+  @bind_local_task(got_p, @get_local_task_id(b_mc_res.done));
+  @bind_local_task(b_done, @get_local_task_id(b_rd_res.done));
+  @export_symbol(w_ptr, "w");
+  @export_symbol(fmt_ptr, "fmt");
+  @export_symbol(role_ptr, "role");
+  if (STAMPS) { @export_symbol(stats_ptr, "stats"); }
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

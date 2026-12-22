@@ -1,0 +1,10 @@
+{"status": "ready", "message": "ready", "model": "muse-glimmer-30b", "busy": false, "queued": 0, "served": 50, "context": {"used": 0, "max": 131072, "left": 131072}, "idle_s": 0.1, "up_s": 75.6}
+SESSION       NAME                          TYPE     PRIORITY  AGE    DURATION  PHASE    SYSTEMS              
+job-operator  wsjob-4ivatwapsnbdjbzrynczus  execute  P2 (299)  16m    14m       RUNNING  (1) cer-anl-wse002-cs
+job-operator  wsjob-n3alkpmkf7pdcdjd2jatnm  execute  P2 (299)  13m    11m       RUNNING  (1) cer-anl-wse001-cs
+job-operator  wsjob-xdgos5arz83rjdrcefmjkm  execute  P2 (299)  3m     2m14s     RUNNING  (1) cer-anl-wse001-cs
+job-operator  wsjob-ejpbe9dnrhjhee9sxzd9nw  execute  P2 (299)  2m27s  55s       RUNNING  (1) cer-anl-wse002-cs
+job-operator  wsjob-q85aotncm6bukbm6vpyfjz  execute  P2 (299)  35s    0s        QUEUED   (1)                  
+[07:34:39] request: 73 prompt tokens (0 cached), 340 generated, prefill 0.028 s, 629 tok/s, 47 of 266 guesses right, stop, 412 resident, 0.835 s since it came
+[07:34:40] request: 73 prompt tokens (0 cached), 328 generated, prefill 0.028 s, 631 tok/s, 47 of 249 guesses right, stop, 400 resident, 1.579 s since it came
+[07:34:41] request: 396 prompt tokens (0 cached), 30 generated, prefill 0.140 s, 621 tok/s, 3 of 19 guesses right, length, 425 resident, 0.463 s since it came

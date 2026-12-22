@@ -1,0 +1,17 @@
+// csl/lib/vexp2.csl on one PE
+param memcpy_params; param N: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const k = @import_module("../../csl/lib/vexp2.csl", .{ .N = N });
+var tm = @zeros([2]u32);
+var x_ptr: [*]f32 = &k.xs; var y_ptr: [*]f32 = &k.y; var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run(what: i16) void {
+  tm[0] = now();
+  if (what == 0) { k.exp2(); } else { k.sigmoid(); }
+  tm[1] = now();
+  sys_mod.unblock_cmd_stream();
+}
+comptime { @export_symbol(x_ptr, "x"); @export_symbol(y_ptr, "y"); @export_symbol(tm_ptr, "tm"); @export_symbol(f_init); @export_symbol(f_run); }

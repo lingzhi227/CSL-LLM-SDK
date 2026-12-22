@@ -1,0 +1,60 @@
+// top8.csl: the largest of 128 f32 values, one after the other. No fabric, no tasks.
+//
+// set(z) copies the values into a tournament, pop() gives the index of the largest that is left and takes it out. The low 7 mantissa bits of a value are replaced by 127 - index, so a winner
+// carries its index and the lower index wins a tie (of positive values); a value moves by less than 2^-16 of itself.
+//   keys k[128];  a[64]: a[i] = max(k[i], k[64 + i]);  b[32];  c[16]  in the same way: c[i] is the largest of the 8 keys i + 16 j.  The 16 c's are folded with three vector operations for every
+//   pop; a pop replays a, b and c for its key only.
+// The vector operations' descriptors are loaded before the program starts (no instruction at run time).
+var lv: [256]f32 align(16) = @zeros([256]f32);       // k at 0, a at 128, b at 192, c at 224, then the folds: 8 at 240, 4 at 248, 2 at 252
+var tag_bits: [128]u16 align(16) = @zeros([128]u16); // 127 - i
+var top_bits: u16 = 0;
+
+const d8 = @get_dsr(dsr_dest, 10); const s8 = @get_dsr(dsr_src0, 10); const t8 = @get_dsr(dsr_src1, 10);
+const d4 = @get_dsr(dsr_dest, 11); const s4 = @get_dsr(dsr_src0, 11); const t4 = @get_dsr(dsr_src1, 11);
+const d2 = @get_dsr(dsr_dest, 12); const s2 = @get_dsr(dsr_src0, 12); const t2 = @get_dsr(dsr_src1, 12);
+fn v(comptime at: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, at);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> lv[o + i] });
+}
+comptime {
+  @load_to_dsr(d8, v(240, 8), .{ .save_address = false }); @load_to_dsr(s8, v(224, 8), .{ .save_address = false }); @load_to_dsr(t8, v(232, 8), .{ .save_address = false });
+  @load_to_dsr(d4, v(248, 4), .{ .save_address = false }); @load_to_dsr(s4, v(240, 4), .{ .save_address = false }); @load_to_dsr(t4, v(244, 4), .{ .save_address = false });
+  @load_to_dsr(d2, v(252, 2), .{ .save_address = false }); @load_to_dsr(s2, v(248, 2), .{ .save_address = false }); @load_to_dsr(t2, v(250, 2), .{ .save_address = false });
+}
+fn init() void { for (@range(u16, 128)) |i| { tag_bits[i] = 127 - i; } }
+
+fn crown() void {                                    // the largest of the 16 c's: its low half holds the index
+  @fmaxs(d8, s8, t8);
+  @fmaxs(d4, s4, t4);
+  @fmaxs(d2, s2, t2);
+  const h = @ptrcast([*]u16, &lv);
+  top_bits = if (lv[252] > lv[253]) h[2 * 252] else h[2 * 253];
+}
+fn set(z: [*]f32) void {
+  @fmovs(v(0, 128), @get_dsd(mem1d_dsd, .{ .base_address = z, .extent = 128 }));
+  const lo = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &lv), .extent = 128, .stride = 2 });
+  @and16(lo, lo, @as(u16, 0xFF80));
+  @or16(lo, lo, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{128} -> tag_bits[i] }));
+  @fmaxs(v(128, 64), v(0, 64), v(64, 64));
+  @fmaxs(v(192, 32), v(128, 32), v(160, 32));
+  @fmaxs(v(224, 16), v(192, 16), v(208, 16));
+  crown();
+}
+noinline fn pop() u16 {
+  const id = 127 - (top_bits & 127);
+  const k = @ptrcast([*]f32, &lv);
+  k[id] = -3.0e38;
+  const a = @ptrcast([*]f32, &lv[128]);
+  const p64 = id & 63;
+  const x = k[p64]; const y = k[p64 + 64];
+  a[p64] = if (x > y) x else y;
+  const p32 = id & 31;
+  const b = @ptrcast([*]f32, &lv[192]);
+  const x2 = a[p32]; const y2 = a[p32 + 32];
+  b[p32] = if (x2 > y2) x2 else y2;
+  const p16 = id & 15;
+  const x3 = b[p16]; const y3 = b[p16 + 16];
+  lv[224 + p16] = if (x3 > y3) x3 else y3;
+  crown();
+  return id;
+}

@@ -1,0 +1,20 @@
+// I/O benchmark: W x H PEs, each with N u32 words (+ 2N u16) of transfer buffers.
+//   cslc cs3/bench/layout.csl --arch=wse3 --params=W:320,H:545,N:1024 --memcpy --channels=8 ...   (docs/reproducing.md)
+param W: u16;
+param H: u16;
+param N: u16;
+
+const memcpy = @import_module("<memcpy/get_params>", .{ .width = W, .height = H });
+
+layout {
+  @set_rectangle(W, H);
+  for (@range(u16, W)) |x| {
+    const mp = memcpy.get_params(x);
+    for (@range(u16, H)) |y| {
+      @set_tile_code(x, y, "io.csl", .{ .memcpy_params = mp, .N = N });
+    }
+  }
+  @export_name("buf", [*]u32, true);
+  @export_name("buf16", [*]u16, true);
+  @export_name("f_noop", fn()void);
+}

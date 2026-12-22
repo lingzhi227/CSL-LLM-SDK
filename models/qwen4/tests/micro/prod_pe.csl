@@ -1,0 +1,53 @@
+// what grows from the small region tests (N = 16) to production, on one PE at the production size: the expert table of
+// csl/experts.csl with 256 experts, csl/topk.csl over 256 logits
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const EX: u16 = 256; const S: u16 = 9;
+var w: [(EX + 1) * 51 + 1]u16 align(4) = @zeros([(EX + 1) * 51 + 1]u16);
+var ids = @zeros([8]u16);
+const k = @import_module("../../csl/experts.csl", .{ .EX = EX, .ids = &ids, .w = &w });
+const best = @import_module("../../csl/topk.csl", .{ .E = EX });
+var xs: [16]f16 align(4) = @zeros([16]f16);
+var ps: [4 * S]f16 align(4) = @zeros([4 * S]f16);
+var acc: [8 * S]f32 align(16) = @zeros([8 * S]f32);
+var out: [16]f32 align(16) = @zeros([16]f32);
+var sel = @zeros([8]u32); var tm = @zeros([4]u32);
+const acc_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8 * S} -> acc[i] });
+const out_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> out[i] });
+var w_ptr: [*]u16 = &w;
+var xs_ptr: [*]f16 = &xs;
+var ps_ptr: [*]f16 = &ps;
+var acc_ptr: [*]f32 = &acc;
+var out_ptr: [*]f32 = &out;
+var z_ptr: [*]f32 = &best.lv;
+var sel_ptr: [*]u32 = &sel;
+var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void {                                    // the 8 largest keys, then a block of these experts
+  tm[0] = now();
+  best.set();
+  for (@range(u16, 8)) |i| { ids[i] = best.pop(); sel[i] = @as(u32, ids[i]); }
+  tm[1] = now();
+  k.prepare_a();
+  k.start_a(&xs);
+  k.products_a(acc_all);
+  tm[2] = now();
+  k.prepare_b(); k.products_b(out_all, &ps);
+  tm[3] = now();
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(w_ptr, "w");
+  @export_symbol(xs_ptr, "xs");
+  @export_symbol(ps_ptr, "ps");
+  @export_symbol(acc_ptr, "acc");
+  @export_symbol(out_ptr, "out");
+  @export_symbol(z_ptr, "z");
+  @export_symbol(sel_ptr, "sel");
+  @export_symbol(tm_ptr, "tm");
+  @export_symbol(f_init); @export_symbol(f_run);
+}

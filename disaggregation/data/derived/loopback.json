@@ -1,0 +1,110 @@
+{
+ "machine": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+ "tokens": 8000,
+ "state_bytes": 199761152,
+ "measured_here": [
+  {
+   "streams": 1,
+   "seconds": 0.74,
+   "MB_per_s": 270,
+   "of_which_final_hash_s": 0.341,
+   "reading_back_with_hash_s": 0.461
+  },
+  {
+   "streams": 2,
+   "seconds": 0.498,
+   "MB_per_s": 402,
+   "of_which_final_hash_s": 0.292,
+   "reading_back_with_hash_s": 0.47
+  },
+  {
+   "streams": 4,
+   "seconds": 0.47,
+   "MB_per_s": 425,
+   "of_which_final_hash_s": 0.282,
+   "reading_back_with_hash_s": 0.296
+  }
+ ],
+ "virtual": [
+  {
+   "link": "10 GbE",
+   "mode": "stream",
+   "seconds": 0.994,
+   "stages": {
+    "network": "modelled",
+    "wafer_load": "modelled"
+   }
+  },
+  {
+   "link": "10 GbE",
+   "mode": "store and forward",
+   "seconds": 1.149,
+   "stages": {
+    "network": "modelled",
+    "wafer_load": "modelled"
+   }
+  },
+  {
+   "link": "10 GbE",
+   "mode": "straight into the wafer's memory (no SDK host path)",
+   "seconds": 0.1599,
+   "stages": {
+    "network": "modelled"
+   }
+  },
+  {
+   "link": "100 GbE RoCE",
+   "mode": "stream",
+   "seconds": 0.989,
+   "stages": {
+    "network": "modelled",
+    "wafer_load": "modelled"
+   }
+  },
+  {
+   "link": "100 GbE RoCE",
+   "mode": "store and forward",
+   "seconds": 1.005,
+   "stages": {
+    "network": "modelled",
+    "wafer_load": "modelled"
+   }
+  },
+  {
+   "link": "100 GbE RoCE",
+   "mode": "straight into the wafer's memory (no SDK host path)",
+   "seconds": 0.016,
+   "stages": {
+    "network": "modelled"
+   }
+  },
+  {
+   "link": "12 x 100 GbE (a CS-3's stated I/O)",
+   "mode": "stream",
+   "seconds": 0.989,
+   "stages": {
+    "network": "modelled",
+    "wafer_load": "modelled"
+   }
+  },
+  {
+   "link": "12 x 100 GbE (a CS-3's stated I/O)",
+   "mode": "store and forward",
+   "seconds": 0.99,
+   "stages": {
+    "network": "modelled",
+    "wafer_load": "modelled"
+   }
+  },
+  {
+   "link": "12 x 100 GbE (a CS-3's stated I/O)",
+   "mode": "straight into the wafer's memory (no SDK host path)",
+   "seconds": 0.0013,
+   "stages": {
+    "network": "modelled"
+   }
+  }
+ ],
+ "wafer_load_alone_s": 0.989,
+ "note": "wafer_load is modelled with one measured rate (202 MB/s); the links are assumptions; GPU export is left out"
+}

@@ -1,0 +1,734 @@
+{
+ "what": "SDK host path as a link, CS-3 at ALCF, client on cer-usn-01",
+ "artifact": "io-bench-c8-hw-001",
+ "rows": [
+  {
+   "case": "launch",
+   "median_us": 509.3,
+   "min_us": 472.1,
+   "p90_us": 572.4,
+   "p99_us": 1343.1,
+   "n": 200
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 4,
+   "bytes_to_wafer": 4,
+   "PEs": 1,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 784.5,
+    "min_us": 604.3,
+    "p90_us": 1003.4,
+    "p99_us": 6959.6,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 647.1,
+    "min_us": 530.5,
+    "p90_us": 842.4,
+    "p99_us": 7464.5,
+    "n": 200
+   },
+   "both": {
+    "median_us": 1445.1,
+    "min_us": 1173.5,
+    "p90_us": 1956.3,
+    "p99_us": 13591.6,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 1920.4,
+    "min_us": 1674.0,
+    "p90_us": 2726.5,
+    "p99_us": 15631.4,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 64,
+   "bytes_to_wafer": 64,
+   "PEs": 1,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 764.2,
+    "min_us": 624.4,
+    "p90_us": 1120.4,
+    "p99_us": 8676.3,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 592.4,
+    "min_us": 519.7,
+    "p90_us": 815.5,
+    "p99_us": 3445.6,
+    "n": 200
+   },
+   "both": {
+    "median_us": 1394.6,
+    "min_us": 1191.2,
+    "p90_us": 1996.0,
+    "p99_us": 17131.9,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 1926.4,
+    "min_us": 1682.3,
+    "p90_us": 2535.3,
+    "p99_us": 9355.2,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 1024,
+   "bytes_to_wafer": 1024,
+   "PEs": 1,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 795.3,
+    "min_us": 634.5,
+    "p90_us": 953.7,
+    "p99_us": 5301.5,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 638.5,
+    "min_us": 549.6,
+    "p90_us": 814.6,
+    "p99_us": 4748.9,
+    "n": 200
+   },
+   "both": {
+    "median_us": 1448.0,
+    "min_us": 1205.8,
+    "p90_us": 1839.6,
+    "p99_us": 9682.3,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 1963.8,
+    "min_us": 1698.6,
+    "p90_us": 2732.8,
+    "p99_us": 5450.3,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 1024,
+   "bytes_to_wafer": 1024,
+   "PEs": 32,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 779.6,
+    "min_us": 617.0,
+    "p90_us": 935.9,
+    "p99_us": 3586.7,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 615.6,
+    "min_us": 529.0,
+    "p90_us": 734.9,
+    "p99_us": 4628.6,
+    "n": 200
+   },
+   "both": {
+    "median_us": 1399.4,
+    "min_us": 1157.5,
+    "p90_us": 1649.4,
+    "p99_us": 7006.3,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 1905.2,
+    "min_us": 1604.6,
+    "p90_us": 2242.3,
+    "p99_us": 3576.9,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 4096,
+   "bytes_to_wafer": 4096,
+   "PEs": 1,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 892.5,
+    "min_us": 725.8,
+    "p90_us": 1129.7,
+    "p99_us": 7057.5,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 661.1,
+    "min_us": 525.1,
+    "p90_us": 893.9,
+    "p99_us": 4176.1,
+    "n": 200
+   },
+   "both": {
+    "median_us": 1564.8,
+    "min_us": 1332.4,
+    "p90_us": 1947.5,
+    "p99_us": 9114.5,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 2017.7,
+    "min_us": 1807.1,
+    "p90_us": 2385.7,
+    "p99_us": 11586.0,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 4096,
+   "bytes_to_wafer": 4096,
+   "PEs": 32,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 824.8,
+    "min_us": 675.9,
+    "p90_us": 973.7,
+    "p99_us": 2078.1,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 620.4,
+    "min_us": 528.6,
+    "p90_us": 843.5,
+    "p99_us": 4525.9,
+    "n": 200
+   },
+   "both": {
+    "median_us": 1449.7,
+    "min_us": 1221.9,
+    "p90_us": 1820.5,
+    "p99_us": 5483.9,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 2076.7,
+    "min_us": 1840.3,
+    "p90_us": 2452.2,
+    "p99_us": 9224.3,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 4096,
+   "bytes_to_wafer": 4096,
+   "PEs": 320,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 890.7,
+    "min_us": 731.7,
+    "p90_us": 1291.0,
+    "p99_us": 4643.4,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 686.6,
+    "min_us": 566.3,
+    "p90_us": 859.0,
+    "p99_us": 6971.2,
+    "n": 200
+   },
+   "both": {
+    "median_us": 1581.3,
+    "min_us": 1345.9,
+    "p90_us": 2208.2,
+    "p99_us": 11131.8,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 2006.7,
+    "min_us": 1802.5,
+    "p90_us": 2312.0,
+    "p99_us": 2957.4,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 10240,
+   "bytes_to_wafer": 8192,
+   "PEs": 1,
+   "rows": 3,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 957.5,
+    "min_us": 798.6,
+    "p90_us": 1262.7,
+    "p99_us": 5240.6,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 634.7,
+    "min_us": 544.4,
+    "p90_us": 928.1,
+    "p99_us": 14547.8,
+    "n": 200
+   },
+   "both": {
+    "median_us": 1596.4,
+    "min_us": 1360.1,
+    "p90_us": 2393.1,
+    "p99_us": 15793.7,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 2086.5,
+    "min_us": 1831.5,
+    "p90_us": 2585.7,
+    "p99_us": 12228.5,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 10240,
+   "bytes_to_wafer": 8192,
+   "PEs": 32,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 983.6,
+    "min_us": 829.0,
+    "p90_us": 1330.0,
+    "p99_us": 2714.3,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 703.1,
+    "min_us": 601.4,
+    "p90_us": 950.1,
+    "p99_us": 6984.5,
+    "n": 200
+   },
+   "both": {
+    "median_us": 1691.2,
+    "min_us": 1432.0,
+    "p90_us": 2380.8,
+    "p99_us": 8555.5,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 2098.3,
+    "min_us": 1926.2,
+    "p90_us": 2448.7,
+    "p99_us": 9316.2,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 10240,
+   "bytes_to_wafer": 8192,
+   "PEs": 320,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 990.3,
+    "min_us": 758.6,
+    "p90_us": 1530.5,
+    "p99_us": 8592.7,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 686.3,
+    "min_us": 554.7,
+    "p90_us": 992.7,
+    "p99_us": 4518.9,
+    "n": 200
+   },
+   "both": {
+    "median_us": 1709.2,
+    "min_us": 1361.0,
+    "p90_us": 2570.6,
+    "p99_us": 9335.9,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 2203.1,
+    "min_us": 1917.8,
+    "p90_us": 2653.9,
+    "p99_us": 7634.0,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 16384,
+   "bytes_to_wafer": 12288,
+   "PEs": 1,
+   "rows": 4,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 1035.9,
+    "min_us": 855.8,
+    "p90_us": 1256.7,
+    "p99_us": 8482.0,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 684.4,
+    "min_us": 540.8,
+    "p90_us": 1055.8,
+    "p99_us": 1716.3,
+    "n": 200
+   },
+   "both": {
+    "median_us": 1723.7,
+    "min_us": 1425.2,
+    "p90_us": 2298.3,
+    "p99_us": 9304.8,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 2087.4,
+    "min_us": 1817.4,
+    "p90_us": 4461.8,
+    "p99_us": 8264.7,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 16384,
+   "bytes_to_wafer": 12288,
+   "PEs": 32,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 1053.8,
+    "min_us": 859.8,
+    "p90_us": 1261.0,
+    "p99_us": 5737.7,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 668.9,
+    "min_us": 554.2,
+    "p90_us": 849.3,
+    "p99_us": 3243.0,
+    "n": 200
+   },
+   "both": {
+    "median_us": 1727.9,
+    "min_us": 1450.5,
+    "p90_us": 2164.1,
+    "p99_us": 10374.3,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 2502.7,
+    "min_us": 2158.0,
+    "p90_us": 3140.0,
+    "p99_us": 5805.8,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 16384,
+   "bytes_to_wafer": 12288,
+   "PEs": 320,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 1060.4,
+    "min_us": 919.7,
+    "p90_us": 1286.5,
+    "p99_us": 8776.4,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 660.0,
+    "min_us": 526.4,
+    "p90_us": 937.3,
+    "p99_us": 6120.6,
+    "n": 200
+   },
+   "both": {
+    "median_us": 1725.0,
+    "min_us": 1488.1,
+    "p90_us": 2271.0,
+    "p99_us": 10439.8,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 2227.4,
+    "min_us": 2057.6,
+    "p90_us": 2883.6,
+    "p99_us": 7395.1,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 19584,
+   "bytes_to_wafer": 16384,
+   "PEs": 32,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 1206.4,
+    "min_us": 1016.2,
+    "p90_us": 1397.6,
+    "p99_us": 3202.0,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 745.2,
+    "min_us": 634.0,
+    "p90_us": 988.4,
+    "p99_us": 2663.3,
+    "n": 200
+   },
+   "both": {
+    "median_us": 1968.1,
+    "min_us": 1688.1,
+    "p90_us": 2399.5,
+    "p99_us": 4972.5,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 2417.0,
+    "min_us": 2151.5,
+    "p90_us": 3011.1,
+    "p99_us": 5256.0,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 19584,
+   "bytes_to_wafer": 16384,
+   "PEs": 320,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 1136.2,
+    "min_us": 949.3,
+    "p90_us": 1263.6,
+    "p99_us": 5608.7,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 681.6,
+    "min_us": 570.7,
+    "p90_us": 935.4,
+    "p99_us": 2414.5,
+    "n": 200
+   },
+   "both": {
+    "median_us": 1815.3,
+    "min_us": 1578.1,
+    "p90_us": 2222.4,
+    "p99_us": 9316.7,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 2407.3,
+    "min_us": 2217.1,
+    "p90_us": 2814.5,
+    "p99_us": 4404.3,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 65536,
+   "bytes_to_wafer": 65536,
+   "PEs": 32,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 1960.7,
+    "min_us": 1816.6,
+    "p90_us": 2229.3,
+    "p99_us": 8928.4,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 850.5,
+    "min_us": 703.8,
+    "p90_us": 1276.6,
+    "p99_us": 9093.9,
+    "n": 200
+   },
+   "both": {
+    "median_us": 2826.0,
+    "min_us": 2535.9,
+    "p90_us": 3792.0,
+    "p99_us": 11519.6,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 3527.1,
+    "min_us": 3103.6,
+    "p90_us": 4121.5,
+    "p99_us": 10819.6,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 65536,
+   "bytes_to_wafer": 65536,
+   "PEs": 320,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 2063.9,
+    "min_us": 1849.9,
+    "p90_us": 2468.1,
+    "p99_us": 5511.2,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 1028.6,
+    "min_us": 759.0,
+    "p90_us": 1464.8,
+    "p99_us": 8180.3,
+    "n": 200
+   },
+   "both": {
+    "median_us": 3100.1,
+    "min_us": 2636.7,
+    "p90_us": 4390.0,
+    "p99_us": 10819.8,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 3577.1,
+    "min_us": 3221.1,
+    "p90_us": 4324.7,
+    "p99_us": 6023.5,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 262144,
+   "bytes_to_wafer": 262144,
+   "PEs": 32,
+   "rows": 2,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 4099.9,
+    "min_us": 3620.1,
+    "p90_us": 5453.6,
+    "p99_us": 10575.6,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 2131.1,
+    "min_us": 1589.2,
+    "p90_us": 4530.8,
+    "p99_us": 11136.1,
+    "n": 200
+   },
+   "both": {
+    "median_us": 6303.1,
+    "min_us": 5438.8,
+    "p90_us": 9527.4,
+    "p99_us": 19666.2,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 6716.8,
+    "min_us": 5909.4,
+    "p90_us": 7816.2,
+    "p99_us": 21670.5,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 262144,
+   "bytes_to_wafer": 262144,
+   "PEs": 320,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 5573.5,
+    "min_us": 5270.6,
+    "p90_us": 5934.0,
+    "p99_us": 7801.1,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 2207.1,
+    "min_us": 1592.5,
+    "p90_us": 2748.1,
+    "p99_us": 7103.1,
+    "n": 200
+   },
+   "both": {
+    "median_us": 7770.6,
+    "min_us": 6974.9,
+    "p90_us": 8804.5,
+    "p99_us": 13033.1,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 8498.2,
+    "min_us": 7470.0,
+    "p90_us": 11420.6,
+    "p99_us": 27593.8,
+    "n": 100
+   }
+  },
+  {
+   "case": "round trip",
+   "bytes_from_wafer": 1048576,
+   "bytes_to_wafer": 1048576,
+   "PEs": 320,
+   "rows": 1,
+   "data_ok": true,
+   "d2h": {
+    "median_us": 20394.5,
+    "min_us": 19307.0,
+    "p90_us": 21368.1,
+    "p99_us": 28688.9,
+    "n": 200
+   },
+   "h2d": {
+    "median_us": 6999.1,
+    "min_us": 4689.1,
+    "p90_us": 8863.2,
+    "p99_us": 14665.7,
+    "n": 200
+   },
+   "both": {
+    "median_us": 27507.7,
+    "min_us": 24773.9,
+    "p90_us": 30539.5,
+    "p99_us": 36882.6,
+    "n": 200
+   },
+   "both_and_launch": {
+    "median_us": 26950.3,
+    "min_us": 24625.5,
+    "p90_us": 29152.3,
+    "p99_us": 44044.8,
+    "n": 100
+   }
+  }
+ ]
+}

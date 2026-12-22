@@ -1,0 +1,12 @@
+// tests/micro/run_silence_vocab.py: W x H PEs of csl/../tests/micro/silence_vocab.csl
+param W: u16; param H: u16;
+const memcpy = @import_module("<memcpy/get_params>", .{ .width = W, .height = H });
+layout {
+  @set_rectangle(W, H);
+  for (@range(u16, 0, W, 1)) |x| {
+    for (@range(u16, 0, H, 1)) |y| {
+      @set_tile_code(x, y, "silence_vocab.csl", .{ .memcpy_params = memcpy.get_params(x) });
+    }
+  }
+  @export_name("a", [*]u32, true); @export_name("f_run", fn()void);
+}

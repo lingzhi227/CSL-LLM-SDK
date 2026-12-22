@@ -1,0 +1,114 @@
+// dtile.csl: the drafter's K-quant tiles: packed codes -> f16 tile -> sums of several positions. No fabric, no tasks. Module of csl/dcell.csl; tests/micro/dtile_pe.csl runs it on one PE.
+//
+// A tile: inputs x outputs, elements in the order [input][output], signed codes c of 4, 5 or 6 bits; decoded element c 2^(16-b) in f16, exact. The values on the fabric are scaled so that products stay in f16.
+// Packed forms, u16 words, n elements (gen/draft_pack.py writes them):
+//   4 bits   n / 4 words, four codes each: code k (from the top) of word i is element k n / 4 + i
+//   5 bits   n / 3 words, three codes each (bits 15..11, 10..6, 5..1; bit 0 is not used): code k of word i is element k n / 3 + i
+//   6 bits   3 n / 8 words, n = 1,536: the same with codes 0 and 1 (bits 15..10, 9..4) and, in the low nibbles of the words, the rest: elements 1,152 + i, i < 384, have their upper 4 bits in word i; the lower two bits of
+//            elements 1,152 + i and 1,344 + i, i < 192, are bits 3..2 and 1..0 of word 384 + i
+//   QKV      64 inputs x 24 outputs [q 8 | k 8 | v 8], q and k of 4 bits, v of 6: the upper 4 bits of all codes as 4-bit codes, then 64 words with the lower two bits of v: field g (from the top) of word 8 i + o is
+//            input 8 g + i, output 16 + o
+// So the decode is a few long shifts, whole runs of the tile each, one mask and, for 6-bit codes, an or of the low bits: 0.7 to 1.2 cycles per element.
+// Sums of position p:  y[p] += f16(S step)  per block of inputs,  S = f16 sum over the block of element x[p];  then  y[p] += min sum[p]  per K-quant block (sum: of the block's values; comes with them).
+// Twin: ref/draft_engine.py products, mins.
+const NT: u16 = 1536;                                // elements of the largest tile; behind them scratch of the decode
+const QKV: u16 = 7;                                  // (a kind beside 4, 5, 6 bits)
+
+var tile: [NT + 192]u16 align(16) = @zeros([NT + 192]u16);
+var part: [64]f16 align(16) = @zeros([64]f16);       // a block's f16 sums
+var step: [24]u16 align(16) = @zeros([24]u16);       // QKV: steps of a block, from two places
+
+fn at(p: [*]u16, i: u16) [*]u16 { return @ptrcast([*]u16, &p[i]); }
+fn u16_at(p: [*]u16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn f16_at(p: [*]u16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, p), .extent = n }); }
+fn f32_at(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+
+// ---- packed -> f16: n elements of a kind: 4, 5, 6 bits or QKV
+const s_src = @get_dsr(dsr_src0, 8); const s_dst = @get_dsr(dsr_dest, 8);      // the fields' walk
+const t_src = @get_dsr(dsr_src0, 9); const t_dst = @get_dsr(dsr_dest, 9);
+const l_dst = @get_dsr(dsr_dest, 10); const l_src = @get_dsr(dsr_src0, 10); const l_tmp = @get_dsr(dsr_src1, 10); const l_xd = @get_xdsr(8); const l_xs = @get_xdsr(9);
+comptime {                                           // (loaded once before the start: lessons.md 4)
+  const z = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> tile[i] });
+  @load_to_dsr(s_src, z, .{ .save_address = false }); @load_to_dsr(s_dst, z, .{ .save_address = false });
+  @load_to_dsr(t_src, z, .{ .save_address = false }); @load_to_dsr(t_dst, z, .{ .save_address = false });
+}
+
+noinline fn decode(src: [*]u16, n: u16, kind: u16) void {
+  const b: u16 = if (kind == QKV) 4 else kind;
+  const nw = if (b == 4) n >> 2 else if (b == 5) @as(u16, 512) else 576;
+  @load_to_dsr(s_src, u16_at(src, nw), .{ .save_address = false });
+  @load_to_dsr(s_dst, u16_at(&tile, nw), .{ .save_address = true });
+  var s: u16 = 0;
+  while (s < 13) : (s += b) { @sll16(s_dst, s_src, s); }                       // codes that stand in a word: 4 (shifts 0 .. 12), 3 (0 .. 10), 3 (0 .. 12)
+  const all = u16_at(&tile, n);
+  @and16(all, all, if (b == 4) @as(u16, 0xF000) else if (b == 5) @as(u16, 0xF800) else @as(u16, 0xFC00));
+  if (kind >= 6) {                                   // shift that brings the next low bits to the top: 0, 2 .. 14 (v of QKV), 12, 14 (6 bits)
+    s = if (kind == QKV) @as(u16, 0) else 12;
+    while (s < 16) : (s += 2) { low(src, s, kind == QKV); }
+  }
+  @xp162fh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &tile), .extent = n }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]i16, &tile), .extent = n }));
+}
+noinline fn low(src: [*]u16, s: u16, v: bool) void { // the low bits of the next 192 elements (6 bits) or of v in the next 192 (64 of them)
+  const n: u16 = if (v) 64 else 192;
+  const t = u16_at(at(&tile, NT), n);
+  @load_to_dsr(t_dst, t, .{ .save_address = false });
+  @load_to_dsr(l_tmp, t, .{ .save_address = false });
+  @load_to_dsr(t_src, u16_at(at(src, 384), n), .{ .save_address = false });
+  @sll16(t_dst, t_src, s);
+  @load_to_dsr(t_src, t, .{ .save_address = false });
+  @slr16(t_dst, t_src, @as(u16, 4));
+  @and16(t_dst, t_src, @as(u16, 0x0C00));
+  const to = at(&tile, 96 * s);                      // 192 elements further for the next two bits; 6 bits: the first 12 is element 1,152
+  if (v) {
+    @load_to_dsr_xdsr_sr(l_dst, l_xd, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{8, 8} -> tile[24 * i + j] }));
+    @load_to_dsr_xdsr_sr(l_src, l_xs, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{8, 8} -> tile[24 * i + j] }));
+    @set_dsr_base_addr(l_dst, at(to, 16)); @set_dsr_base_addr(l_src, at(to, 16));
+  } else {
+    @load_to_dsr(l_dst, u16_at(to, n), .{ .save_address = false });
+    @load_to_dsr(l_src, u16_at(to, n), .{ .save_address = false });
+  }
+  @or16(l_dst, l_src, l_tmp);
+}
+
+// ---- sums
+const g_dst = @get_dsr(dsr_dest, 2); const g_acc = @get_dsr(dsr_src0, 2); const g_col = @get_dsr(dsr_src1, 2);
+fn mac(x: f16) void { @fmach(g_dst, g_acc, g_col, x); }
+// t: the block's first element, ni inputs, s its steps; np positions: values sx apart, sums sy apart
+noinline fn block(t: [*]u16, ni: u16, no: u16, s: [*]u16, x: [*]f16, sx: u16, np: u16, y: [*]f32, sy: u16) void {
+  const z = @get_dsd(mem1d_dsd, .{ .base_address = &part, .extent = no });
+  @load_to_dsr(g_dst, z, .{ .save_address = false });
+  @load_to_dsr(g_acc, z, .{ .save_address = false });
+  const sd = f16_at(s, no);
+  var p: u16 = 0;
+  var xp = x;
+  var yp = y;
+  while (p < np) : (p += 1) {
+    @fmovh(g_dst, 0.0);
+    @load_to_dsr(g_col, f16_at(t, no), .{ .save_address = true });
+    @map(mac, @get_dsd(mem1d_dsd, .{ .base_address = xp, .extent = ni }));
+    @fmulh(g_dst, g_acc, sd);
+    const yd = f32_at(yp, no);
+    @faddhs(yd, yd, z);
+    xp = @ptrcast([*]f16, &xp[sx]);
+    yp = @ptrcast([*]f32, &yp[sy]);
+  }
+}
+// y[p][0 .. no) += m sum[p]: the mins of a K-quant block; the sums of the positions' values are sx apart
+noinline fn mins(m: [*]u16, no: u16, sum: [*]f16, sx: u16, np: u16, y: [*]f32, sy: u16) void {
+  const md = f16_at(m, no);
+  var p: u16 = 0;
+  var xp = sum;
+  var yp = y;
+  while (p < np) : (p += 1) {
+    const yd = f32_at(yp, no);
+    @fmachs(yd, yd, md, xp[0]);
+    xp = @ptrcast([*]f16, &xp[sx]);
+    yp = @ptrcast([*]f32, &yp[sy]);
+  }
+}
+// QKV: the steps of block b (16 inputs) as one vector: q and k have steps per 32 inputs [2][16], behind them their mins [2][16], then v's steps per 16 [4][8]
+noinline fn qkv_steps(s: [*]u16, b: u16) [*]u16 {
+  @mov16(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> step[i] }), u16_at(at(s, (b >> 1) << 4), 16));
+  @mov16(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> step[16 + i] }), u16_at(at(s, 64 + (b << 3)), 8));
+  return &step;
+}

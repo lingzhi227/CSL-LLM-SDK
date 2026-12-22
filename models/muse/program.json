@@ -1,0 +1,11 @@
+{
+  "name": "Muse Glimmer 30B with the DFlash drafter",
+  "build": "sh models/muse/tools/build.sh",
+  "layout": "hw/muse/layout.csl",
+  "flags": "--arch=wse3 --fabric-dims=762,1172 --fabric-offsets=4,1 --memcpy --channels=16",
+  "compile_mem_gb": 8,
+  "compile_hours": 0.45,
+  "key": "c69b259066c80fea24ab5d4e7fe7a17d",
+  "content": "88f7f420703dbc767addaa5ecb91bf22ed165f6767969a78d68faa40f36c7048",
+  "measured": "wafer-hw-008"
+}

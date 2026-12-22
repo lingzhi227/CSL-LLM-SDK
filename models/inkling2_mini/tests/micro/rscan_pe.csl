@@ -1,0 +1,33 @@
+// csl/rscan.csl on one PE
+param memcpy_params; param S: u16; param P: u16; param APPS: u16; param LA: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const k = @import_module("../../csl/rscan.csl", .{ .S = S, .P = P, .APPS = APPS, .LA = LA });
+var ctl = @zeros([6]u32);                            // application, slot of the packet's k and v, distance and slot of the page's newest position, hidden slots, layer
+var tm = @zeros([5]u32);
+var w_ptr: [*]u16 = &k.w; var pkt_ptr: [*]f16 = &k.pkt; var rel_ptr: [*]f16 = &k.rel; var wts_ptr: [*]f16 = &k.wts;
+var T_ptr: [*]f32 = &k.tb; var acc_ptr: [*]f32 = &k.acc; var ctl_ptr: [*]u32 = &ctl; var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  const app = @as(u16, ctl[0]);
+  k.clear();
+  tm[0] = now();
+  k.store_k(app, @as(u16, ctl[1])); k.store_v(app, @as(u16, ctl[1]));
+  tm[1] = now();
+  k.scores(0, app); k.scores(1, app); k.scores(2, app);
+  tm[2] = now();
+  const at = k.table(@as(u16, ctl[5]), @as(u16, ctl[2]), @as(u16, ctl[3]));
+  k.bias(0, at); k.hide(0, @as(u16, ctl[3]), @as(u16, ctl[4]));
+  k.bias(1, at); k.hide(1, @as(u16, ctl[3]), @as(u16, ctl[4]));
+  k.bias(2, at); k.hide(2, @as(u16, ctl[3]), @as(u16, ctl[4]));
+  tm[3] = now();
+  k.values(0, app); k.values(1, app); k.values(2, app);
+  tm[4] = now();
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(w_ptr, "w"); @export_symbol(pkt_ptr, "pkt"); @export_symbol(rel_ptr, "rel"); @export_symbol(wts_ptr, "wts");
+  @export_symbol(T_ptr, "tb"); @export_symbol(acc_ptr, "acc"); @export_symbol(ctl_ptr, "ctl"); @export_symbol(tm_ptr, "tm"); @export_symbol(f_init); @export_symbol(f_run);
+}

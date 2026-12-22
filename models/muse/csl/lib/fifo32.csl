@@ -1,0 +1,5 @@
+// fifo32.csl: a FIFO of n 32-bit words (a file of its own because @allocate_fifo must be a global's whole initializer; id tells the instances apart)
+param n: u16;
+param id: u16;
+var buffer = @zeros([n]f32);
+const fifo = @allocate_fifo(buffer);

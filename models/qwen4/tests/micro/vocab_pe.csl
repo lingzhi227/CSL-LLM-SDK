@@ -1,0 +1,54 @@
+// one PE, production size: csl/vocab/logits.csl (KIND 0: products of NT tokens x 64 values) or csl/vocab/values.csl
+// (KIND 1: the embedding of a token, 16 values)
+param memcpy_params;
+param KIND: u16;
+param NT: u16;
+param NB: u16;
+param BITS: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const n = NT / NB; const L = if (BITS == 6) 3 * (n / 8) else n / (16 / BITS);
+const WORDS: u16 = if (KIND == 0) NT + NB * 64 * L else NT * (1 + BITS);
+var w: [WORDS + WORDS % 2]u16 align(16) = @zeros([WORDS + WORDS % 2]u16);
+const km = @import_module(if (KIND == 0) "../../csl/vocab/logits.csl" else "../../csl/vocab/values.csl",
+    if (KIND == 0) .{ .NT = NT, .NB = NB, .BITS = BITS, .w = &w } else .{ .NT = NT, .BITS = BITS, .AT = 0, .w = &w });
+var x: [64]f16 align(8) = @zeros([64]f16);
+var acc: [if (KIND == 0) n else 1]f32 align(16) = @zeros([if (KIND == 0) n else 1]f32);
+var e: [16]f32 align(8) = @zeros([16]f32);
+var f = @zeros([1]f32);
+var tm = @zeros([6]u32);
+var w_p: [*]u16 = &w;
+var x_p: [*]f16 = &x;
+var acc_p: [*]f32 = &acc;
+var e_p: [*]f32 = &e;
+var f_p: [*]f32 = &f;
+var tm_p: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run(k: i16) void {  // KIND 0: batch k, the start value in f;  1: token k, the factor in f
+  if (KIND == 0) {
+    tm[0] = now();
+    km.begin(&acc, f[0]);
+    var v: u16 = 0;
+    while (v < 64) : (v += 16) { km.products(&acc, &x, @as(u16, k), v, 16); }
+    tm[1] = now();
+    km.finish(&acc, @as(u16, k));
+    tm[2] = now();
+  } else {
+    tm[0] = now();
+    km.values(&e, @as(u16, k), f[0]);
+    tm[1] = now();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(w_p, "w");
+  @export_symbol(x_p, "x");
+  @export_symbol(acc_p, "acc");
+  @export_symbol(e_p, "e");
+  @export_symbol(f_p, "f");
+  @export_symbol(tm_p, "tm");
+  @export_symbol(f_init); @export_symbol(f_run);
+}

@@ -1,0 +1,55 @@
+// the root PE's arithmetic on one PE: the mixing (csl/mixing.csl) of a window block, ungated and gated, of a full-attention block, and the choice of the 8 experts (csl/lib/top8.csl)
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const fm = @import_module("../../csl/lib/fmath.csl");
+const mx = @import_module("../../csl/mixing.csl", .{ .D = 2304, .EPS = 1.0e-6, .LS = 1.4426950408889634 / 48.0, .fm = fm });
+const best = @import_module("../../csl/lib/top8.csl");
+var inp: [208]f32 align(16) = @zeros([208]f32);      // [G 48 | part 30 | fill 2 | scores 128]
+var out: [4 * 44]f32 align(16) = @zeros([4 * 44]f32);          // per case [C 24 | M 6 | ru 3 | rm 3 | rx | fill 7], then the ids
+var tm = @zeros([8]u32);
+var inp_ptr: [*]f32 = &inp; var out_ptr: [*]f32 = &out; var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn case(k: u16, nq: u16, nm: u16, J: u16, start: bool) void {
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = &mx.G, .extent = 48 }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{48} -> inp[i] }));
+  const a = now();
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = &mx.part, .extent = 30 }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{30} -> inp[48 + i] }));
+  mx.run(nq, J, start, nm);
+  tm[2 * k] = now() - a;
+  keep(k);
+}
+fn parts(k: u16, nq: u16, nm: u16, J: u16) void {     // the same in two parts
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = &mx.G, .extent = 48 }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{48} -> inp[i] }));
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = &mx.part2, .extent = 24 }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{24} -> inp[54 + i] }));
+  const a = now();
+  mx.early(nq, J, nm);
+  const b = now();
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = &mx.part, .extent = 6 }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{6} -> inp[48 + i] }));
+  for (@range(u16, 3)) |i| { mx.part[6 + i] = inp[54 + 6 * i + 5]; }
+  const c = now();
+  mx.late(nq, true);
+  tm[2 * k] = now() - c; tm[2 * k + 1] = b - a;
+  keep(k);
+}
+fn keep(k: u16) void {
+  const o = @ptrcast([*]f32, &out[44 * k]);
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = o, .extent = 24 }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &mx.C[2]), .extent = 24 }));
+  for (@range(u16, 3)) |i| { o[24 + 2 * i] = mx.Ma[i]; o[25 + 2 * i] = mx.Mb[i]; }
+  for (@range(u16, 3)) |i| { o[30 + i] = mx.ru[i]; o[33 + i] = mx.rm[i]; }
+  o[36] = mx.rx;
+}
+fn f_run() void {
+  case(0, 1, 0, 2, false);
+  case(1, 1, 3, 2, false);
+  case(2, 3, 3, 3, false);
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = &best.k, .extent = 128 }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{128} -> inp[80 + i] }));
+  const a = now();
+  best.start();
+  for (@range(u16, 8)) |k| { out[132 + k] = @as(f32, best.pop()); }
+  tm[6] = now() - a;
+  sys_mod.unblock_cmd_stream();
+}
+fn f_parts() void { parts(0, 1, 0, 2); parts(1, 1, 3, 2); parts(2, 3, 3, 3); sys_mod.unblock_cmd_stream(); }
+comptime { @export_symbol(f_parts); @export_symbol(inp_ptr, "inp"); @export_symbol(out_ptr, "out"); @export_symbol(tm_ptr, "tm"); @export_symbol(f_init); @export_symbol(f_run); }

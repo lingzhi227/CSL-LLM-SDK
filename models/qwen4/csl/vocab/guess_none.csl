@@ -1,0 +1,12 @@
+// guess_none.csl: a source of proposals that has none (csl/vocab/driver.csl says what a source does).
+param propose: fn (u32, u32) bool;
+param post: fn (u32, u32) void;
+param c; param res;
+var questions: u32 = 0;
+var answers: u32 = 0;
+var old: u32 = 0;
+fn init() void {}
+fn certain(x: u32, p: u32) void {}
+fn passed(x: u32, q: u32, with: bool, s: u32) bool { return false; }
+fn want(s: u32, known: u32, tail: [*]u32, q: u32, proposed: bool) void {}
+fn answer(x: u32, number: bool) void {}

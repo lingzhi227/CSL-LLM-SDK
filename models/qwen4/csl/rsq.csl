@@ -1,0 +1,41 @@
+// rsq.csl: out[i] = 1 / sqrt(x[i]), N f32 numbers > 0 (normal). No fabric, no tasks. 7e-6 relative (two Newton steps
+// from a start that uses the upper half of the bits only): finer than the f16 numbers it ends up in.
+// ref/region_engine.py has the twin.
+param N: u16;
+// the numbers are x[xo ..], not changed; xo = 2 when both arrays are aligned to 16: no bank conflict
+param x: [*]f32; param xo: i16;
+param out: [*]f32;
+
+var y0: [N + 2]f32 align(16) = @zeros([N + 2]f32);   // the start: upper halves written, lower halves stay 0
+var hf: [N + 2]f32 align(16) = @zeros([N + 2]f32);   // x / 2
+// from [6]: 4 words off y0's and the out's alignment (two f32 sources at the same offset run at half speed)
+var t: [N + 6]f32 align(16) = @zeros([N + 6]f32);
+var n16: [N]u16 align(16) = @zeros([N]u16);
+const nv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> n16[i] });
+const xv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> x[xo + i] });
+const ov = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> out[i] });
+const yv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> y0[2 + i] });
+const hv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> hf[i] });
+const tv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> t[6 + i] });
+fn upper(p: [*]f32) mem1d_dsd {
+  return @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, p), .extent = N, .stride = 2 }),
+      1, u16);
+}
+
+noinline fn make() void {
+  @slr16(nv, upper(@ptrcast([*]f32, &x[xo])), @as(u16, 1));
+  @xor16(nv, nv, @as(u16, 0xFFFF));                  // 0x5F37 - n = ~n + 0x5F38
+  @add16(upper(@ptrcast([*]f32, &y0[2])), nv, @as(u16, 0x5F38));
+  @fmuls(hv, xv, 0.5);
+  // (a square: a copy 4 words off, then two sources that do not share a bank)
+  @fmovs(tv, yv);
+  @fmuls(tv, tv, yv);
+  @fmuls(tv, tv, hv);
+  @fsubs(tv, 1.5, tv);
+  @fmuls(ov, yv, tv);
+  @fmovs(tv, ov);
+  @fmuls(tv, tv, ov);
+  @fmuls(tv, tv, hv);
+  @fsubs(tv, 1.5, tv);
+  @fmuls(ov, ov, tv);
+}

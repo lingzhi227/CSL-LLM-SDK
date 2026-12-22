@@ -1,0 +1,522 @@
+// router.csl — the PE where the stream column meets the mid row (docs/design.md section 5). One per region.
+//
+// Per block it is the root of the stream PEs' column reduce (no partial of its own) and makes the block's record:
+//   r = 1 / sqrt(sum h^2 / D + eps)
+//   MLP block: ids = the 6 chosen experts in rank order, p = their weights (`choose` below)
+// and sends
+//   stream column:  MLP block only: the ids (2 words), as soon as they are known; the cells wait for them
+//   mid row:        always 9 words. Attention: [r, positions to go back, ..];  MLP block: [r, ids, p[6]] when the weights are ready (the sums
+//                   come much later)
+// ids: rank 0 .. 3 in bytes 0 .. 3 of the first word, rank 4 and 5 in bytes 0 and 1 of the second; bit 16 of the second: leave out the head.
+//
+// EMB (block 0, region 0): this PE drives the token loop. It sends the id of the next position's token on the mid row ([id, 0]); the
+// mid and cell PEs turn it into the hidden vector. Token k of a turn is prompt[k] for k < n_prompt, else the result of position k - 1.
+// Results of earlier prompt positions are counted and dropped.
+// HEAD (last block, last region): root of the mid row's max reduce: the largest logit M goes back as a record [M, 0]; the second
+// reduce brings 2^24 - id. The token goes to the driver: on this PE if it has both roles, else on color tok.c.
+// A turn: the host writes prompt and ctl, then launches f_run, which returns at once; the host polls cnt and reads log. The turn
+// ends at a stop id or after max_new tokens (the host may lower ctl[1] during the turn to end it early). The last generated token is not
+// fed (the next turn's prompt starts with it).
+//
+// Guesses (dr.on). A result comes back after four regions, so three more tokens can be under way behind a token for free. They are guesses:
+// the continuation of the latest place in the conversation where the last tokens occurred before (csl/lookup.csl answers one question per
+// token fed). If a result differs from the guess that was fed in its place, the positions fed from there on are wrong: their results
+// (`stale` of them) are ignored when they come back, and the next token goes in with the number of positions to go back (`back`). That word
+// travels with the token: every region's router hands it on to the next region's (tg) and puts it into the records of the attention blocks;
+// the band and cache PEs go back before they use the position. Nothing else in the regions knows about guesses, and the output does not
+// depend on them.
+//
+// Prompt positions before the last need no result. The driver says so in bit 8 of the same word; the last region's router PE puts it into
+// the ids of its last MLP block, which every PE of the region sees, and the head block is left out: the last region then takes as long as the others
+// and the prompt runs through at their pace. (An empty result still goes to the driver, which counts them.)
+//
+// f_init(op): 0 start (after the host wrote the positions), 1 new conversation at position 0, 2 remember this position, 3 go back to it.
+// Only while no token is under way (cnt[2] = 1).
+//
+// Host symbols: c32 (f32): per MLP layer [kz, bias]; dbg: the first MLP block's record [r, ids bits 2, p 6], then the last result's id;
+//   prompt (u32); ctl (u32): [n_prompt, max_new, stop id 0, 1, 2, guesses under way at most (0: plain decoding)];
+//   cnt (u32): [results, generated, done, tsc at the turn's start, guesses fed, right ones]; log (u32): per generated token [id, tsc] (a ring
+//   of LMAX tokens).
+param memcpy_params;
+param NB: u16;
+param MOE: u16;
+param LM: u16;
+param EMB: bool;
+param HEAD: bool;
+param PROF: bool;          // time stamps (stats) and dbg
+param LOOP: bool;
+param PMAX: u16;                     // prompt buffer (EMB)
+param LMAX: u16;                     // token log (EMB), a power of two
+param tok;                           // token link between regions: .c (color), .iq / .oq / .ut / .t; unused if EMB and HEAD are on one PE
+param x_rd; param x_rd_res;          // HEAD: max reduce along the mid row (root)
+param tg;                            // the word `back` from region to region: .recv .c_in .send .c_out, .iq .oq .ut .t
+param dr;                            // guesses: .on, questions on .down, answers on .up, .iq .oq .ut .t
+param D: u16;                        // hidden size
+param EPS: f32;
+param n_rd; param n_rd_res;          // root of the column reduce
+param r_mc; param r_mc_res;          // root of the record's multicast on the stream column
+param q_mc; param q_mc_res;          // root of the record's multicast on the mid row
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const nrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = n_rd, .res = n_rd_res });
+const rmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = r_mc, .res = r_mc_res });
+const qmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = q_mc, .res = q_mc_res });
+const xrd = @import_module(if (HEAD) "../../../framework/csl/lib/reduce_op.csl" else "none.csl", .{ .cfg = x_rd, .res = x_rd_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+
+const E: u16 = 64;
+const K: u16 = 6;
+const REC: u16 = 3 + K;
+
+var c32: [if (LM > 0) 2 * LM else 2]f32 = @zeros([if (LM > 0) 2 * LM else 2]f32);
+var part: [2 + E]f32 align(16) = @zeros([2 + E]f32);            // sum of squares, 64 products (from index 1 on)
+var sel = @zeros([K]u16);
+var head2 = @zeros([REC]u32);                        // the mid row's record: [r, ids, p], or two words
+var ids = @zeros([2]u32);
+var dbg = @zeros([REC + 1]f32);
+var stats = @zeros([8]u32);                          // last MLP block: 0 partials in, 1 ids out, 2 record out
+var c32_ptr: [*]f32 = &c32; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
+
+var prompt: [if (EMB) PMAX else 1]u32 = @zeros([if (EMB) PMAX else 1]u32);
+var ctl = @zeros([6]u32);
+var cnt = @zeros([6]u32);
+var log: [if (EMB) 2 * LMAX else 1]u32 = @zeros([if (EMB) 2 * LMAX else 1]u32);
+var prompt_ptr: [*]u32 = &prompt; var ctl_ptr: [*]u32 = &ctl; var cnt_ptr: [*]u32 = &cnt; var log_ptr: [*]u32 = &log;
+
+var b: u16 = 0;
+var m: u16 = 0;
+var moe: bool = false;
+fn emb() bool { return EMB and b == 0; }
+fn head() bool { return HEAD and b == NB - 1; }
+
+var t_words = @zeros([2]u32);
+noinline fn now() u32 {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+  return t_words[0];
+}
+fn stamp(comptime i: u16) void { if (PROF) { stats[i] = now(); } }
+fn v(comptime a: [*]f32, comptime at: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, at);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[o + i] });
+}
+fn max(x: f32, y: f32) f32 { return if (x > y) x else y; }
+
+fn rsqrt(x: f32) f32 {                               // 4 Newton steps from a bit-trick start
+  var y = @bitcast(f32, @as(u32, 0x5F3759DF) - (@bitcast(u32, x) >> 1));
+  const half = x * 0.5;
+  for (@range(u16, 4)) |_| {
+    const yy = y * y;
+    const hyy = half * yy;
+    const c = 1.5 - hyy;
+    y = y * c;
+  }
+  return y;
+}
+
+// ---------------------------------------------------------------- positions to go back, from region to region
+const TG_IN: bool = tg.recv;
+const TG_OUT: bool = tg.send;
+var back = @zeros([1]u32);                           // for the pass under way: positions to go back + NO_RESULT
+const NO_RESULT: u32 = 256;
+const CAN_SKIP: bool = HEAD and NB >= 2 and ((MOE >> (if (NB >= 2) NB - 2 else 0)) & 1) == 1;      // the block before the head is a MLP block
+fn skip() bool { return CAN_SKIP and (back[0] & NO_RESULT) != 0; }
+var have_back: bool = !TG_IN;
+var held: bool = false;                              // an attention block's record waits for it
+fn arm_back() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> back[i] }),
+         @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(if (TG_IN) tg.iq else 2) }),
+         .{ .async = true, .ut_id = @get_ut_id(if (TG_IN) tg.ut else 2), .activate = t_back });
+}
+fn pass_back_on() void {                             // one word; the next region takes it at the start of its pass
+  if (TG_OUT) {
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(if (TG_OUT) tg.oq else 2) }),
+           @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> back[i] }));
+  }
+}
+const t_back = @get_local_task_id(if (TG_IN) tg.t else n_rd_res.done);
+task back_in() void {
+  if (TG_IN) {
+    have_back = true;
+    pass_back_on();
+    if (held) { held = false; attention_record(); }
+  }
+}
+fn attention_record() void { head2[1] = back[0] & 0xFF; qmc.send(&head2); }
+
+// ---------------------------------------------------------------- token loop (EMB)
+const LOG_MASK: u32 = @as(u32, LMAX - 1);
+// Guesses under way at most: two, or three if the last one that came back was right. Behind wrong guesses the right token has to queue at the
+// last region, which takes longer than the others (it has the head); measured: the third guess cost 3 % on text with little repetition.
+var ahead_max: u32 = 2;
+var running: bool = false;
+var waiting: bool = false;                           // the embedding block waits for its token
+var ending: bool = false;                            // the turn is over, wrong guesses are still under way
+var fed: u32 = 0;                                    // tokens of this turn sent into the region (wrong guesses taken back)
+var last_token: u32 = 0;                             // result of the last position that came back
+var stale: u32 = 0;                                  // results to ignore
+var go_back: u32 = 0;                                // for the next token fed
+var base: u32 = 0;                                   // position of this turn's first token in the conversation
+var guess = @zeros([4]u32);                          // guesses under way, by number of the generated token mod 4
+var known = @zeros([3]u32);                          // the last tokens of the conversation, newest first
+var tail = @zeros([3]u32);                           // the last tokens fed, guesses included
+fn push(a: [*]u32, x: u32) void { a[2] = a[1]; a[1] = a[0]; a[0] = x; }
+
+fn feed() void {                                     // the next token, if it is known or guessed
+  if (!EMB) { return; }
+  if (!waiting or !running) { return; }
+  const n_prompt = ctl[0];
+  var x: u32 = 0;
+  if (fed < n_prompt) {
+    x = prompt[@as(u16, fed)];
+    remember(x, base + fed);
+    push(&known, x);
+  } else {
+    const g = fed - n_prompt;                        // generated token g
+    if (g < cnt[1]) {
+      x = last_token;                                // g = cnt[1] - 1: a wrong guess is taken back at once
+    } else {
+      if (!dr.on or !have_answer or g >= cnt[1] + (if (ctl[5] < ahead_max) ctl[5] else ahead_max)) { return; }
+      x = answer[1];
+      guess[@as(u16, g) & 3] = x;
+      cnt[4] += 1;
+    }
+  }
+  back[0] = go_back + (if (fed + 1 < n_prompt) NO_RESULT else 0);
+  go_back = 0;
+  pass_back_on();
+  head2[0] = x;
+  head2[1] = 0;
+  fed += 1;
+  waiting = false;
+  qmc.send(&head2);
+  push(&tail, x);
+  have_answer = false;
+  if (fed >= n_prompt) { ask(); }
+}
+fn result(id: u32) void {                            // one per position, in order
+  if (stale > 0) {
+    stale -= 1;
+    if (stale == 0 and ending) { end_turn(); }
+    return;
+  }
+  if (!running) { return; }
+  cnt[0] += 1;
+  if (cnt[0] < ctl[0]) { return; }                   // the prompt is not finished: not a generated token
+  last_token = id;
+  const g = cnt[1];
+  const at = (@as(u16, g) & @as(u16, LOG_MASK)) * 2;
+  log[at] = id;
+  log[at + 1] = now();
+  cnt[1] = g + 1;
+  const ahead = fed - (ctl[0] + g);                  // tokens fed in this one's place and behind it: guesses
+  remember(id, base + ctl[0] + g);
+  if (id == ctl[2] or id == ctl[3] or id == ctl[4] or cnt[1] >= ctl[1]) {
+    running = false;                                 // the last token is not fed: it does not become `known`
+    ending = true;
+    take_back(ahead);
+    if (stale == 0) { end_turn(); }
+    return;
+  }
+  if (ahead > 0) {
+    if (guess[@as(u16, g) & 3] == id) { cnt[5] += 1; ahead_max = 3; } else { ahead_max = 2; take_back(ahead); }
+  }
+  push(&known, id);
+  feed();
+}
+fn take_back(n: u32) void {                          // the n tokens fed last were wrong
+  stale = n;
+  go_back = n;
+  fed -= n;
+  tail[0] = known[0]; tail[1] = known[1]; tail[2] = known[2];
+  have_answer = false;
+}
+fn end_turn() void {
+  ending = false;
+  base += ctl[0] + cnt[1] - 1;
+  cnt[2] = 1;
+}
+fn start_turn() void {
+  cnt[0] = 0; cnt[1] = 0; cnt[2] = 0; cnt[3] = now(); cnt[4] = 0; cnt[5] = 0;
+  fed = 0;
+  running = true;
+  feed();
+}
+var kept = @zeros([5]u32);
+fn position(op: i16) void {
+  if (op < 2) { base = 0; go_back = 0; known[0] = 0; known[1] = 0; known[2] = 0; }
+  if (op == 2) { kept[0] = base; kept[1] = go_back; kept[2] = known[0]; kept[3] = known[1]; kept[4] = known[2]; }
+  if (op == 3) { base = kept[0]; go_back = kept[1]; known[0] = kept[2]; known[1] = kept[3]; known[2] = kept[4]; }
+  tail[0] = known[0]; tail[1] = known[1]; tail[2] = known[2];
+}
+
+// ---------------------------------------------------------------- guesses: the lookup PEs
+var word4 = @zeros([4]u32);
+var answer = @zeros([2]u32);                         // [how good, token]; good 0: none
+var have_answer: bool = false;                       // the answer to the question about the current tail
+var asked: u16 = 0;                                  // questions without an answer yet
+fn tell() void {
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 4, .output_queue = @get_output_queue(if (dr.on) dr.oq else 2) }),
+         @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> word4[i] }));
+}
+fn remember(x: u32, p: u32) void {                   // token x is at position p of the conversation
+  if (!dr.on) { return; }
+  word4[0] = p; word4[1] = x;
+  tell();
+}
+fn ask() void {                                      // what followed the last occurrence of the tail among the known tokens?
+  if (!dr.on) { return; }
+  word4[0] = 0x80000000 | (base + ctl[0] + cnt[1]);      // so many tokens are known (the whole prompt is fed)
+  word4[1] = tail[0]; word4[2] = tail[1]; word4[3] = tail[2];
+  asked += 1;
+  tell();
+}
+fn arm_answer() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> answer[i] }),
+         @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(if (dr.on) dr.iq else 2) }),
+         .{ .async = true, .ut_id = @get_ut_id(if (dr.on) dr.ut else 2), .activate = t_answer });
+}
+const t_answer = @get_local_task_id(if (dr.on) dr.t else n_rd_res.done);
+task answered() void {
+  if (!dr.on) { return; }
+  asked -= 1;
+  if (asked == 0 and answer[0] != 0) { have_answer = true; feed(); }        // older questions' answers are void
+  arm_answer();
+}
+
+// ---------------------------------------------------------------- token link between regions
+var tok_word = @zeros([1]u32);
+const LINK_IN: bool = EMB and !HEAD and LOOP;
+const LINK_OUT: bool = HEAD and !EMB;
+fn arm_link() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> tok_word[i] }),
+         @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(if (LINK_IN) tok.iq else 2) }),
+         .{ .async = true, .ut_id = @get_ut_id(if (LINK_IN) tok.ut else 2), .activate = t_tok });
+}
+const t_tok = @get_local_task_id(if (LINK_IN or LINK_OUT) tok.t else n_rd_res.done);
+task tok_moved() void { if (LINK_IN) { const id = tok_word[0]; arm_link(); result(id); } }
+
+// ---------------------------------------------------------------- vocabulary head (HEAD)
+var mx = @zeros([1]f32);
+var x_first: bool = true;                            // the reduce under way is the values'
+task x_reduced() void {
+  if (x_first) {
+    x_first = false;
+    head2[0] = @bitcast(u32, mx[0]);
+    head2[1] = 0;
+    mx[0] = 0.0;
+    qmc.send(&head2);
+    xrd.start(&mx, true);
+    return;
+  }
+  const id = @as(u32, 16777216.0 - mx[0]);
+  if (!LOOP) { dbg[REC] = @bitcast(f32, id); }
+  deliver(id);
+  next_block();
+}
+fn deliver(id: u32) void {                           // the position's result, to the driver
+  if (EMB) {
+    result(id);
+  } else if (LINK_OUT) {
+    tok_word[0] = id;
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(if (LINK_OUT) tok.oq else 2) }),
+           @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> tok_word[i] }),
+           .{ .async = true, .ut_id = @get_ut_id(if (LINK_OUT) tok.ut else 2), .activate = t_tok });
+  }
+}
+
+fn start_block() void {
+  moe = ((MOE >> b) & 1) == 1;
+  if (emb()) { waiting = true; feed(); return; }
+  if (head()) { x_first = true; mx[0] = -3.0e38; xrd.start(&mx, true); return; }
+  nrd.start_n(&part, if (moe) 1 + E else 1);
+}
+
+// ---------------------------------------------------------------- the choice of the experts
+// From the 64 products part[1 ..] = R x: the 6 largest, in rank order, and their weights, the softmax over all 64 logits z = (R x) r kz.
+// Another model's rule replaces this function and gen/pack.router_consts; everything else only sees ids and weights.
+//
+// The order of the logits is that of the products (r, kz > 0), so the ids do not wait for r. Top-6: a tournament over f32 keys in a binary heap
+// (node i: the larger of nodes 2 i and 2 i + 1; leaf 64 + e: expert e). The low 6 mantissa bits of a product are replaced by 63 - e, so the winner
+// carries its id and (for positive products) the lower id wins a tie; this moves a key by less than 8e-6 of itself; the weights use the unchanged
+// products. The dense layer's products are all 0: its bias (1) makes them a tie.
+// Weights: y = log2 of weight over largest, clamped to -100; 2^y = 2^n 2^f with n = rne(y), 2^f a polynomial of degree 4 with value 1 at 0 (3e-6).
+var lv: [2 * E]f32 align(16) = @zeros([2 * E]f32);   // the heap
+var tag: [E + 4]u16 align(16) = @zeros([E + 4]u16);  // 63 - e, from index 4 on (4 words away from the others: no bank conflict)
+var yl: [E]f32 align(16) = @zeros([E]f32);
+var fl: [E + 2]f32 align(16) = @zeros([E + 2]f32);   // from index 2 on
+var qe: [E]f32 align(16) = @zeros([E]f32);
+var n16: [E + 4]i16 align(16) = @zeros([E + 4]i16);  // from index 4 on
+const LOG2E: f32 = 1.4426950408889634;
+const EXP2 = [5]f32 { 0.009582843631505966, 0.055906426161527634, 0.24024099111557007, 0.6931241750717163, 1.0 };
+const d_raw = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{E} -> part[1 + i] });
+const d_key = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{E} -> lv[64 + i] });
+const d_y = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{E} -> yl[i] });
+const d_f = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{E} -> fl[2 + i] });
+const d_q = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{E} -> qe[i] });
+const d_n = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{E} -> n16[4 + i] });
+fn pick_level(comptime k: u16, comptime n: u16) void {         // loads the registers of level n: nodes n .. 2 n - 1 = max(even, odd nodes below)
+  const a = @as(i16, n);
+  @load_to_dsr(@get_dsr(dsr_dest, k), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> lv[a + i] }), .{ .save_address = false });
+  @load_to_dsr(@get_dsr(dsr_src0, k), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> lv[2 * a + 2 * i] }), .{ .save_address = false });
+  @load_to_dsr(@get_dsr(dsr_src1, k), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> lv[2 * a + 2 * i + 1] }), .{ .save_address = false });
+}
+comptime { pick_level(8, 32); pick_level(9, 16); pick_level(10, 8); pick_level(11, 4); pick_level(12, 2); pick_level(13, 1); }
+fn play(comptime k: u16) void { @fmaxs(@get_dsr(dsr_dest, k), @get_dsr(dsr_src0, k), @get_dsr(dsr_src1, k)); }
+fn half(comptime a: [*]f32, comptime n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[i] });
+}
+
+fn choose(kz: f32, bias: f32) void {
+  if (bias != 0.0) { @fadds(d_key, d_raw, bias); } else { @fmovs(d_key, d_raw); }
+  const lw = @ptrcast([*]u16, &lv);
+  const lo = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &lv[E]), .extent = E, .stride = 2 });
+  @load_to_dsr(k_dst, lo, .{ .save_address = false });
+  @load_to_dsr(k_src, lo, .{ .save_address = false });
+  @and16(k_dst, k_src, @as(u16, 0xFFC0));
+  @load_to_dsr(k_tag, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{E} -> tag[4 + i] }), .{ .save_address = false });
+  @or16(k_dst, k_src, k_tag);
+  for (@range(u16, K)) |k| {
+    play(8); play(9); play(10); play(11); play(12); play(13);
+    const id = 63 - (lw[2] & 63);                    // node 1
+    sel[k] = id;
+    lw[2 * (E + id) + 1] = 0xFF7F;                   // the winner leaves: -3.4e38
+  }
+  send_ids();
+
+  const c = (factor() * kz) * LOG2E;
+  @fmuls(d_y, d_raw, c);
+  const y0 = yl[sel[0]];
+  @fsubs(d_y, d_y, y0);
+  @fmaxs(d_y, d_y, -100.0);
+  @fs2xp16(d_n, d_y);                                // round to nearest even
+  @xp162fs(d_f, d_n);
+  @fsubs(d_f, d_y, d_f);
+  @fmuls(d_q, d_f, EXP2[0]);
+  @fadds(d_q, d_q, EXP2[1]);
+  for (@range(u16, 3)) |k| { @fmuls(d_q, d_q, d_f); @fadds(d_q, d_q, EXP2[2 + k]); }
+  const hi = @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &qe), .extent = E, .stride = 2 }), 1, u16);
+  @sll16(d_n, d_n, @as(i16, 7));
+  @load_to_dsr(k_dst, hi, .{ .save_address = false });
+  @load_to_dsr(k_src, hi, .{ .save_address = false });
+  @load_to_dsr(k_tag, d_n, .{ .save_address = false });
+  @add16(k_dst, k_src, k_tag);
+  @fadds(half(&lv, 32), half(&qe, 32), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> qe[32 + i] }));
+  fold(16); fold(8); fold(4); fold(2);
+  const inv = 1.0 / (lv[0] + lv[1]);
+  for (@range(u16, K)) |k| { head2[3 + k] = @bitcast(u32, qe[sel[k]] * inv); }
+}
+fn fold(comptime n: u16) void {
+  const a = @as(i16, n);
+  @fadds(half(&lv, n), half(&lv, n), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> lv[a + i] }));
+}
+const k_dst = @get_dsr(dsr_dest, 2); const k_src = @get_dsr(dsr_src0, 2); const k_tag = @get_dsr(dsr_src1, 2);
+
+fn send_ids() void {
+  const hw = @ptrcast([*]u16, &ids);
+  for (@range(u16, K / 2)) |k| { hw[k] = sel[2 * k] | (sel[2 * k + 1] << 8); }
+  hw[3] = 0;
+  if (HEAD) { if (skip() and b == NB - 2) { hw[3] = 1; } }
+  rmc.send(&ids);
+  stamp(1);
+}
+
+fn factor() f32 {                                    // the norm's, also the first word of the mid row's record
+  const mean = part[0] * (1.0 / @as(f32, D));
+  const r = rsqrt(mean + EPS);
+  head2[0] = @bitcast(u32, r);
+  return r;
+}
+
+task totals_in() void {
+  if (moe) { stamp(0); }
+  if (moe) {
+    choose(c32[2 * m], c32[2 * m + 1]);
+    head2[1] = ids[0];
+    head2[2] = ids[1];
+    stamp(2);
+    qmc.send(&head2);
+    if (PROF and m == 0) { @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &dbg), .extent = REC }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{REC} -> head2[i] })); }
+  } else {
+    factor();
+    if (have_back) { attention_record(); } else { held = true; }
+  }
+}
+
+// Completions: an MLP block ends when both its sends have left (ids and head2 must not be overwritten before), an attention block with its one.
+var left: u16 = 0;
+task r_sent() void { left += 1; end_block(); }
+task q_sent() void {
+  if (emb()) { next_block(); return; }
+  if (head()) { return; }                            // M is out; the second reduce ends the block
+  left += if (moe) @as(u16, 1) else 2;
+  end_block();
+}
+fn end_block() void {
+  if (left < 2) { return; }
+  left = 0;
+  if (moe) { m += 1; }
+  next_block();
+}
+fn next_block() void {
+  b += 1;
+  if (HEAD) { if (head() and skip()) { deliver(0); b += 1; } }
+  if (b < NB) { start_block(); } else { finish(); }
+}
+
+fn finish() void {
+  b = 0; m = 0;
+  if (TG_IN) { have_back = false; arm_back(); }
+  start_block();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (EMB) { position(op); }
+  if (!armed) {
+    armed = true;
+    for (@range(u16, E)) |i| { tag[4 + i] = 63 - i; }
+    if (LINK_IN) { arm_link(); }
+    if (TG_IN) { arm_back(); }
+    if (dr.on) { arm_answer(); }
+    start_block();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+const t_turn = @get_local_task_id(n_rd_res.start);
+task turn() void { start_turn(); }
+fn f_run() void {
+  if (LOOP) {
+    if (EMB) { @activate(t_turn); }
+    sys_mod.unblock_cmd_stream();
+  } else if (rc.run()) { sys_mod.unblock_cmd_stream(); }
+}
+
+comptime {
+  @comptime_assert(!EMB or (LOOP and (LMAX & (LMAX - 1)) == 0));
+  @bind_local_task(turn, t_turn);
+  if (HEAD) { @bind_local_task(x_reduced, @get_local_task_id(x_rd_res.done)); }
+  if (LINK_IN or LINK_OUT) { @bind_local_task(tok_moved, t_tok); }
+  if (LINK_IN) { @initialize_queue(@get_input_queue(tok.iq), .{ .color = @get_color(tok.c) }); }
+  if (LINK_OUT) { @initialize_queue(@get_output_queue(tok.oq), .{ .color = @get_color(tok.c) }); }
+  if (TG_IN) { @bind_local_task(back_in, t_back); @initialize_queue(@get_input_queue(tg.iq), .{ .color = @get_color(tg.c_in) }); }
+  if (TG_OUT) { @initialize_queue(@get_output_queue(tg.oq), .{ .color = @get_color(tg.c_out) }); }
+  if (dr.on) {
+    @bind_local_task(answered, t_answer);
+    @initialize_queue(@get_input_queue(dr.iq), .{ .color = @get_color(dr.up) });
+    @initialize_queue(@get_output_queue(dr.oq), .{ .color = @get_color(dr.down) });
+  }
+  @export_symbol(prompt_ptr, "prompt");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(cnt_ptr, "cnt");
+  @export_symbol(log_ptr, "log");
+  @bind_local_task(totals_in, @get_local_task_id(n_rd_res.done));
+  @bind_local_task(r_sent, @get_local_task_id(r_mc_res.done));
+  @bind_local_task(q_sent, @get_local_task_id(q_mc_res.done));
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

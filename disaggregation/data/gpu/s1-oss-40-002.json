@@ -1,0 +1,218 @@
+{
+ "what": "a GPU server for several long conversations, vLLM stepped by hand",
+ "vllm": "0.19.0",
+ "torch": "2.10.0+cu129",
+ "host": "node-1",
+ "job": "62600973",
+ "gpu": "NVIDIA A100-SXM4-40GB",
+ "gpus": 1,
+ "memory_bytes": 42404806656,
+ "model": "gpt-oss-20b",
+ "start_s": 67.5,
+ "prefix_cache": true,
+ "write": [
+  {
+   "context": 8192,
+   "conversations": 1,
+   "ms_per_step": 5.547,
+   "tokens_per_s": 180.3,
+   "steps": 200,
+   "read_all_s": 0.62
+  },
+  {
+   "context": 8192,
+   "conversations": 2,
+   "ms_per_step": 6.496,
+   "tokens_per_s": 307.9,
+   "steps": 200,
+   "read_all_s": 1.42
+  },
+  {
+   "context": 8192,
+   "conversations": 4,
+   "ms_per_step": 8.32,
+   "tokens_per_s": 480.8,
+   "steps": 200,
+   "read_all_s": 2.25
+  },
+  {
+   "context": 8192,
+   "conversations": 8,
+   "ms_per_step": 10.564,
+   "tokens_per_s": 757.3,
+   "steps": 200,
+   "read_all_s": 4.41
+  },
+  {
+   "context": 8192,
+   "conversations": 12,
+   "ms_per_step": 12.125,
+   "tokens_per_s": 989.7,
+   "steps": 200,
+   "read_all_s": 6.58
+  },
+  {
+   "context": 8192,
+   "conversations": 16,
+   "ms_per_step": 12.867,
+   "tokens_per_s": 1243.5,
+   "steps": 200,
+   "read_all_s": 8.98
+  },
+  {
+   "context": 65536,
+   "conversations": 1,
+   "ms_per_step": 9.444,
+   "tokens_per_s": 105.9,
+   "steps": 200,
+   "read_all_s": 13.35
+  },
+  {
+   "context": 65536,
+   "conversations": 2,
+   "ms_per_step": 10.685,
+   "tokens_per_s": 187.2,
+   "steps": 200,
+   "read_all_s": 26.62
+  },
+  {
+   "context": 65536,
+   "conversations": 4,
+   "ms_per_step": 13.185,
+   "tokens_per_s": 303.4,
+   "steps": 200,
+   "read_all_s": 53.11
+  },
+  {
+   "context": 65536,
+   "conversations": 8,
+   "ms_per_step": 21.39,
+   "tokens_per_s": 374.0,
+   "steps": 200,
+   "read_all_s": 110.18
+  },
+  {
+   "context": 65536,
+   "conversations": 12,
+   "ms_per_step": 25.329,
+   "tokens_per_s": 473.8,
+   "steps": 200,
+   "read_all_s": 166.11
+  },
+  {
+   "context": 65536,
+   "conversations": 16,
+   "error": "does not fit"
+  }
+ ],
+ "read": [
+  {
+   "old": 0,
+   "new": 1024,
+   "from_empty_s": 0.0616,
+   "old_alone_s": 0,
+   "difference_s": 0.0616,
+   "with_prefix_cache_s": null,
+   "cached": 0
+  },
+  {
+   "old": 0,
+   "new": 4096,
+   "from_empty_s": 0.2346,
+   "old_alone_s": 0,
+   "difference_s": 0.2346,
+   "with_prefix_cache_s": null,
+   "cached": 0
+  },
+  {
+   "old": 0,
+   "new": 9728,
+   "from_empty_s": 0.6906,
+   "old_alone_s": 0,
+   "difference_s": 0.6906,
+   "with_prefix_cache_s": null,
+   "cached": 0
+  },
+  {
+   "old": 8192,
+   "new": 1024,
+   "from_empty_s": 0.6399,
+   "old_alone_s": 0.5385,
+   "difference_s": 0.1015,
+   "with_prefix_cache_s": 0.1087,
+   "cached": 8192
+  },
+  {
+   "old": 8192,
+   "new": 4096,
+   "from_empty_s": 0.9383,
+   "old_alone_s": 0.5379,
+   "difference_s": 0.4004,
+   "with_prefix_cache_s": 0.4049,
+   "cached": 8192
+  },
+  {
+   "old": 8192,
+   "new": 9728,
+   "from_empty_s": 1.6296,
+   "old_alone_s": 0.5377,
+   "difference_s": 1.0919,
+   "with_prefix_cache_s": 1.0968,
+   "cached": 8192
+  },
+  {
+   "old": 32768,
+   "new": 1024,
+   "from_empty_s": 4.4076,
+   "old_alone_s": 4.177,
+   "difference_s": 0.2306,
+   "with_prefix_cache_s": 0.2445,
+   "cached": 32768
+  },
+  {
+   "old": 32768,
+   "new": 4096,
+   "from_empty_s": 5.0806,
+   "old_alone_s": 4.1763,
+   "difference_s": 0.9043,
+   "with_prefix_cache_s": 0.9236,
+   "cached": 32768
+  },
+  {
+   "old": 32768,
+   "new": 9728,
+   "from_empty_s": 6.4775,
+   "old_alone_s": 4.1752,
+   "difference_s": 2.3023,
+   "with_prefix_cache_s": 2.3132,
+   "cached": 32768
+  },
+  {
+   "old": 58112,
+   "new": 1024,
+   "from_empty_s": 11.4902,
+   "old_alone_s": 11.1444,
+   "difference_s": 0.3458,
+   "with_prefix_cache_s": 0.3862,
+   "cached": 58112
+  },
+  {
+   "old": 58112,
+   "new": 4096,
+   "from_empty_s": 12.5589,
+   "old_alone_s": 11.1474,
+   "difference_s": 1.4115,
+   "with_prefix_cache_s": 1.4572,
+   "cached": 58112
+  },
+  {
+   "old": 58112,
+   "new": 9728,
+   "from_empty_s": 14.6641,
+   "old_alone_s": 11.1496,
+   "difference_s": 3.5145,
+   "with_prefix_cache_s": 3.5692,
+   "cached": 58112
+  }
+ ]
+}

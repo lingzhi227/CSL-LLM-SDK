@@ -1,0 +1,55 @@
+request0 (guesses served): prompt 112, 512 tokens: 512 equal, 0 near ties, 0 FAILURES; no logits in the run
+request1 (guesses served): prompt 129, 512 tokens: 512 equal, 0 near ties, 0 FAILURES; no logits in the run
+request2 (guesses served): prompt 305, 512 tokens: 512 equal, 0 near ties, 0 FAILURES; no logits in the run
+request3 (guesses served): prompt 136, 512 tokens: 511 equal, 1 near ties, 0 FAILURES; no logits in the run
+    near tie token  378 (position 514): wafer 3537, golden 327; the wafer's is golden's number 2, 0.001 logits behind
+request4 (guesses served): prompt 744, 512 tokens: 512 equal, 0 near ties, 0 FAILURES; no logits in the run
+request5 (guesses served): prompt 104, 512 tokens: 510 equal, 2 near ties, 0 FAILURES; no logits in the run
+    near tie token   96 (position 200): wafer 9998, golden 13678; the wafer's is golden's number 2, 0.012 logits behind
+    near tie token  170 (position 274): wafer 61231, golden 220; the wafer's is golden's number 2, 0.008 logits behind
+request6 (guesses served): prompt 2475, 50 tokens: 50 equal, 0 near ties, 0 FAILURES; no logits in the run
+request8 (guesses served): prompt 74, 92 tokens: 92 equal, 0 near ties, 0 FAILURES; no logits in the run
+request9 (guesses served): prompt 191, 180 tokens: 180 equal, 0 near ties, 0 FAILURES; no logits in the run
+request10 (guesses served): prompt 397, 275 tokens: 275 equal, 0 near ties, 0 FAILURES; no logits in the run
+request11 (guesses served): prompt 690, 201 tokens: 201 equal, 0 near ties, 0 FAILURES; no logits in the run
+request12 (guesses served): prompt 908, 97 tokens: 97 equal, 0 near ties, 0 FAILURES; no logits in the run
+request13 (guesses served): prompt 76, 382 tokens: 381 equal, 1 near ties, 0 FAILURES; no logits in the run
+    near tie token   93 (position 169): wafer 193904, golden 598; the wafer's is golden's number 2, 0.005 logits behind
+request14 (guesses served): prompt 475, 52 tokens: 52 equal, 0 near ties, 0 FAILURES; no logits in the run
+request15 (guesses served): prompt 556, 609 tokens: 608 equal, 1 near ties, 0 FAILURES; no logits in the run
+    near tie token   69 (position 625): wafer 200007, golden 9586; the wafer's is golden's number 2, 0.021 logits behind
+request16 (guesses served): prompt 1179, 101 tokens: 100 equal, 1 near ties, 0 FAILURES; no logits in the run
+    near tie token   31 (position 1210): wafer 24, golden 328; the wafer's is golden's number 2, 0.000 logits behind
+request20 (guesses served): prompt 47, 144 tokens: 144 equal, 0 near ties, 0 FAILURES; no logits in the run
+request21 (guesses served): prompt 206, 113 tokens: 112 equal, 1 near ties, 0 FAILURES; no logits in the run
+    near tie token   14 (position 220): wafer 7767, golden 3168; the wafer's is golden's number 2, 0.023 logits behind
+request22 (guesses served): prompt 336, 55 tokens: 55 equal, 0 near ties, 0 FAILURES; no logits in the run
+request23 (guesses served): prompt 411, 165 tokens: 165 equal, 0 near ties, 0 FAILURES; no logits in the run
+request24 (guesses served): prompt 411, 165 tokens: 165 equal, 0 near ties, 0 FAILURES; no logits in the run
+request25 (guesses served): prompt 567, 126 tokens: 126 equal, 0 near ties, 0 FAILURES; no logits in the run
+request26 (guesses served): prompt 567, 126 tokens: 126 equal, 0 near ties, 0 FAILURES; no logits in the run
+request27 (guesses served): prompt 565, 23 tokens: 23 equal, 0 near ties, 0 FAILURES; no logits in the run
+request28 (guesses served): prompt 565, 23 tokens: 23 equal, 0 near ties, 0 FAILURES; no logits in the run
+request29 (guesses served): prompt 597, 60 tokens: 60 equal, 0 near ties, 0 FAILURES; no logits in the run
+request30 (guesses served): prompt 418, 96 tokens: 96 equal, 0 near ties, 0 FAILURES; no logits in the run
+request31 (guesses served): prompt 547, 106 tokens: 106 equal, 0 near ties, 0 FAILURES; no logits in the run
+request32 (guesses served): prompt 68, 338 tokens: 338 equal, 0 near ties, 0 FAILURES; no logits in the run
+request33 (guesses served): prompt 64, 38 tokens: 38 equal, 0 near ties, 0 FAILURES; no logits in the run
+request34 (guesses served): prompt 64, 38 tokens: 38 equal, 0 near ties, 0 FAILURES; no logits in the run
+request35 (guesses served): prompt 74, 175 tokens: 175 equal, 0 near ties, 0 FAILURES; no logits in the run
+request36 (guesses served): prompt 74, 898 tokens: 898 equal, 0 near ties, 0 FAILURES; no logits in the run
+request37 (guesses served): prompt 102, 80 tokens: 80 equal, 0 near ties, 0 FAILURES; no logits in the run
+request38 (guesses served): prompt 78, 82 tokens: 82 equal, 0 near ties, 0 FAILURES; no logits in the run
+request39 (guesses served): prompt 98, 94 tokens: 93 equal, 1 near ties, 0 FAILURES; no logits in the run
+    near tie token   61 (position 159): wafer 26, golden 310; the wafer's is golden's number 2, 0.010 logits behind
+request40 (guesses served): prompt 98, 94 tokens: 93 equal, 1 near ties, 0 FAILURES; no logits in the run
+    near tie token   61 (position 159): wafer 26, golden 310; the wafer's is golden's number 2, 0.010 logits behind
+request41 (guesses served): prompt 78, 424 tokens: 424 equal, 0 near ties, 0 FAILURES; no logits in the run
+request45 (guesses served): prompt 78, 36 tokens: 36 equal, 0 near ties, 0 FAILURES; no logits in the run
+request46 (guesses served): prompt 73, 340 tokens: 339 equal, 1 near ties, 0 FAILURES; no logits in the run
+    near tie token   49 (position 122): wafer 28858, golden 16044; the wafer's is golden's number 2, 0.005 logits behind
+request47 (guesses served): prompt 73, 328 tokens: 327 equal, 1 near ties, 0 FAILURES; no logits in the run
+    near tie token   78 (position 151): wafer 6541, golden 1154; the wafer's is golden's number 2, 0.022 logits behind
+request48 (guesses served): prompt 396, 30 tokens: 30 equal, 0 near ties, 0 FAILURES; no logits in the run
+TOTAL: 9308 tokens judged: 9297 equal, 11 near ties (second choice, at most 0.5 behind), 0 FAILURES
+GATE PASSED

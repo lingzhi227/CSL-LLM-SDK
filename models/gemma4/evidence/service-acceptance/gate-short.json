@@ -1,0 +1,169 @@
+{
+ "total": {
+  "golden": {
+   "equal": 2042,
+   "near_ties": 1,
+   "failures": 0
+  }
+ },
+ "texts": [
+  {
+   "text": "request00",
+   "prompt": 37,
+   "tokens": 59,
+   "golden": {
+    "equal": 59,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 19
+   }
+  },
+  {
+   "text": "request01",
+   "prompt": 112,
+   "tokens": 86,
+   "golden": {
+    "equal": 85,
+    "near_ties": 1,
+    "failures": 0,
+    "near_gaps": [
+     0.181
+    ],
+    "failed": [],
+    "seconds": 36
+   }
+  },
+  {
+   "text": "request02",
+   "prompt": 221,
+   "tokens": 48,
+   "golden": {
+    "equal": 48,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 50
+   }
+  },
+  {
+   "text": "request03",
+   "prompt": 292,
+   "tokens": 33,
+   "golden": {
+    "equal": 33,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 55
+   }
+  },
+  {
+   "text": "request04",
+   "prompt": 343,
+   "tokens": 23,
+   "golden": {
+    "equal": 23,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 94
+   }
+  },
+  {
+   "text": "request05",
+   "prompt": 47,
+   "tokens": 468,
+   "golden": {
+    "equal": 468,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 136
+   }
+  },
+  {
+   "text": "request06",
+   "prompt": 184,
+   "tokens": 275,
+   "golden": {
+    "equal": 275,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 101
+   }
+  },
+  {
+   "text": "request07",
+   "prompt": 302,
+   "tokens": 948,
+   "golden": {
+    "equal": 948,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 319
+   }
+  },
+  {
+   "text": "request11",
+   "prompt": 69,
+   "tokens": 16,
+   "golden": {
+    "equal": 16,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 19
+   }
+  },
+  {
+   "text": "request12",
+   "prompt": 107,
+   "tokens": 18,
+   "golden": {
+    "equal": 18,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 33
+   }
+  },
+  {
+   "text": "request13",
+   "prompt": 22,
+   "tokens": 65,
+   "golden": {
+    "equal": 65,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 26
+   }
+  },
+  {
+   "text": "request14",
+   "prompt": 29,
+   "tokens": 4,
+   "golden": {
+    "equal": 4,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 6
+   }
+  }
+ ]
+}

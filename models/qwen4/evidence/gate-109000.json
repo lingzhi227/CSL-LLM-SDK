@@ -1,0 +1,52 @@
+{
+ "spec": "e=dir:/projects/AgenticCSL/qwen4-wse3/data/q4,s=dir:/projects/AgenticCSL/qwen4-wse3/data/q4,t=dir:/projects/AgenticCSL/qwen4-wse3/data/table,k=e4m3,b=dir:/projects/AgenticCSL/qwen4-wse3/data/vocab:embed16,h=dir:/projects/AgenticCSL/qwen4-wse3/data/vocab:head",
+ "select": "pool",
+ "delta": 0.5,
+ "expert_ties_below": 0.01,
+ "texts": {
+  "long_109000@0": {
+   "prompt": 109000,
+   "steps": 200,
+   "strict": 196,
+   "near": 200,
+   "fails": [],
+   "near_ties": [
+    {
+     "step": 4,
+     "token": 11962,
+     "gap": 0.1549,
+     "rank": 2,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 79,
+     "token": 318,
+     "gap": 0.0394,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 122,
+     "token": 11116,
+     "gap": 0.1321,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 189,
+     "token": 91514,
+     "gap": 0.1581,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    }
+   ]
+  }
+ },
+ "tokens": 200,
+ "failed": 0,
+ "expert_near_ties": 0
+}

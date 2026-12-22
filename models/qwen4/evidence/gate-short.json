@@ -1,0 +1,528 @@
+{
+ "spec": "e=dir:/projects/AgenticCSL/qwen4-wse3/data/q4,s=dir:/projects/AgenticCSL/qwen4-wse3/data/q4,t=dir:/projects/AgenticCSL/qwen4-wse3/data/table,k=e4m3,b=dir:/projects/AgenticCSL/qwen4-wse3/data/vocab:embed16,h=dir:/projects/AgenticCSL/qwen4-wse3/data/vocab:head",
+ "delta": 0.5,
+ "expert_ties_below": 0.01,
+ "texts": {
+  "chat_lisbon@0": {
+   "steps": 200,
+   "strict": 185,
+   "near": 196,
+   "fails": [],
+   "near_ties": [
+    {
+     "step": 3,
+     "token": 77916,
+     "gap": 0.0106,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 13,
+     "token": 3658,
+     "gap": 0.0882,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 29,
+     "token": 303,
+     "gap": 0.1591,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 32,
+     "token": 29752,
+     "gap": 0.0327,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 40,
+     "token": 39654,
+     "gap": 0.0906,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 46,
+     "token": 4460,
+     "gap": 0.015,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 80,
+     "token": 685,
+     "gap": 0.2143,
+     "rank": 2,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 94,
+     "token": 220,
+     "gap": 0.0301,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 133,
+     "token": 29752,
+     "gap": 0.1635,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 148,
+     "token": 318,
+     "gap": 0.0359,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 162,
+     "token": 86657,
+     "gap": 0.0276,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    }
+   ],
+   "expert_ties": [
+    {
+     "step": 30,
+     "token": 63550,
+     "gap": 0.693,
+     "rank": 2,
+     "strict": false,
+     "near": false,
+     "layer": 19,
+     "router_gap": 0.0027,
+     "gap_after": 0.0
+    },
+    {
+     "step": 71,
+     "token": 34390,
+     "gap": 1.1609,
+     "rank": 1,
+     "strict": false,
+     "near": false,
+     "layer": 12,
+     "router_gap": 0.00204,
+     "gap_after": 0.1781
+    },
+    {
+     "step": 74,
+     "token": 13,
+     "gap": 2.2846,
+     "rank": 2,
+     "strict": false,
+     "near": false,
+     "layer": 15,
+     "router_gap": 0.008,
+     "gap_after": 0.4828
+    },
+    {
+     "step": 139,
+     "token": 3162,
+     "gap": 0.9542,
+     "rank": 1,
+     "strict": false,
+     "near": false,
+     "layer": 27,
+     "router_gap": 0.00043,
+     "gap_after": 0.2139
+    }
+   ]
+  },
+  "chat_lisbon@7": {
+   "steps": 200,
+   "strict": 185,
+   "near": 196,
+   "fails": [],
+   "near_ties": [
+    {
+     "step": 3,
+     "token": 77916,
+     "gap": 0.0106,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 13,
+     "token": 3658,
+     "gap": 0.0882,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 29,
+     "token": 303,
+     "gap": 0.1591,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 32,
+     "token": 29752,
+     "gap": 0.0327,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 40,
+     "token": 39654,
+     "gap": 0.0906,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 46,
+     "token": 4460,
+     "gap": 0.015,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 80,
+     "token": 685,
+     "gap": 0.2143,
+     "rank": 2,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 94,
+     "token": 220,
+     "gap": 0.0301,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 133,
+     "token": 29752,
+     "gap": 0.1635,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 148,
+     "token": 318,
+     "gap": 0.0359,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 162,
+     "token": 86657,
+     "gap": 0.0276,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    }
+   ],
+   "expert_ties": [
+    {
+     "step": 30,
+     "token": 63550,
+     "gap": 0.693,
+     "rank": 2,
+     "strict": false,
+     "near": false,
+     "layer": 19,
+     "router_gap": 0.0027,
+     "gap_after": 0.0
+    },
+    {
+     "step": 71,
+     "token": 34390,
+     "gap": 1.1609,
+     "rank": 1,
+     "strict": false,
+     "near": false,
+     "layer": 12,
+     "router_gap": 0.00204,
+     "gap_after": 0.1781
+    },
+    {
+     "step": 74,
+     "token": 13,
+     "gap": 2.2846,
+     "rank": 2,
+     "strict": false,
+     "near": false,
+     "layer": 15,
+     "router_gap": 0.008,
+     "gap_after": 0.4828
+    },
+    {
+     "step": 139,
+     "token": 3162,
+     "gap": 0.9542,
+     "rank": 1,
+     "strict": false,
+     "near": false,
+     "layer": 27,
+     "router_gap": 0.00043,
+     "gap_after": 0.2139
+    }
+   ]
+  },
+  "code_lru@0": {
+   "steps": 200,
+   "strict": 198,
+   "near": 200,
+   "fails": [],
+   "near_ties": [
+    {
+     "step": 6,
+     "token": 550,
+     "gap": 0.0065,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 115,
+     "token": 220,
+     "gap": 0.003,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    }
+   ]
+  },
+  "code_lru@7": {
+   "steps": 200,
+   "strict": 198,
+   "near": 200,
+   "fails": [],
+   "near_ties": [
+    {
+     "step": 6,
+     "token": 550,
+     "gap": 0.0065,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 115,
+     "token": 220,
+     "gap": 0.003,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    }
+   ]
+  },
+  "math_trains@0": {
+   "steps": 200,
+   "strict": 195,
+   "near": 198,
+   "fails": [
+    {
+     "step": 158,
+     "token": 3374,
+     "gap": 1.1602,
+     "rank": 1,
+     "strict": false,
+     "near": false
+    }
+   ],
+   "near_ties": [
+    {
+     "step": 0,
+     "token": 1237,
+     "gap": 0.0498,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 9,
+     "token": 23944,
+     "gap": 0.2418,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 161,
+     "token": 8,
+     "gap": 0.1176,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    }
+   ],
+   "expert_ties": [
+    {
+     "step": 179,
+     "token": 11,
+     "gap": 0.6936,
+     "rank": 1,
+     "strict": false,
+     "near": false,
+     "layer": 10,
+     "router_gap": 0.00512,
+     "gap_after": 0.4925
+    }
+   ]
+  },
+  "math_trains@7": {
+   "steps": 200,
+   "strict": 195,
+   "near": 198,
+   "fails": [
+    {
+     "step": 158,
+     "token": 3374,
+     "gap": 1.1602,
+     "rank": 1,
+     "strict": false,
+     "near": false
+    }
+   ],
+   "near_ties": [
+    {
+     "step": 0,
+     "token": 1237,
+     "gap": 0.0498,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 9,
+     "token": 23944,
+     "gap": 0.2418,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 161,
+     "token": 8,
+     "gap": 0.1176,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    }
+   ],
+   "expert_ties": [
+    {
+     "step": 179,
+     "token": 11,
+     "gap": 0.6936,
+     "rank": 1,
+     "strict": false,
+     "near": false,
+     "layer": 10,
+     "router_gap": 0.00512,
+     "gap_after": 0.4925
+    }
+   ]
+  },
+  "chinese_history@0": {
+   "steps": 200,
+   "strict": 197,
+   "near": 200,
+   "fails": [],
+   "near_ties": [
+    {
+     "step": 117,
+     "token": 95917,
+     "gap": 0.074,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 141,
+     "token": 96905,
+     "gap": 0.0075,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 158,
+     "token": 98025,
+     "gap": 0.0657,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    }
+   ]
+  },
+  "chinese_history@7": {
+   "steps": 200,
+   "strict": 197,
+   "near": 200,
+   "fails": [],
+   "near_ties": [
+    {
+     "step": 117,
+     "token": 95917,
+     "gap": 0.074,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 141,
+     "token": 96905,
+     "gap": 0.0075,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    },
+    {
+     "step": 158,
+     "token": 98025,
+     "gap": 0.0657,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    }
+   ]
+  },
+  "json_tool@0": {
+   "steps": 156,
+   "strict": 156,
+   "near": 156,
+   "fails": [],
+   "near_ties": []
+  },
+  "json_tool@7": {
+   "steps": 156,
+   "strict": 156,
+   "near": 156,
+   "fails": [],
+   "near_ties": []
+  }
+ },
+ "tokens": 1912,
+ "failed": 2,
+ "expert_near_ties": 10
+}

@@ -1,0 +1,28 @@
+// values.csl: the token embedding in a PE: 16 hidden values of NT tokens, BITS bits each (3 .. 8; docs/vocab.md). No
+// fabric, no tasks. Module of csl/vocab/embed.csl, tests/micro/vocab_pe.csl. Twin: ref/strip_engine.py.
+// A token's record is 1 + BITS words: the f16 scale s (times a power of two, csl/vocab/embed.csl knows it), then 16
+// codes of BITS bits behind each other, from the lowest bit on.
+// A value is (u - 2^(BITS - 1)) s, exact in f32: the code is taken as the (subnormal) f16 number u 2^-24.
+param NT: u16;
+param BITS: u16;
+param AT: u16;                       // first word of the records in w
+param w: [*]u16;
+const REC: u16 = 1 + BITS;
+const MASK: u16 = (@as(u16, 1) << BITS) - 1;
+const OFFSET: f32 = -@as(f32, @as(u16, 1) << (BITS - 1)) * 5.9604644775390625e-08;       // 2^-24
+var u: [16]u16 align(4) = @zeros([16]u16);
+noinline fn values(e: [*]f32, t: u16, f: f32) void { // f = 2^24 over the stored scales' factor
+  const r = @ptrcast([*]u16, &w[AT + t * REC]);
+  var bit: u16 = 0;
+  for (@range(u16, 16)) |i| {
+    const k = 1 + (bit >> 4); const s = bit & 15;
+    var v = r[k] >> s;
+    if (s + BITS > 16) { v = v | (r[k + 1] << (16 - s)); }
+    u[i] = v & MASK;
+    bit += BITS;
+  }
+  const d = @get_dsd(mem1d_dsd, .{ .base_address = e, .extent = 16 });
+  @fh2s(d, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &u), .extent = 16 }));
+  @fadds(d, d, OFFSET);
+  @fmuls(d, d, @as(f32, @bitcast(f16, r[0])) * f);
+}

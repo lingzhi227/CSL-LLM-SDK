@@ -1,0 +1,68 @@
+// test only (gen/wafer.py): the stream column of the slot before a chain of regions (src: it sends the streams of one
+// position after the other, as fast as the first region takes them) or of the slot behind it (it keeps what arrives).
+// One PE per row, 65 words per position: 64 f32 and the position, as between two regions.
+// Host symbols: hs (u32) [P][L, even]: the rows;  ctl (u32): [positions of the next run | cycles between two sends; the
+//   sink: cycles it does nothing after an arrival | first place in hs]; tm (u32) [P]: low word of the time when the
+//   position had left, when it had arrived. f_run returns at once at the source and after the last arrival at the sink.
+param memcpy_params;
+// words of a position (a stream column: 65; an n-gram feeder: one per column)
+param src: bool;
+param c: u16;
+param P: u16;
+param L: u16;
+param Z: bool = false;               // a run may have no positions (ctl[0] = 0: f_run returns at once)
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const t_next = @get_local_task_id(8); const t_wait = @get_local_task_id(9);
+const ST: u16 = L + (L & 1);
+var hs = @zeros([ST * P]u32);
+var ctl = @zeros([4]u32);
+var tm = @zeros([P]u32);
+var hs_ptr: [*]u32 = &hs;
+var ctl_ptr: [*]u32 = &ctl;
+var tm_ptr: [*]u32 = &tm;
+var k: u16 = 0; var t_words = @zeros([2]u32);
+fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn go() void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = &hs[ST * (@as(u16, ctl[2]) + k)], .extent = L });
+  if (src) {
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = L, .output_queue = @get_output_queue(2) }), m,
+        .{ .async = true, .ut_id = @get_ut_id(2), .activate = t_next });
+  }
+  else {
+    @mov32(m, @get_dsd(fabin_dsd, .{ .extent = L, .input_queue = @get_input_queue(2) }),
+        .{ .async = true, .ut_id = @get_ut_id(2), .activate = t_next });
+  }
+}
+
+task next() void {
+  tm[@as(u16, ctl[2]) + k] = now();
+  k += 1;
+  if (k == @as(u16, ctl[0])) { if (!src) { sys_mod.unblock_cmd_stream(); } return; }
+  @activate(t_wait);
+}
+
+task wait() void { const t = now(); while (now() - t < ctl[1]) { } go(); }
+fn f_init(op: i16) void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  if (Z) { if (ctl[0] == 0) { sys_mod.unblock_cmd_stream(); return; } }
+  k = 0;
+  go();
+  if (src) {
+    sys_mod.unblock_cmd_stream();
+  }
+}
+
+comptime {
+  @bind_local_task(next, t_next); @bind_local_task(wait, t_wait);
+  if (src) {
+    @initialize_queue(@get_output_queue(2), .{ .color = @get_color(c) });
+  } else {
+    @initialize_queue(@get_input_queue(2), .{ .color = @get_color(c) });
+  }
+  @export_symbol(hs_ptr, "hs");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(tm_ptr, "tm");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

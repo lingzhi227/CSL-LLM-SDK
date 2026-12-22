@@ -1,0 +1,9 @@
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+var a = @zeros([16]u32);
+var a_ptr: [*]u32 = &a;
+fn f_add(n: i16) void {
+  for (@range(u16, 16)) |i| { a[i] += @as(u32, n); }
+  sys_mod.unblock_cmd_stream();
+}
+comptime { @export_symbol(a_ptr, "a"); @export_symbol(f_add); }

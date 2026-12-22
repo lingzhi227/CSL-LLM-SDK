@@ -1,0 +1,161 @@
+// hroot.csl: root PE of a line of the vocabulary head (docs/vocab.md). It holds no weights. It serves 64 of the hidden
+//   values of x, the f16 vector the last region sends: piece j of the bus (32 words) is this line's; it goes along the
+//   line to the head PEs with the start value of their sums: -2^(BITS - 1) 2^-24 times the sum of the 64 values
+//   (csl/vocab/logits.csl). x comes to one block's roots first (LANES): four stream PEs of the last region send 16 f16
+//   each, on four lanes. These roots pass their pieces on to the gate (csl/vocab/gate.csl), the nearest one's first:
+//   each sends its own 32 words, then the words of those behind it straight through. The gate puts the stream on the
+//   bus that all blocks' roots listen to, this one's too.
+// Host symbols: vctl (u32): [j, roots behind this one in the chain];  stats (u32): positions taken from the bus, sent
+// along the line, TSC of the last x's arrival.
+param memcpy_params;
+param TC: u16;                       // pieces of x
+param BITS: u16;
+param LANES: bool;
+param x_mc; param x_mc_res;          // root of the line
+param c;                             // .bus; .lane [4], .chain_in, .chain_out (LANES)
+// .iq_bus .ut_bus .t_bus .t_line;  .iq_lane [4] .ut_lane .t_lane .iq_chain .oq_chain .ut_chain .t_own .t_more
+param res;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const xmc = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = x_mc, .res = x_mc_res });
+const D: u16 = 64;
+const OFFSET: f32 = -@as(f32, @as(u16, 1) << (BITS - 1)) * 5.9604644775390625e-08;
+var ctl = @zeros([2]u32); var stats = @zeros([3]u32);
+var ctl_ptr: [*]u32 = &ctl; var stats_ptr: [*]u32 = &stats;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+
+// ---- from the bus to the line ----
+var x: [D / 2 + 1]u32 align(8) = @zeros([D / 2 + 1]u32);             // the piece and the start value
+var rest = @zeros([if (TC > 1) D / 2 * (TC - 1) else 1]u32);         // the other pieces, not used
+var t: [D]f32 align(8) = @zeros([D]f32);
+var step: u16 = 0;  // 0: the pieces before, 1: this one, 2: those behind
+var line_busy: bool = false;
+fn take(p: [*]u32, words: u16) void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = p, .extent = words }),
+      @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = D / 2, .input_queue = @get_input_queue(res.iq_bus) }), words),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_bus), .activate = @get_local_task_id(res.t_bus) });
+}
+
+fn listen() void {
+  const before = @as(u16, ctl[0]) * (D / 2);
+  if (before > 0) {
+    step = 0;
+    take(&rest, before);
+  } else {
+    step = 1;
+    take(&x, D / 2);
+  }
+}
+
+task from_bus() void {
+  if (step == 0) {
+    step = 1;
+    take(&x, D / 2);
+    return;
+  }
+  if (step == 1) {
+    stats[2] = now(); stats[0] += 1;
+    @fh2s(@get_dsd(mem1d_dsd, .{ .base_address = &t, .extent = D }),
+        @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &x), .extent = D }));
+    var n: u16 = D / 2;
+    while (n > 0) : (n >>= 1) {                                      // the sum by halving
+      const a = @get_dsd(mem1d_dsd, .{ .base_address = &t, .extent = n });
+      @fadds(a, a, @increment_dsd_offset(a, @as(i16, n), f32));
+    }
+    x[D / 2] = @bitcast(u32, t[0] * OFFSET);
+    line_busy = true;
+    xmc.send(&x);
+    const behind = (TC - 1 - @as(u16, ctl[0])) * (D / 2);
+    if (behind > 0) {
+      step = 2;
+      take(&rest, behind);
+    } else {
+      step = 3;
+    }
+    return;
+  }
+  step = 3;
+  if (!line_busy) { listen(); }
+}
+
+task line_out() void {
+  line_busy = false; stats[1] += 1;
+  if (step == 3) { listen(); }
+}
+
+// ---- from the last region to the gate ----
+var own = @zeros([if (LANES) D / 2 else 1]u32);
+var lane: u16 = 0;
+fn from_lane(comptime k: u16) void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{if (LANES) 8 else 1} -> own[if (LANES) 8 * @as(i16,
+      k) + i else 0] }), @get_dsd(fabin_dsd, .{ .extent = 8,
+      .input_queue = @get_input_queue(if (LANES) res.iq_lane[k] else 2) }),
+         .{ .async = true, .ut_id = @get_ut_id(if (LANES) res.ut_lane else 2),
+             .activate = @get_local_task_id(if (LANES) res.t_lane else res.t_bus) });
+}
+
+fn out(comptime from_fabric: bool, words: u16) void {
+  const o = @set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = D / 2,
+      .output_queue = @get_output_queue(if (LANES) res.oq_chain else 2) }), words);
+  if (from_fabric) {
+    @mov32(o, @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = D / 2,
+        .input_queue = @get_input_queue(if (LANES) res.iq_chain else 2) }), words),
+           .{ .async = true, .ut_id = @get_ut_id(if (LANES) res.ut_chain else 2),
+               .activate = @get_local_task_id(if (LANES) res.t_more else res.t_bus) });
+  } else {
+    @mov32(o, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{if (LANES) D / 2 else 1} -> own[i] }),
+           .{ .async = true, .ut_id = @get_ut_id(if (LANES) res.ut_chain else 2),
+               .activate = @get_local_task_id(if (LANES) res.t_own else res.t_bus) });
+  }
+}
+
+task lane_in() void {                                // one lane after the other
+  lane += 1;
+  if (lane == 1) { from_lane(1); }
+  if (lane == 2) { from_lane(2); }
+  if (lane == 3) { from_lane(3); }
+  if (lane == 4) { out(false, D / 2); }
+}
+
+task own_out() void {
+  const words = @as(u16, ctl[1]) * (D / 2);
+  if (words > 0) { out(true, words); } else { again(); }
+}
+
+task more_out() void { again(); }
+fn again() void { lane = 0; from_lane(0); }
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) {
+    armed = true;
+    tsc.enable_tsc();
+    listen();
+    if (LANES) {
+      again();
+    }
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(from_bus, @get_local_task_id(res.t_bus));
+  @bind_local_task(line_out, @get_local_task_id(x_mc_res.done));
+  @initialize_queue(@get_input_queue(res.iq_bus), .{ .color = @get_color(c.bus) });
+  if (LANES) {
+    @bind_local_task(lane_in, @get_local_task_id(res.t_lane));
+    @bind_local_task(own_out, @get_local_task_id(res.t_own));
+    @bind_local_task(more_out, @get_local_task_id(res.t_more));
+    for ([4]u16{ 0, 1, 2, 3 }) |k| {
+      @initialize_queue(@get_input_queue(res.iq_lane[k]), .{ .color = @get_color(c.lane[k]) });
+    }
+    @initialize_queue(@get_input_queue(res.iq_chain), .{ .color = @get_color(c.chain_in) });
+    @initialize_queue(@get_output_queue(res.oq_chain), .{ .color = @get_color(c.chain_out) });
+  }
+  @export_symbol(ctl_ptr, "vctl");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

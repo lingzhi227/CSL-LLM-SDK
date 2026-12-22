@@ -1,0 +1,789 @@
+// mid.csl: mid PE of column c of a GDN region (docs/design.md section 2): owner of two ranks of the mixes' gate, of dim
+// c of the 16 query / key heads and of the 32 value heads, and of 4 channels of every expert.
+//
+// Mix (A and B): 8 sums P[rank][stream] from the column and the record [r 4 | position] -> g_k = silu(cu sum over the
+// streams of r_s P_ks), two f16 down the column GDN
+//   1. GX, AO sums in two reduces, [q 16 | k 16 | v 32 | head gates HG] and then [z 32] (the cells make z while the
+//     first part is on its way): the short convolution (4 positions, the past in a ring) and silu. [q 16 | k 16] f16 go
+//     down the column; the diagonal cell takes them to its row.
+//      Sums over the mid row: [q^2 16 | k^2 16 | q k 16], then [beta 32 | decay 32], one PE's value each: decay = 2^(cA
+//        softplus(a + dt)), beta = sigmoid(b)
+//   2. the router PE's records [r_k 16 | s_q 16 | k q 16] (norm factors, s_q with 1 / sqrt(dim), the product of the
+//     normalised k and q) and [beta 32 | decay 32]
+//   3. SS, 64 sums [S k 32 | S q 32], S before this position:  p = decay r_k (S k);  delta = beta (v - p);  o = decay
+//     s_q (S q) + (k q) delta;  sums of o^2 over the mid row
+//   4. the record r_o (32): out = f16(o r_o) (2^11 w sigmoid(z)), 32 f16 down the column, and behind them [decay 32 |
+//     delta r_k 32], f32, for the state
+// Sparse attention (SP) instead of the GDN (docs/qsa.md section 5): 84 sums [iq 8 | ik 2 | q 32 | k 4 | v 4 | gate 32 |
+//   -]; the first 50, each times its group's power of two, go to the pool with the position in front (link down, 52
+//   words); 32 f16 come back (link up), the attention's output times 2^-5; out = f16(it (2^11 sigmoid(gate))) goes down
+//   the column The n-gram block (NGRAM; docs/ngram.md): column j takes word j of a position's words (a counter in its
+//   router picks it), 4 indices of 8 bits; the codebook's 4 x 4 f16 go down the column as the pass's first packet.
+// The final mixer (FIN, with SP): 8 sums and the record r behind those of the experts -> two gates, the pass's last
+// packet.
+// The drafting layer (DRAFT, with SP and FIN): first 80 sums [Fe e' 16 | Fh h' 4 x 16] of the column's 16 dims -> x0 =
+//   e part + h part of each stream, 64 f32 down the column as the pass's first packet (the diagonal cell turns them to
+//   its row). The position is bits 19 .. 0 of the record's, bit 20 says whether the final mixer runs.
+// Experts: 72 sums [slice 9][gate 4 | up 4] and the record p (9, p_0 the shared expert's gate) -> silu(gate) up p, f16,
+//   [channel 4][slice 9] down the column. Router columns first pass their 8 logits on to the router PE, with their
+//   numbers in the lowest mantissa bits (csl/topk.csl): own words, then a control wavelet that turns the router from
+//   its own ramp to the outer PEs (turned back at the end of the pass).
+//
+// The position (tag) comes with the record of mix A. The convolution's ring holds CR = 2 V inputs: position t reads t -
+// 3 .. t - 1 and writes t, so positions can be repeated; position 0 clears it.
+// Numerics: f32 but for what is marked f16; sigmoids of vectors by csl/sig16.csl, single ones by csl/smath.csl.
+//
+// Host symbols: c32 (f32): cu A, cu B, cz, w (the output norm's weight of dim c), then conv [tap 4][q 16 | k 16 | v 32]
+//   (tap 3 is the newest; 2^-k of the in tiles folded in), then HG pairs [dt | 0, cA | -] for the column's head gates
+//   (cz scales them too).  cb (f16): the codebook [256][4] (NGRAM). SP: cu A, cu B, cz (the gate's sums), cu of the
+//   final mixer (FIN), then the 50 powers of two of the link's words, DRAFT: 2^-ke, 2^-kh (Fe, Fh).  hd (u32): number
+//   of the column's first head gate (0 .. 31: a of head h, 32 .. 63: b), a filler;  dbg (f32);  stats.
+param memcpy_params;
+param SP: bool;                      // sparse attention made by a pool instead of a GDN
+param DRAFT: bool = false;                 // the drafting layer
+param FIN: bool;                     // the final mixer behind the experts
+// the n-gram block is before this layer; color of the words; .iq .ut .t
+param NGRAM: bool;
+param ng_c;
+param ng_res;
+param LOOP: bool;
+param AO: u16; param HG: u16;        // outputs of a column (GX), head gates among them
+// the first part of GX (csl/cell.csl): GDN q k v and the head gates, sparse the link's words; z or the output gate
+// behind it
+const AO1: u16 = if (SP) 50 else AO - 32;
+param CR: u16;                       // positions in the convolution's ring, a power of two
+param a_rd; param a_rd_res;          // root of the column reduce
+param b_mc; param b_mc_res;          // root of the column multicast
+param m_rd; param m_rd_res;          // reduce along the mid row to the router PE
+param q_mc; param q_mc_res;          // the router's records on the mid row
+// the router's logits: .on .last (outermost PE) .c (a color with switches) .tag (of the first one) .mask; .oq .ut
+// .t_own
+param ga; param ga_res;
+param w_res;                         // .t1 .. .t4: tasks for the work that others do not wait for
+param lk_c; param lk_res;            // SP: the link's colors .down .up; .iq .oq .ut_in .ut_out .t_in .t_out
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const ard = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = a_rd, .res = a_rd_res });
+const bmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = b_mc, .res = b_mc_res });
+const mrd = @import_module(if (SP) "none.csl" else "../../../framework/csl/lib/collectives.csl",
+    .{ .cfg = m_rd, .res = m_rd_res });
+const qmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = q_mc, .res = q_mc_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const ctrl = @import_module("<control>");
+const tile_config = @import_module("<tile_config>");
+const sm = @import_module("smath.csl");
+
+const S: u16 = 9;
+const NE: u16 = 8 * S;
+const CC: u16 = 4;                                   // c32: first the scalars
+// taps 1, 2, the newest of q and k, of v
+const C1: u16 = CC + 64;
+const C2: u16 = CC + 128;
+const CN: u16 = CC + 192;
+const CV: u16 = CC + 224;
+const CG: u16 = CC + 256;                            // the head gates' pairs
+const NC: u16 = if (SP) CC + 52 else CG + 2 * HG;
+var c32: [NC]f32 align(16) = @zeros([NC]f32);
+var hd = @zeros([2]u32);
+// out (widened) 32, o 32, delta 32, gates A, B 4, activations (widened) 36, p 9 ..
+var dbg = @zeros([if (LOOP) 2 else 200]f32);
+var free: bool = false;                              // tests: launches do not wait for the passes (f_init(1))
+// 0 P A in, 1 gate A out, 2 GX in, 3 q k out, 4 scalars out, 5 SS in, 6 o squares out, 7 o out, 8 experts' sums in, 9
+// activations out
+var stats = @zeros([16]u32);
+var c32_ptr: [*]f32 = &c32;
+var hd_ptr: [*]u32 = &hd;
+var dbg_ptr: [*]f32 = &dbg;
+var stats_ptr: [*]u32 = &stats;
+
+var pm = @zeros([8]f32);
+var gx: [AO]f32 align(16) = @zeros([AO]f32);
+var ss: [64]f32 align(16) = @zeros([64]f32);
+var zs = @zeros([8]f32);
+var ex: [NE]f32 align(16) = @zeros([NE]f32);
+var r5 = @zeros([5]f32);
+// r_k 16, s_q 16, k q 16, beta 32, decay 32: two records of the router PE, received as one
+var sc: [112]f32 align(16) = @zeros([112]f32);
+var ro: [34]f32 align(16) = @zeros([34]f32);         // from [2]
+var pe = @zeros([9]f32);
+var gates16: [2]f16 align(16) = @zeros([2]f16);      // the two gates
+var kqh: [32]f16 align(16) = @zeros([32]f16);
+var mp: [112]f32 align(16) = @zeros([112]f32);
+var out16: [32]f16 align(16) = @zeros([32]f16);
+var up: [64]f32 align(16) = @zeros([64]f32);
+var act: [36]f16 align(16) = @zeros([36]f16);
+
+var t: u32 = 0;                                      // the position
+// reduces, records of the pass that came in; packets that left
+var na: u16 = 0;
+var nq: u16 = 0;
+var nb: u16 = 0;
+var have_g2: bool = false; var gz_due: bool = false;  // the second part of GX is in; the output gate waits for it
+var have_p: bool = false;
+var have_r: bool = false;
+var have_ss: bool = false;
+var have_sc: bool = false;
+var have_v: bool = false;
+var have_ro: bool = false;
+var have_gz: bool = false;
+var have_ex: bool = false; var have_pe: bool = false;
+var past: bool = false;                              // pre holds the past's part of the convolution for position t
+
+var t_words = @zeros([2]u32);
+fn stamp(comptime k: u16) void {
+  if (!LOOP) {
+    tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+    stats[k] = t_words[0];
+  }
+}
+
+fn f32_at(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn at(p: [*]f32, i: u16) [*]f32 { return @ptrcast([*]f32, &p[i]); }
+fn v(comptime a: [*]f32, comptime from: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, from);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[o + i] });
+}
+
+fn vh(comptime a: [*]f16, comptime from: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, from);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[o + i] });
+}
+
+// a key head's number for its two value heads
+fn twice(comptime a: [*]f32, comptime from: u16) mem4d_dsd {
+  const o = @as(i16, from);
+  return @get_dsd(mem4d_dsd, .{ .tensor_access = |h, z|{16, 2} -> a[o + h] });
+}
+
+// Fixed operands, <array>_<from>_<length>: constants of the module, loaded by one instruction. (A descriptor that a
+// function returns is built at run time, 6 to 18 cycles for every operation: instruction trace of csl/sig16.csl.)
+const act_0_36 = vh(&act, 0, 36);
+const c32_3_1 = v(&c32, 3, 1);
+const c32_C1_64 = v(&c32, C1, 64);
+const c32_C2_64 = v(&c32, C2, 64);
+const c32_CC_64 = v(&c32, CC, 64);
+const c32_CN_32 = v(&c32, CN, 32);
+const c32_CV_32 = v(&c32, CV, 32);
+const dbg_0_32 = v(&dbg, 0, 32);
+const dbg_100_36 = v(&dbg, 100, 36);
+const dbg_32_32 = v(&dbg, 32, 32);
+const dbg_64_32 = v(&dbg, 64, 32);
+const de_2_32 = v(&de, 2, 32);
+const fk_2_32 = v(&fk, 2, 32);
+const fq_2_32 = v(&fq, 2, 32);
+const g2_0_2 = v(&g2, 0, 2);
+const ge_0_36 = vh(&ge, 0, 36);
+const gx_0_32 = v(&gx, 0, 32);
+const gx_0_64 = v(&gx, 0, 64);
+const gx_32_32 = v(&gx, 32, 32);
+const gx_z_32 = v(&gx, AO - 32, 32);
+const gz_4_32 = vh(&gz, 4, 32);
+const hist_0_HN = v(&hist, 0, HN);
+const kq32_18_16 = v(&kq32, 18, 16);
+const kq32_2_16 = v(&kq32, 2, 16);
+const kq32_2_32 = v(&kq32, 2, 32);
+const kqh_0_32 = vh(&kqh, 0, 32);
+const mp_0_32 = v(&mp, 0, 32);
+const mp_32_16 = v(&mp, 32, 16);
+const mp_48_64 = v(&mp, 48, 64);
+const o32_0_32 = v(&o32, 0, 32);
+const op_2_32 = v(&op, 2, 32);
+const out16_0_32 = vh(&out16, 0, 32);
+const pe16_0_S = vh(&pe16, 0, S);
+const pe_0_S = v(&pe, 0, S);
+const pre_2_32 = v(&pre, 2, 32);
+const pre_2_64 = v(&pre, 2, 64);
+const pre_34_32 = v(&pre, 34, 32);
+const ro_2_32 = v(&ro, 2, 32);
+const sc_48_32 = v(&sc, 48, 32);
+const sc_80_32 = v(&sc, 80, 32);
+const sc_twice_0 = twice(&sc, 0);
+const sc_twice_16 = twice(&sc, 16);
+const sc_twice_32 = twice(&sc, 32);
+const se_0_36 = vh(&se, 0, 36);
+const so_0_32 = vh(&so, 0, 32);
+const ss_0_32 = v(&ss, 0, 32);
+const ss_32_32 = v(&ss, 32, 32);
+const sx_0_32 = vh(&sx, 0, 32);
+const ue_0_36 = vh(&ue, 0, 36);
+const up_0_32 = v(&up, 0, 32);
+const up_32_32 = v(&up, 32, 32);
+const v32_2_32 = v(&v32, 2, 32);
+const wn16_0_1 = vh(&wn16, 0, 1);
+const y_2_32 = v(&y, 2, 32);
+const y_2_64 = v(&y, 2, 64);
+
+// ---------------------------------------------------------------- packets down the column, one at a time
+// packets of a pass
+const NPK: u16 = (if (SP) @as(u16, 4) else 6) + (if (NGRAM) @as(u16, 1) else 0) + (if (FIN) @as(u16, 1) else 0);
+var b_busy: bool = false;
+var b_len: u16 = 0;
+var b_ptr: [*]u32 = &hd;
+noinline fn b_send(p: [*]u32, n: u16) void {
+  if (b_busy) {
+    b_ptr = p;
+    b_len = n;
+    return;
+  }
+  b_busy = true; bmc.send_n(p, n);
+}
+
+task b_sent() void {
+  b_busy = false; nb += 1;
+  if (!LOOP) { stats[12] = nb; }
+  if (b_len != 0) {
+    const n = b_len;
+    b_len = 0;
+    b_send(b_ptr, n);
+    return;
+  }
+  if (DRAFT) { if (nb == 5 + mfl[1]) { finish(); } } else if (nb == NPK) { finish(); }
+}
+
+// ---------------------------------------------------------------- sums over the mid row, one at a time
+var m_busy: bool = false;
+var m_len: u16 = 0;
+var m_ptr: [*]f32 = &mp;
+noinline fn m_send(p: [*]f32, n: u16) void {
+  if (m_busy) {
+    m_ptr = p;
+    m_len = n;
+    return;
+  }
+  m_busy = true; mrd.start_n(p, n);
+}
+
+var nm: u16 = 0;                                     // reduces of the pass that have left
+task m_sent() void {
+  m_busy = false; nm += 1;
+  if (!LOOP) { stats[13] += 1; }
+  if (m_len != 0) {
+    const n = m_len;
+    m_len = 0;
+    m_send(m_ptr, n);
+  }
+  // The long work waits until this PE has passed on the row's sums, and is over before the router PE's next record
+  // arrives: a task that runs while either is due delays the whole row
+  if (nm == 2) {
+    @activate(t2);
+  } else if (nm == 3) {
+    gz_due = true;
+    if (have_g2) {
+      @activate(t4);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- the mixes' gate
+fn gate(comptime k: u16, cu: f32) void {
+  const a = r5[0] * pm[4 * k];
+  const b = r5[1] * pm[4 * k + 1];
+  const c = r5[2] * pm[4 * k + 2];
+  const d = r5[3] * pm[4 * k + 3];
+  var u = a + b;
+  u = u + c;
+  u = u + d;
+  u = u * cu;
+  g2[k] = u * sm.sigmoid(u);
+}
+
+fn gates(comptime B: bool) void {
+  if (!have_p or !have_r) { return; }
+  have_p = false; have_r = false;
+  const cu = if (B) c32[1] else c32[0];
+  gate(0, cu); gate(1, cu);
+  @fs2h(gates16_0_2, g2_0_2);
+  if (!LOOP) { @fmovs(v(&dbg, if (B) 98 else 96, 2), g2_0_2); }
+  b_send(@ptrcast([*]u32, &gates16), 1);
+}
+
+fn final_gates() void {                              // the final mixer (FIN): as gates(), with its own cu
+  if (!have_p or !have_r) { return; }
+  have_p = false; have_r = false;
+  const cu = c32[3];
+  gate(0, cu); gate(1, cu);
+  @fs2h(gates16_0_2, g2_0_2);
+  if (!LOOP) { @fmovs(v(&dbg, 136, 2), g2_0_2); }
+  b_send(@ptrcast([*]u32, &gates16), 1);
+}
+
+var g2 = @zeros([2]f32);
+const gates16_0_2 = vh(&gates16, 0, 2);
+
+// ---------------------------------------------------------------- GDN
+const HN: u16 = if (SP) 64 else CR * 64;
+var hist: [HN]f32 align(16) = @zeros([HN]f32);  // inputs of the convolution, [position mod CR][q 16 | k 16 | v 32]
+var pre: [66]f32 align(16) = @zeros([66]f32);        // from [2]
+var y: [66]f32 align(16) = @zeros([66]f32);          // from [2]
+var sx: [36]f16 align(16) = @zeros([36]f16);
+var so: [36]f16 align(16) = @zeros([36]f16);
+const sg = @import_module("sig16.csl", .{ .N = 32, .x = &sx, .out = &so });
+var kq32: [34]f32 align(16) = @zeros([34]f32);       // q 16, k 16, from [2]
+var v32: [34]f32 align(16) = @zeros([34]f32);        // from [2]
+var gz: [36]f16 align(16) = @zeros([36]f16);         // 2^11 w sigmoid(z), from [4]
+// decay r_k, decay s_q, from [2]
+var fk: [34]f32 align(16) = @zeros([34]f32);
+var fq: [34]f32 align(16) = @zeros([34]f32);
+var o32: [32]f32 align(16) = @zeros([32]f32);
+var de: [34]f32 align(16) = @zeros([34]f32);         // from [2]
+var op: [34]f32 align(16) = @zeros([34]f32);
+var wn16 = @zeros([2]f16);
+
+fn input(back: u16) [*]f32 { return @ptrcast([*]f32, &hist[64 * ((@as(u16, t) - back) & (CR - 1))]); }
+noinline fn past_sums() void {                       // pre = w0 u[t - 3] + w1 u[t - 2] + w2 u[t - 1]
+  if (t == 0) { @fmovs(hist_0_HN, 0.0); }
+  @fmuls(pre_2_64, c32_CC_64, f32_at(input(3), 64));
+  @fmuls(y_2_64, c32_C1_64, f32_at(input(2), 64));
+  @fadds(pre_2_64, pre_2_64, y_2_64);
+  @fmuls(y_2_64, c32_C2_64, f32_at(input(1), 64));
+  @fadds(pre_2_64, pre_2_64, y_2_64);
+  past = true;
+}
+
+// out[32] = silu of the convolution's outputs, f16
+fn silu_of(comptime newest: mem1d_dsd, comptime sums: mem1d_dsd, comptime old: mem1d_dsd, out: anytype) void {
+  // (the sums copied 2 words off first: newest and sums share a bank)
+  @fmovs(y_2_32, sums); @fmuls(y_2_32, y_2_32, newest);
+  @fadds(y_2_32, y_2_32, old);
+  @fs2h(sx_0_32, y_2_32);
+  sg.sigma();
+  @fmulh(out, so_0_32, sx_0_32);
+}
+
+noinline fn query_key() void {
+  stamp(2);
+  if (!past) { past_sums(); }
+  silu_of(c32_CN_32, gx_0_32, pre_2_32, kqh_0_32);
+  b_send(@ptrcast([*]u32, &kqh), 16);
+  stamp(3);
+  @activate(t1);
+}
+
+const t1 = @get_local_task_id(w_res.t1);
+const t2 = @get_local_task_id(w_res.t2);
+const t3 = @get_local_task_id(w_res.t3);
+const t4 = @get_local_task_id(w_res.t4);
+task before_gx() void { past_sums(); }
+task scalars() void {                                // this PE's part of the sums for the router PE
+  @fh2s(kq32_2_32, kqh_0_32);
+  // squares and q k: one source copied 2 words off first, so that the two do not share a bank
+  @fmovs(mp_0_32, kq32_2_32); @fmuls(mp_0_32, mp_0_32, kq32_2_32);
+  @fmovs(mp_32_16, kq32_2_16); @fmuls(mp_32_16, mp_32_16, kq32_18_16);
+  m_send(&mp, 48);
+  @fmovs(mp_48_64, 0.0);
+  for (@range(u16, HG)) |j| {
+    const i = @as(u16, hd[0]) + j;
+    if (i >= 64) { break; }
+    const x = gx[64 + j] * c32[2];
+    if (i < 32) {
+      const a = x + c32[CG + 2 * j];
+      const e = sm.softplus(a) * c32[CG + 2 * j + 1];
+      mp[80 + i] = sm.exp2(e);
+    }
+    else { mp[16 + i] = sm.sigmoid(x); }
+  }
+  m_send(at(&mp, 48), 64);
+  stamp(4);
+}
+
+task values() void {
+  silu_of(c32_CV_32, gx_32_32, pre_34_32, out16_0_32);
+  @fh2s(v32_2_32, out16_0_32);
+  have_v = true;
+  delta();
+}
+
+task output_gate() void {  // and the convolution's ring (z and the third reduce of the mid row are there)
+  gz_due = false; have_g2 = false;
+  @fmuls(y_2_32, gx_z_32, c32[2]);
+  @fs2h(sx_0_32, y_2_32);
+  sg.sigma_up();
+  @fs2h(wn16_0_1, c32_3_1);
+  @fmulh(gz_4_32, so_0_32, wn16[0]);
+  @fmovs(f32_at(input(0), 64), gx_0_64);
+  past = false;
+  have_gz = true;
+  output();
+}
+
+noinline fn factors() void {
+  @fmuls(fk_2_32, sc_80_32, sc_twice_0);
+  @fmuls(fq_2_32, sc_80_32, sc_twice_16);
+  @fmovs(up_0_32, sc_80_32);
+}
+
+noinline fn delta() void {
+  if (!have_ss or !have_sc or !have_v) { return; }
+  have_ss = false;
+  have_sc = false;
+  have_v = false;
+  @fmuls(y_2_32, ss_0_32, fk_2_32);
+  @fsubs(de_2_32, v32_2_32, y_2_32);
+  @fmuls(de_2_32, de_2_32, sc_48_32);
+  @fmuls(o32_0_32, ss_32_32, fq_2_32);
+  @fmuls(y_2_32, de_2_32, sc_twice_32);
+  @fadds(o32_0_32, o32_0_32, y_2_32);
+  @fmovs(op_2_32, o32_0_32); @fmuls(op_2_32, op_2_32, o32_0_32);          // (the square: a copy 2 words off first)
+  m_send(at(&op, 2), 32);
+  stamp(6);
+  @fmuls(up_32_32, de_2_32, sc_twice_0);
+  if (!LOOP) { @fmovs(dbg_32_32, o32_0_32); @fmovs(dbg_64_32, de_2_32); }
+}
+
+noinline fn output() void {                          // o normalised and gated, then what the state needs
+  if (!have_ro or !have_gz) { return; }
+  have_ro = false; have_gz = false;
+  @fmuls(y_2_32, o32_0_32, ro_2_32);
+  @fs2h(out16_0_32, y_2_32);
+  @fmulh(out16_0_32, out16_0_32, gz_4_32);
+  b_send(@ptrcast([*]u32, &out16), 16);
+  b_send(@ptrcast([*]u32, &up), 64);
+  stamp(7);
+  if (!LOOP) { @fh2s(dbg_0_32, out16_0_32); }
+}
+
+// ---------------------------------------------------------------- the pool of a layer with sparse attention
+const NL: u16 = 50;                                  // values of the link down
+var lk: [NL + 2]f32 align(16) = @zeros([NL + 2]f32); // position, values, a spare word
+var lu: [32]f16 align(16) = @zeros([32]f16);         // [head 16][dim 2]: output of the attention times 2^-5
+const lk_1_NL = v(&lk, 1, NL);
+const gx_0_NL = v(&gx, 0, NL);
+const c32_CC_NL = v(&c32, CC, NL);
+const gx_NL_32 = v(&gx, NL, 32);
+const lu_0_32 = vh(&lu, 0, 32);
+const t_lin = @get_local_task_id(if (SP) lk_res.t_in else w_res.t1);
+const t_lout = @get_local_task_id(if (SP) lk_res.t_out else w_res.t1);
+fn link_arm() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &lu), .extent = 16 }),
+      @get_dsd(fabin_dsd, .{ .extent = 16, .input_queue = @get_input_queue(lk_res.iq) }),
+         .{ .async = true, .ut_id = @get_ut_id(lk_res.ut_in), .activate = t_lin });
+}
+
+noinline fn link_out() void {
+  stamp(2);
+  lk[0] = @bitcast(f32, t);
+  @fmuls(lk_1_NL, gx_0_NL, c32_CC_NL);
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 52, .output_queue = @get_output_queue(lk_res.oq) }),
+      @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &lk), .extent = 52 }),
+         .{ .async = true, .ut_id = @get_ut_id(lk_res.ut_out), .activate = t_lout });
+  stamp(3);
+}
+
+var lk_gone: bool = false;
+task link_sent() void { lk_gone = true; link_gate(); }
+// the output gate, while the pool works: when the link's words have left and the gate's sums are in
+fn link_gate() void {
+  if (!lk_gone or !have_g2) { return; }
+  lk_gone = false; have_g2 = false;
+  @fmuls(y_2_32, gx_NL_32, c32[2]);
+  @fs2h(sx_0_32, y_2_32);
+  sg.sigma_up();
+  have_gz = true;
+  pool_output();
+}
+
+task link_in() void {
+  stamp(6);
+  have_ro = true;
+  pool_output();
+}
+
+noinline fn pool_output() void {
+  if (!have_ro or !have_gz) { return; }
+  have_ro = false; have_gz = false;
+  @fmulh(out16_0_32, lu_0_32, so_0_32);
+  b_send(@ptrcast([*]u32, &out16), 16);
+  stamp(7);
+  if (!LOOP) {
+    @fh2s(dbg_0_32, out16_0_32);
+    @fh2s(dbg_32_32, lu_0_32);
+    @fh2s(dbg_64_32, so_0_32);
+  }
+}
+
+// ---------------------------------------------------------------- the n-gram block's rows
+var cb: [if (NGRAM) 1024 else 2]f16 align(4) = @zeros([if (NGRAM) 1024 else 2]f16);
+var cb_ptr: [*]f16 = &cb;
+var ng_word = @zeros([2]u32);                        // what came; the last one, for the tests
+var e16: [16]f16 align(16) = @zeros([16]f16);
+const t_ng = @get_local_task_id(if (NGRAM) ng_res.t else w_res.t1);
+fn words_arm() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> ng_word[i] }),
+      @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(ng_res.iq) }),
+      .{ .async = true, .ut_id = @get_ut_id(ng_res.ut), .activate = t_ng });
+}
+
+task words_in() void {                               // (armed at the end of the pass before: the column's line is free)
+  var w = ng_word[0];
+  for (@range(u16, 4)) |i| {
+    const from = 4 * (@as(u16, w) & 0xFF); w = w >> 8;
+    for (@range(u16, 4)) |j| { e16[4 * i + j] = cb[from + j]; }
+  }
+  b_send(@ptrcast([*]u32, &e16), 8);
+}
+
+// ---------------------------------------------------------------- experts
+var ge: [36]f16 align(16) = @zeros([36]f16);
+var se: [40]f16 align(16) = @zeros([40]f16);
+var ue: [36]f16 align(16) = @zeros([36]f16);
+var pe16 = @zeros([10]f16);
+const sgx = @import_module("sig16.csl", .{ .N = 36, .x = &ge, .out = &se });
+const gates_of = @get_dsd(mem4d_dsd, .{ .tensor_access = |c, e|{4, S} -> ex[8 * e + c] });
+const ups_of = @get_dsd(mem4d_dsd, .{ .tensor_access = |c, e|{4, S} -> ex[8 * e + 4 + c] });
+const weights_of = @get_dsd(mem4d_dsd, .{ .tensor_access = |c, e|{4, S} -> pe16[e] });
+noinline fn activations() void {                     // [channel 4][slice 9] = silu(gate) up p
+  if (!have_ex or !have_pe) { return; }
+  have_ex = false; have_pe = false;
+  @fs2h(ge_0_36, gates_of);
+  @fs2h(ue_0_36, ups_of);
+  @fs2h(pe16_0_S, pe_0_S);
+  sgx.sigma();
+  @fmulh(act_0_36, se_0_36, ge_0_36);
+  @fmulh(act_0_36, act_0_36, ue_0_36);
+  @fmulh(act_0_36, act_0_36, weights_of);
+  b_send(@ptrcast([*]u32, &act), 18);
+  stamp(9);
+  if (!LOOP) { @fh2s(dbg_100_36, act_0_36); }
+}
+
+// ---------------------------------------------------------------- the router's logits, to the middle
+const t_own = @get_local_task_id(if (ga.on) ga_res.t_own else w_res.t3);
+var tags = @zeros([8]u16);
+const tags_0_8 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> tags[i] });
+fn gather() void {
+  if (ga.on) {
+    const lo = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &zs), .extent = 8, .stride = 2 });
+    @and16(lo, lo, ~@as(u16, ga.mask));
+    @or16(lo, lo, tags_0_8);
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 8, .output_queue = @get_output_queue(ga_res.oq) }),
+        @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &zs), .extent = 8 }),
+           .{ .async = true, .ut_id = @get_ut_id(ga_res.ut), .activate = t_own });
+  }
+}
+
+task own_out() void {
+  if (ga.on) {
+    if (!ga.last) {
+      @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(ga_res.oq), .control = true }),
+             ctrl.encode_payload(1, [1]ctrl.opcode{ ctrl.opcode.SWITCH_ADV }, [1]bool{ true }, true, {}));
+    }
+  }
+}
+
+// ---------------------------------------------------------------- what comes in
+// from [2]: e part 16, h parts [stream 4][16]
+var mx: [if (DRAFT) 82 else 0]f32 align(16) = @zeros([if (DRAFT) 82 else 0]f32);
+var mxo: [if (DRAFT) 64 else 0]f32 align(16) = @zeros([if (DRAFT) 64 else 0]f32);
+var mfl = @zeros([if (DRAFT) 2 else 0]u16);          // the pass's first sums are due, the pass has the final mixer
+fn fin_now() bool { return FIN and (!DRAFT or mfl[1] != 0); }
+task sums_in() void {
+  if (DRAFT) {
+    if (mfl[0] != 0) {                               // x0 of the column's dims
+      mfl[0] = 0; ard.start_n(&pm, 8);
+      const e = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> mx[2 + i] });
+      @fmuls(e, e, c32[54]);                         // x0_s = Fe e' 2^-ke + Fh h'_s 2^-kh (powers of two: one rounding)
+      for (@range(u16, 4)) |s| { @fmacs(f32_at(at(&mxo, 16 * s), 16), e, f32_at(at(&mx, 18 + 16 * s), 16), c32[55]); }
+      b_send(@ptrcast([*]u32, &mxo), 64);
+      return;
+    }
+  }
+  na += 1;
+  if (!LOOP) { stats[10] = na; }
+  if (na == 1) {
+    stamp(0);
+    ard.start_n(&gx, AO1);
+    have_p = true;
+    gates(false);
+    stamp(1);
+    return;
+  }
+  if (na == 2) {
+    ard.start_n(@ptrcast([*]f32, &gx[AO1]), AO - AO1);
+    if (SP) {
+      link_out();
+    } else {
+      query_key();
+    }
+    return;
+  }
+  if (SP) {
+    // (no SS)
+    if (na == 3) {
+      ard.start_n(&pm, 8);
+      have_g2 = true;
+      link_gate();
+      na = 4;
+      return;
+    }
+  } else {
+    if (na == 3) {
+      ard.start_n(&ss, 64);
+      have_g2 = true;
+      if (gz_due) {
+        @activate(t4);
+      }
+      return;
+    }
+    if (na == 4) {
+      stamp(5);
+      ard.start_n(&pm, 8);
+      have_ss = true;
+      delta();
+      return;
+    }
+  }
+  if (na == 5) {
+    if (ga.on) { ard.start_n(&zs, 8); } else { ard.start_n(&ex, NE); }
+    have_p = true; gates(true);
+    return;
+  }
+  if (ga.on) {
+    if (na == 6) {
+      ard.start_n(&ex, NE);
+      gather();
+      return;
+    }
+  }
+  if (FIN) {                                         // the final mixer's sums come behind the experts'
+    if (na == (if (ga.on) @as(u16, 8) else 7)) {
+      have_p = true;
+      final_gates();
+      return;
+    }
+    if (fin_now()) { ard.start_n(&pm, 8); }
+  }
+  stamp(8);
+  have_ex = true;
+  activations();
+}
+
+task record_in() void {
+  nq += 1;
+  if (!LOOP) { stats[11] = nq; }
+  if (SP) {
+    if (nq == 1) {
+      qmc.arm_n(@ptrcast([*]u32, &r5), 5); t = @bitcast(u32, r5[4]);
+      if (DRAFT) { mfl[1] = if ((t & 0x100000) != 0) 1 else 0; t = t & 0xFFFFF; }  // the pool sees the position alone
+      have_r = true;
+      gates(false);
+      nq = 3;
+      return;
+    }
+  } else {
+    if (nq == 1) {
+      qmc.arm_n(@ptrcast([*]u32, &sc), 112);
+      t = @bitcast(u32, r5[4]);
+      have_r = true;
+      gates(false);
+      @activate(t3);
+      return;
+    }
+    if (nq == 2) {
+      qmc.arm_n(@ptrcast([*]u32, &ro[2]), 32);
+      factors();
+      have_sc = true;
+      delta();
+      return;
+    }
+    if (nq == 3) {
+      qmc.arm_n(@ptrcast([*]u32, &r5), 5);
+      have_ro = true;
+      output();
+      return;
+    }
+  }
+  if (nq == 4) {
+    qmc.arm_n(@ptrcast([*]u32, &pe), 9);
+    have_r = true;
+    gates(true);
+    return;
+  }
+  if (FIN) {
+    // r of the final mixer
+    if (nq == 6) {
+      have_r = true;
+      final_gates();
+      return;
+    }
+    if (fin_now()) { qmc.arm_n(@ptrcast([*]u32, &r5), 5); }
+  }
+  have_pe = true;
+  activations();
+}
+
+fn arm() void {
+  na = 0;
+  nq = 0;
+  nb = 0;
+  nm = 0;
+  if (DRAFT) {
+    mfl[0] = 1;
+    ard.start_n(@ptrcast([*]f32, &mx[2]), 80);
+  } else {
+    ard.start_n(&pm, 8);
+  }
+  qmc.arm_n(@ptrcast([*]u32, &r5), 5);
+  if (SP) {
+    link_arm();
+  }
+  if (NGRAM) {
+    words_arm();
+  }
+  }
+fn finish() void {                                   // the activations have left: everything before them has been used
+  if (ga.on) { if (!ga.last) { tile_config.switch_config.clear_current_position(@get_color(ga.c)); } }
+  arm();
+  if (!LOOP) { if (rc.pass_done() and !free) { sys_mod.unblock_cmd_stream(); } }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!LOOP) { tsc.enable_tsc(); }
+  if (!armed) {
+    armed = true; arm();
+    if (ga.on) { for (@range(u16, 8)) |i| { tags[i] = ga.tag - i; } }
+  }
+  if (!LOOP) { free = op == 1; }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void {
+  if (LOOP or free) {
+    sys_mod.unblock_cmd_stream();
+  } else if (rc.run()) {
+    sys_mod.unblock_cmd_stream();
+  }
+}
+
+comptime {
+  @comptime_assert((CR & (CR - 1)) == 0 and CR >= 8 and (SP or !FIN));
+  @bind_local_task(sums_in, @get_local_task_id(a_rd_res.done));
+  @bind_local_task(b_sent, @get_local_task_id(b_mc_res.done));
+  @bind_local_task(record_in, @get_local_task_id(q_mc_res.done));
+  if (SP) {
+    @bind_local_task(link_in, t_lin); @bind_local_task(link_sent, t_lout);
+    @initialize_queue(@get_input_queue(lk_res.iq), .{ .color = @get_color(lk_c.up) });
+    @initialize_queue(@get_output_queue(lk_res.oq), .{ .color = @get_color(lk_c.down) });
+  } else {
+    @bind_local_task(m_sent, @get_local_task_id(m_rd_res.done));
+    @bind_local_task(scalars, t1);
+    @bind_local_task(values, t2);
+    @bind_local_task(before_gx, t3);
+    @bind_local_task(output_gate, t4);
+  }
+  if (NGRAM) {
+    @bind_local_task(words_in, t_ng);
+    @initialize_queue(@get_input_queue(ng_res.iq), .{ .color = @get_color(ng_c) });
+  }
+  if (ga.on) {
+    @bind_local_task(own_out, t_own);
+    @initialize_queue(@get_output_queue(ga_res.oq), .{ .color = @get_color(ga.c) });
+  }
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(hd_ptr, "hd");
+  @export_symbol(cb_ptr, "cb");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init); @export_symbol(f_run);
+}

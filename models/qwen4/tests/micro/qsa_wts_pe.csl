@@ -1,0 +1,41 @@
+// csl/qsa/wts.csl on data from the host
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const k = @import_module("../../csl/qsa/wts.csl", .{ .KB = 40, .KTOP = 100,
+    .poly = .{ .c1 = 177.5, .c2 = 62.0, .c3 = 14.0859375 } });
+var tm = @zeros([2]u32);
+var p_y: [*]f32 = &k.y;
+var p_w: [*]f16 = &k.w;
+var p_l: [*]f32 = &k.l;
+var p_tm: [*]u32 = &tm;
+var tb = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &tb)); return tb[0]; }
+fn f_init() void {
+  tsc.enable_tsc();
+  k.init();
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run(b: i16, n: i16) void {
+  tm[0] = now();
+  if (n < 16) { k.cut(@as(u16, b), @as(u16, n)); }
+  if (b == 0) {
+    k.weigh(0);
+  } else if (b == 1) {
+    k.weigh(1);
+  } else {
+    k.clear();
+  }
+  tm[1] = now();
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(p_y, "y");
+  @export_symbol(p_w, "w");
+  @export_symbol(p_l, "l");
+  @export_symbol(p_tm, "tm");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

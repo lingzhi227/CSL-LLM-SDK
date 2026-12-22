@@ -1,0 +1,337 @@
+// root.csl: the PE where the stream line meets the mid line (docs/design.md sections 5 and 6). One per region.
+//
+// The visit's bundle: [tag | G 48 | ..]: the products of the finished states, kept along with them (csl/mixing.csl).
+// Every block: the stream PEs' sums (in two reduces, csl/mixing.csl early, late; only the loop's first block in a later pass: in one) -> coefficients:  stream line nq x [C 6 | rx | -], gated: and [M nm x 2];  mid line, attention: ungated [tag, rq, rk, rv]; gated [tag, 0, 0, 0], [Z 3 x 6], and after the sums of y y
+//   [tag, rq, rk, rv];  experts: [tag, r, Z 6] (gated: r is not known yet), gated: [r] after the sums of y y
+//   Z: what the mid PEs multiply the sums of the states with, in the fabric's slot order 0, 1, 2, 5, 3, 4:  gates  [ru C_0, C_1, C_2, C_5 | rm M_0, M_1];  ungated router  ru C
+// After a last block with control bit 7 (csl/stream.csl) the model's last mixing: [C 6 | rx] to the stream line.
+// Experts: 64 scores from each side of the mid line; the 8 largest (csl/lib/top8.csl): ids, four and four, to the stream line;  s_e = score - bias_e,  p_e = 8 s_e / sum s  to the mid line: [p_e f2_e 8 | f13_e 8]
+//
+// Host symbols: bundle (u32, 97); c32 (f32), per expert layer [bias 128 | f13 128 | f2 128]; ctl as csl/stream.csl; dbg (f32): the last block's [C 24 | M 6 | ru 3 | rm 3 | rx | ids 2 (bits) | p 8 | r 3]; z (f32): the scores as they came, the chosen ones taken out; stats.
+param memcpy_params;
+param NB: u16;
+param MOE: u16;
+param LM: u16;
+param GATES: bool;
+param LOOP: bool;
+param D: u16;                        // hidden size
+param EPS: f32;
+param LS: f32;                       // log2(e) / sqrt(D)
+param NG: u16;                       // router columns on each side
+param n_rd; param n_rd_res;          // root of the reduce along the stream line
+param r_mc; param r_mc_res;          // root of the records on the stream line
+param q_mc; param q_mc_res;          // and on the mid line
+param ga; param ga_res;              // the scores: .c_w .c_e; .iq_w .iq_e .ut_w .ut_e .t_w .t_e
+param t_step_id: u16;
+param ho; param ho_res;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const nrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = n_rd, .res = n_rd_res });
+const rmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = r_mc, .res = r_mc_res });
+const qmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = q_mc, .res = q_mc_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const best = @import_module("lib/top8.csl");
+const fm = @import_module("lib/fmath.csl");
+const mx = @import_module("mixing.csl", .{ .D = D, .EPS = EPS, .LS = LS, .fm = fm });
+
+const E: u16 = 128;
+const K: u16 = 8;
+const CM: u16 = 3 * E;
+const M1: f32 = 1.0 / @as(f32, D);
+
+var bundle: [97]u32 align(8) = @zeros([97]u32);
+const NC: u16 = if (LM > 0) LM * CM else 1;
+var c32: [NC]f32 align(8) = @zeros([NC]f32);
+var ctl = @zeros([NB]u32);
+var dbg = @zeros([50]f32);
+var stats = @zeros([8]u32);                          // last block: 0 sums in, 1 records out;  last expert block: 2 scores in, 3 ids out, 4 p out;  gated: 5 sums of y y in
+var bundle_ptr: [*]u32 = &bundle; var c32_ptr: [*]f32 = &c32; var ctl_ptr: [*]u32 = &ctl; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
+
+var z_ptr: [*]f32 = &best.k;                         // [side][PE, the nearest first][4]: index = expert
+var sel = @zeros([K]u16); var val = @zeros([K]f32);
+var ids = @zeros([2]u32);
+                                                     // what is being sent, one buffer per record (the coefficients: mx.C)
+var q_head = @zeros([4]u32);
+var q_z: [18]f32 align(4) = @zeros([18]f32);
+var q_fac: [4]f32 align(4) = @zeros([4]f32);
+var q_p = @zeros([2 * K]u32);
+
+var b: u16 = 0; var m: u16 = 0;
+var moe: bool = false; var gated: bool = false;
+var c: u16 = 0; var J: u16 = 0; var nq: u16 = 1; var nm: u16 = 3;
+var phase: u16 = ALL;                                // what the reduce under way delivers
+const ALL: u16 = 0; const LATE: u16 = 1; const YY: u16 = 2; const EARLY: u16 = 3; const LAST: u16 = 4;
+var early_here: bool = false;                        // the sums for the next block have come, but are not worked on yet
+var waits: bool = false;                             // the next block (nx) could start, if they were
+var nx: u16 = 0;
+var sides: u16 = 0;
+var running: bool = false;                           // a visit is under way
+var work: u16 = 0;                                   // what is left of the block: 1 mixing, 2 norms of the gated inputs, 4 choice
+
+// ---- records: one at a time on each line ----
+var r_what = @zeros([4]u16); var r_len = @zeros([4]u16); var r_in: u16 = 0; var r_out: u16 = 0; var r_busy: bool = false;          // stream line: 0 coefficients, 1 and 2 four ids each
+var q_what = @zeros([4]u16); var q_len = @zeros([4]u16); var q_in: u16 = 0; var q_out: u16 = 0; var q_busy: bool = false;          // mid line
+const HEAD: u16 = 0; const ZC: u16 = 1; const FAC: u16 = 2; const PF: u16 = 3;
+noinline fn to_stream(what: u16, n: u16) void { r_what[r_in & 3] = what; r_len[r_in & 3] = n; r_in += 1; pump_r(); }
+noinline fn pump_r() void {
+  if (r_busy or r_out == r_in) { return; }
+  r_busy = true;
+  const k = r_out & 3; r_out += 1;
+  var p = @ptrcast([*]u32, &mx.C[2]);
+  if (r_what[k] > 0) { p = @ptrcast([*]u32, &ids[r_what[k] - 1]); }
+  rmc.send_n(p, r_len[k]);
+}
+noinline fn to_mid(what: u16, n: u16) void { q_what[q_in & 3] = what; q_len[q_in & 3] = n; q_in += 1; pump_q(); }
+noinline fn pump_q() void {
+  if (q_busy or q_out == q_in) { return; }
+  q_busy = true;
+  const k = q_out & 3; q_out += 1;
+  const w = q_what[k];
+  if (w == HEAD) { qmc.send_n(&q_head, q_len[k]); } else if (w == ZC) { qmc.send_n(@ptrcast([*]u32, &q_z), q_len[k]); } else if (w == FAC) { qmc.send_n(@ptrcast([*]u32, &q_fac), q_len[k]); } else { qmc.send_n(&q_p, q_len[k]); }
+}
+task r_sent() void { r_busy = false; pump_r(); block_end(); }
+task q_sent() void { q_busy = false; pump_q(); block_end(); }
+
+var t_words = @zeros([2]u32);
+fn stamp(comptime k: u16) void { if (!LOOP) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[k] = t_words[0]; } }
+fn fa(p: [*]f32, i: u16) [*]f32 { return @ptrcast([*]f32, &p[i]); }
+
+// ---- a block ----
+fn arm_side(comptime e: bool) void {
+  const at: u16 = if (e) E / 2 else 0;
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &best.k[at]), .extent = E / 2 }),
+         @get_dsd(fabin_dsd, .{ .extent = E / 2, .input_queue = @get_input_queue(if (e) ga_res.iq_e else ga_res.iq_w) }),
+         .{ .async = true, .ut_id = @get_ut_id(if (e) ga_res.ut_e else ga_res.ut_w), .activate = @get_local_task_id(if (e) ga_res.t_e else ga_res.t_w) });
+}
+fn start_block() void {
+  moe = ((MOE >> b) & 1) == 1;
+  c = @as(u16, ctl[b]);
+  gated = GATES and (bundle[0] & 0x300000) != 0;
+  J = c & 7;
+  nq = if ((c & 8) != 0) 3 else 1;
+  nm = if (moe) 1 else 3;
+  sides = 0;
+  work = 1;
+  if (gated) { work = work | 2; }
+  if (moe) { work = work | 4; arm_side(false); arm_side(true); }
+  if (gated and (c & 32) != 0) { phase = ALL; nrd.start_n(&mx.part, 6 + 6 * nq + 2 * nm); } else { phase = LATE; nrd.start_n(&mx.part, 6 + nq); }
+  if (gated and !moe) { q_head[0] = bundle[0]; to_mid(HEAD, 4); }
+}
+// the next block, as far as its early sums need it: J, queries, messages
+var nx_J: u16 = 0; var nx_q: u16 = 0; var nx_m: u16 = 0;
+noinline fn arm_early(block: u16) void {
+  nx = block;
+  if (nx == NB) { return; }
+  const n = @as(u16, ctl[nx]);
+  nx_J = n & 7; nx_q = if ((n & 8) != 0) 3 else 1;
+  nx_m = 0;
+  if (gated) { nx_m = if (((MOE >> nx) & 1) == 1) 1 else 3; }
+  phase = EARLY;
+  nrd.start_n(&mx.part2, 6 * nx_q + 2 * nx_m);
+}
+fn early() void {                                    // (a choice of experts goes first: the cells wait for it)
+  if (!early_here or (work & 4) != 0) { return; }
+  early_here = false;
+  mx.early(nx_q, nx_J, nx_m);
+  phase = ALL;
+  if (waits) { waits = false; b = nx; start_block(); }
+}
+
+task sums_in() void {
+  if (phase == EARLY) { early_here = true; early(); return; }
+  if (phase == LAST) { mx.run(1, J, false, 0); mx.C[8] = mx.rx; to_stream(0, 7); work = 0; block_end(); return; }
+  if (GATES) { if (phase == YY) { norms(); return; } }
+  stamp(0);
+  const start = gated and (c & 32) != 0;             // the first block of the loop in a later pass
+  if (phase == LATE) { mx.late(nq, (c & 16) != 0); } else { mx.run(nq, if (start) J + 1 else J, start, if (gated) nm else 0); }
+  if (gated or moe) { for_mid(); }                   // (the gates' numbers and the router wait for the mid line's record; the stream PEs' part is later than theirs, but not in an ungated attention block)
+  // stream line
+  mx.C[8] = mx.rx;
+  if (gated) {
+    const o = fa(&mx.C, 2 + 8 * nq);
+    for (@range(u16, 3)) |k| { if (k < nm) { o[2 * k] = mx.Ma[k]; o[2 * k + 1] = mx.Mb[k]; } }
+    to_stream(0, 8 * nq + 2 * nm);
+  } else { to_stream(0, if (nq == 1) @as(u16, 7) else 24); }
+  if (!gated and !moe) { for_mid(); }
+  stamp(1);
+  debug_mix();
+  if (gated) { phase = YY; nrd.start_n(&mx.part, if (moe) @as(u16, 1) else 3); }
+  // what becomes of the raw slot
+  if (start) { mx.scale_slot(4, 4); } else if ((c & 16) != 0) { mx.scale_slot(J, 5); }
+  work = work & 0xFFFE;
+  if (!gated) { arm_early(b + 1); }
+  if (b + 1 == NB) { out(); }
+  block_end();
+}
+noinline fn for_mid() void {
+  if (moe) {
+    q_z[0] = @bitcast(f32, bundle[0]);
+    q_z[1] = mx.ru[0];
+    coef(2, 0, 0);
+    to_mid(ZC, K);
+  } else if (gated) {
+    coef(0, 0, 0);
+    if (nq == 3) { coef(6, 1, 1); coef(12, 2, 2); } else { again(6, 1); again(12, 2); }
+    to_mid(ZC, 18);
+  } else {
+    q_fac[0] = @bitcast(f32, bundle[0]);
+    q_fac[1] = mx.ru[0];
+    if (nq == 3) { q_fac[2] = mx.ru[1]; q_fac[3] = mx.ru[2]; } else { q_fac[2] = mx.ru[0]; q_fac[3] = mx.ru[0]; }
+    to_mid(FAC, 4);
+  }
+}
+// q_z[at ..] = [ru C_0, C_1, C_2, C_5 | ..] of mixing query k, the fabric's slot order; gated: slots 3 and 4 are message g's
+noinline fn coef(comptime at: u16, comptime k: u16, comptime g: u16) void {
+  const u = mx.ru[k];
+  q_z[at] = mx.C[2 + 8 * k] * u; q_z[at + 1] = mx.C[3 + 8 * k] * u; q_z[at + 2] = mx.C[4 + 8 * k] * u; q_z[at + 3] = mx.C[7 + 8 * k] * u;
+  if (gated) { q_z[at + 4] = mx.Ma[g] * mx.rm[g]; q_z[at + 5] = mx.Mb[g] * mx.rm[g]; } else { q_z[at + 4] = mx.C[5 + 8 * k] * u; q_z[at + 5] = mx.C[6 + 8 * k] * u; }
+}
+fn again(comptime at: u16, comptime g: u16) void {   // the same query as at 0, another message
+  q_z[at] = q_z[0]; q_z[at + 1] = q_z[1]; q_z[at + 2] = q_z[2]; q_z[at + 3] = q_z[3];
+  q_z[at + 4] = mx.Ma[g] * mx.rm[g]; q_z[at + 5] = mx.Mb[g] * mx.rm[g];
+}
+fn norms() void {                                    // of the gated inputs
+  if (GATES) {
+    stamp(5);
+    if (moe) { q_fac[0] = fm.rsqrt(mx.part[0] * M1 + EPS); to_mid(FAC, 1); }
+    else {
+      q_fac[0] = @bitcast(f32, bundle[0]);
+      q_fac[1] = fm.rsqrt(mx.part[0] * M1 + EPS); q_fac[2] = fm.rsqrt(mx.part[1] * M1 + EPS); q_fac[3] = fm.rsqrt(mx.part[2] * M1 + EPS);
+      to_mid(FAC, 4);
+    }
+    work = work & 0xFFFD;
+    arm_early(b + 1);
+    block_end();
+  }
+}
+
+// ---- the choice of the experts ----
+task west_in() void { sides += 1; choose(); }
+task east_in() void { sides += 1; choose(); }
+const t_step = @get_local_task_id(t_step_id);
+fn choose() void {
+  if (sides < 2) { return; }
+  stamp(2);
+  best.start();
+  const h = @ptrcast([*]u16, &ids);
+  for (@range(u16, 4)) |k| { sel[k] = best.pop(); val[k] = best.top; }
+  h[0] = sel[0] | (sel[1] << 8); h[1] = sel[2] | (sel[3] << 8);
+  to_stream(1, 1);                                   // (the cells can begin with these)
+  for (@range(u16, 4, K, 1)) |k| { sel[k] = best.pop(); val[k] = best.top; }
+  h[2] = sel[4] | (sel[5] << 8); h[3] = sel[6] | (sel[7] << 8);
+  to_stream(2, 1);
+  stamp(3);
+  @activate(t_step);                                 // (the rest in a task of its own, so that a send's end is seen between them)
+}
+task weigh() void {
+  const t = fa(&c32, m * CM);
+  const f = @ptrcast([*]f32, &q_p);
+  for (@range(u16, K)) |k| { f[k] = val[k] - t[sel[k]]; }
+  var s = f[0];
+  for (@range(u16, 1, K, 1)) |k| { s = s + f[k]; }
+  const i = fm.inverse(s) * 8.0;
+  for (@range(u16, K)) |k| {
+    const p = f[k] * i;
+    if (!LOOP) { dbg[39 + k] = p; }
+    f[k] = p * t[2 * E + sel[k]];
+    f[K + k] = t[E + sel[k]];
+  }
+  to_mid(PF, 2 * K);
+  stamp(4);
+  if (!LOOP) { dbg[37] = @bitcast(f32, ids[0]); dbg[38] = @bitcast(f32, ids[1]); }
+  work = work & 0xFFFB;
+  early();
+  block_end();
+}
+
+fn debug_mix() void {
+  if (LOOP) { return; }
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{24} -> dbg[i] }), @get_dsd(mem1d_dsd, .{ .base_address = fa(&mx.C, 2), .extent = 24 }));
+  for (@range(u16, 3)) |k| { dbg[24 + 2 * k] = mx.Ma[k]; dbg[25 + 2 * k] = mx.Mb[k]; }
+  for (@range(u16, 3)) |k| { dbg[30 + k] = mx.ru[k]; dbg[33 + k] = mx.rm[k]; }
+  dbg[36] = mx.rx;
+}
+fn block_end() void {                                // everything of this block has been made and sent
+  if (!running or ending or work != 0 or r_busy or q_busy or r_in != r_out or q_in != q_out) { return; }
+  if (phase == LAST) { phase = ALL; finish(); return; }
+  if (waits) { return; }
+  if (moe) { m += 1; }
+  if (b + 1 < NB) { if (phase == EARLY) { waits = true; } else { b += 1; start_block(); } return; }
+  if ((c & 128) == 0) { finish(); return; }
+  phase = LAST; work = 1;
+  nrd.start_n(&mx.part, 12);
+}
+
+// ---- the visit: the bundle comes and goes like a stream PE's, but in one part, with the stream PEs' first one ----
+const hand = @import_module("handoff.csl", .{ .bundle = &bundle, .EN = 97, .ho = ho, .res = ho_res, .first = begin, .all = nothing, .freed = freed });
+const g_in = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{48} -> bundle[1 + i] });
+fn gv() mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &mx.G), .extent = 48 }); }
+fn nothing() void {}
+fn begin() void {
+  @mov32(gv(), g_in);
+  running = true;
+  gated = GATES and (bundle[0] & 0x300000) != 0;
+  if (gated and (ctl[0] & 32) != 0) { start_block(); } else { waits = true; arm_early(0); }          // (the sums with the last pass's h come in one)
+}
+var wanted: bool = false; var ending: bool = false;
+fn out() void {                                      // the last block's mixing is done: G is final
+  const leaves = (bundle[0] & 0x300000) == 0x200000; // a visit of the last pass
+  const next = (c & 64) != 0 and !leaves;
+  @mov32(g_in, gv());
+  if (next) { next_pass(); }
+  wanted = !hand.early(leaves, if (next) @as(u32, 0x100000) else 0);
+}
+fn freed() void {
+  if (wanted) { out(); }
+  if (ending) { finish(); }
+}
+fn finish() void {
+  ending = !hand.late();
+  if (ending) { return; }
+  running = false;
+  b = 0; m = 0;
+  hand.receive();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+fn next_pass() void {                                // slot 3 := slot 2 (csl/stream.csl early_out); slot 4's row comes with the next pass's first sums
+  const g = @ptrcast([*]f32, &bundle[1]);
+  for (@range(u16, 6)) |j| { g[8 * 3 + j] = g[8 * 2 + j]; }
+  g[8 * 3 + 3] = g[8 * 2 + 2];
+  for (@range(u16, 6)) |j| { g[8 * j + 3] = g[8 * 3 + j]; }
+}
+
+const t_start = @get_local_task_id(ho_res.start);
+task start() void { begin(); }
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) { armed = true; hand.receive(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void {
+  if (LOOP) { sys_mod.unblock_cmd_stream(); return; }
+  if (!ho.recv) { @activate(t_start); }
+  if (rc.run()) { sys_mod.unblock_cmd_stream(); }
+}
+
+comptime {
+  @comptime_assert(NG * 4 == E / 2);
+  @bind_local_task(start, t_start);
+  @bind_local_task(sums_in, @get_local_task_id(n_rd_res.done));
+  @bind_local_task(r_sent, @get_local_task_id(r_mc_res.done));
+  @bind_local_task(q_sent, @get_local_task_id(q_mc_res.done));
+  @bind_local_task(west_in, @get_local_task_id(ga_res.t_w));
+  @bind_local_task(east_in, @get_local_task_id(ga_res.t_e));
+  @initialize_queue(@get_input_queue(ga_res.iq_w), .{ .color = @get_color(ga.c_w) });
+  @initialize_queue(@get_input_queue(ga_res.iq_e), .{ .color = @get_color(ga.c_e) });
+  @bind_local_task(weigh, t_step);
+  @export_symbol(bundle_ptr, "bundle");
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(z_ptr, "z");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

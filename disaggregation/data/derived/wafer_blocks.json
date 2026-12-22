@@ -1,0 +1,479 @@
+{
+ "clock_hz": 749000000.0,
+ "gptoss20b": {
+  "layers": 24,
+  "full_attention_layers": 12,
+  "blocks": [
+   {
+    "context": 896,
+    "full_attention_block": 8164,
+    "window_attention_block": 7582,
+    "moe_block": 7130,
+    "kv_pool_round_trip": 4980
+   },
+   {
+    "context": 8257,
+    "full_attention_block": 10096,
+    "window_attention_block": 7578,
+    "moe_block": 7131,
+    "kv_pool_round_trip": 6916
+   },
+   {
+    "context": 32260,
+    "full_attention_block": 13950,
+    "window_attention_block": 7578,
+    "moe_block": 7132,
+    "kv_pool_round_trip": 10760
+   },
+   {
+    "context": 64377,
+    "full_attention_block": 18429,
+    "window_attention_block": 7578,
+    "moe_block": 7131,
+    "kv_pool_round_trip": 15240
+   },
+   {
+    "context": 130429,
+    "full_attention_block": 25914,
+    "window_attention_block": 7578,
+    "moe_block": 7134,
+    "kv_pool_round_trip": 22710
+   }
+  ],
+  "token_cycles_v1_no_guesses": {
+   "85": 363319.0,
+   "89": 360564.0,
+   "91": 364872.0,
+   "96": 361102.0,
+   "131": 365229.0,
+   "130000": 672108.5,
+   "32000": 445487.5,
+   "64000": 518997.0,
+   "8000": 389876.0
+  },
+  "token_cycles_v2_hw003_first": {
+   "85": 367876,
+   "89": 367894,
+   "91": 369527,
+   "96": 369342,
+   "130000": 589597,
+   "32000": 445618,
+   "64000": 499517,
+   "8000": 398598,
+   "131": 368649
+  },
+  "token_cycles_v2_hw005_first": {
+   "85": 361126,
+   "89": 361128,
+   "91": 362640,
+   "96": 362355,
+   "130000": 589004,
+   "32000": 440445,
+   "64000": 493681,
+   "8000": 391755,
+   "131": 361858
+  }
+ },
+ "qwen38_27b": {
+  "layers": 64,
+  "full_attention_layers": 16,
+  "gdn_layers": 48,
+  "token_cycles_short": 1421634.0,
+  "gdn_block": 10719,
+  "mlp_block": 9061,
+  "attention_block_short": 18491,
+  "attention_block_without_kv_scan": 12100,
+  "blocks": [
+   {
+    "context": 512,
+    "token_cycles": 1448891.0,
+    "attention_block": 20195
+   },
+   {
+    "context": 1535,
+    "token_cycles": 1526572.5,
+    "attention_block": 25050
+   },
+   {
+    "context": 2559,
+    "token_cycles": 1567049.0,
+    "attention_block": 27579
+   },
+   {
+    "context": 3583,
+    "token_cycles": 1593180.0,
+    "attention_block": 29213
+   },
+   {
+    "context": 4607,
+    "token_cycles": 1615726.0,
+    "attention_block": 30622
+   },
+   {
+    "context": 5631,
+    "token_cycles": 1659947.0,
+    "attention_block": 33386
+   },
+   {
+    "context": 6655,
+    "token_cycles": 1682029.5,
+    "attention_block": 34766
+   },
+   {
+    "context": 7679,
+    "token_cycles": 1705903.0,
+    "attention_block": 36258
+   },
+   {
+    "context": 8703,
+    "token_cycles": 1727771.5,
+    "attention_block": 37625
+   },
+   {
+    "context": 9727,
+    "token_cycles": 1751666.0,
+    "attention_block": 39118
+   },
+   {
+    "context": 10751,
+    "token_cycles": 1773948.5,
+    "attention_block": 40511
+   },
+   {
+    "context": 11775,
+    "token_cycles": 1815012.0,
+    "attention_block": 43077
+   },
+   {
+    "context": 12799,
+    "token_cycles": 1836943.5,
+    "attention_block": 44448
+   },
+   {
+    "context": 13823,
+    "token_cycles": 1860456.5,
+    "attention_block": 45917
+   },
+   {
+    "context": 14847,
+    "token_cycles": 1882450.0,
+    "attention_block": 47292
+   },
+   {
+    "context": 15871,
+    "token_cycles": 1906344.5,
+    "attention_block": 48785
+   },
+   {
+    "context": 16895,
+    "token_cycles": 1945366.5,
+    "attention_block": 51224
+   },
+   {
+    "context": 17919,
+    "token_cycles": 1968742.5,
+    "attention_block": 52685
+   },
+   {
+    "context": 18943,
+    "token_cycles": 1991415.0,
+    "attention_block": 54102
+   },
+   {
+    "context": 19967,
+    "token_cycles": 2019589.0,
+    "attention_block": 55863
+   },
+   {
+    "context": 20991,
+    "token_cycles": 2043084.0,
+    "attention_block": 57332
+   },
+   {
+    "context": 22015,
+    "token_cycles": 2084117.0,
+    "attention_block": 59896
+   },
+   {
+    "context": 23039,
+    "token_cycles": 2107744.5,
+    "attention_block": 61373
+   },
+   {
+    "context": 24063,
+    "token_cycles": 2129574.5,
+    "attention_block": 62737
+   },
+   {
+    "context": 25087,
+    "token_cycles": 2153148.0,
+    "attention_block": 64211
+   },
+   {
+    "context": 26111,
+    "token_cycles": 2174806.5,
+    "attention_block": 65564
+   },
+   {
+    "context": 27135,
+    "token_cycles": 2215537.0,
+    "attention_block": 68110
+   },
+   {
+    "context": 28159,
+    "token_cycles": 2237485.0,
+    "attention_block": 69482
+   },
+   {
+    "context": 29183,
+    "token_cycles": 2260986.5,
+    "attention_block": 70951
+   },
+   {
+    "context": 30207,
+    "token_cycles": 2282825.5,
+    "attention_block": 72315
+   },
+   {
+    "context": 31231,
+    "token_cycles": 2306269.5,
+    "attention_block": 73781
+   },
+   {
+    "context": 32255,
+    "token_cycles": 2328204.0,
+    "attention_block": 75152
+   },
+   {
+    "context": 33279,
+    "token_cycles": 2368975.0,
+    "attention_block": 77700
+   },
+   {
+    "context": 34303,
+    "token_cycles": 2390785.5,
+    "attention_block": 79063
+   },
+   {
+    "context": 35327,
+    "token_cycles": 2414373.0,
+    "attention_block": 80537
+   },
+   {
+    "context": 36351,
+    "token_cycles": 2436301.5,
+    "attention_block": 81908
+   },
+   {
+    "context": 37375,
+    "token_cycles": 2459950.0,
+    "attention_block": 83386
+   },
+   {
+    "context": 38399,
+    "token_cycles": 2499216.5,
+    "attention_block": 85840
+   },
+   {
+    "context": 39423,
+    "token_cycles": 2524027.0,
+    "attention_block": 87391
+   },
+   {
+    "context": 40447,
+    "token_cycles": 2546365.0,
+    "attention_block": 88787
+   },
+   {
+    "context": 41471,
+    "token_cycles": 2573250.5,
+    "attention_block": 90467
+   },
+   {
+    "context": 42495,
+    "token_cycles": 2596539.0,
+    "attention_block": 91923
+   },
+   {
+    "context": 43519,
+    "token_cycles": 2637694.0,
+    "attention_block": 94495
+   },
+   {
+    "context": 44191,
+    "token_cycles": 2652977.5,
+    "attention_block": 95450
+   }
+  ],
+  "rc2_pool": [
+   {
+    "context": 31,
+    "attention_block": 18491,
+    "gdn_block": 10719,
+    "mlp_block": 9061,
+    "region_pass": 347779
+   },
+   {
+    "context": 1025,
+    "attention_block": 22247,
+    "gdn_block": 10719,
+    "mlp_block": 9059,
+    "region_pass": 363064
+   },
+   {
+    "context": 4097,
+    "attention_block": 34514,
+    "gdn_block": 10721,
+    "mlp_block": 9056,
+    "region_pass": 411925
+   },
+   {
+    "context": 9217,
+    "attention_block": 55143,
+    "gdn_block": 10724,
+    "mlp_block": 9061,
+    "region_pass": 494940
+   },
+   {
+    "context": 18433,
+    "attention_block": 91581,
+    "gdn_block": 10734,
+    "mlp_block": 9069,
+    "region_pass": 640830
+   }
+  ]
+ },
+ "deepseek_v2_lite": {
+  "layers": 27,
+  "full_attention_layers": 27,
+  "token_cycles_short": 419968.0,
+  "mlp_block": 6210,
+  "attention_block_short": 9543,
+  "attention_block_without_kv_scan": 6413,
+  "blocks": [
+   {
+    "context": 8000,
+    "token_cycles": 483144.0,
+    "attention_block": 11883
+   },
+   {
+    "context": 16000,
+    "token_cycles": 528016.5,
+    "attention_block": 13545
+   },
+   {
+    "context": 32000,
+    "token_cycles": 608550.0,
+    "attention_block": 16528
+   },
+   {
+    "context": 64000,
+    "token_cycles": 755070.0,
+    "attention_block": 21954
+   },
+   {
+    "context": 130000,
+    "token_cycles": 1028861.0,
+    "attention_block": 32095
+   }
+  ],
+  "region1": [
+   {
+    "t": 0,
+    "attention_block": 9543,
+    "mlp_block": 6209,
+    "pass_total": 110334
+   },
+   {
+    "t": 1,
+    "attention_block": 9552,
+    "mlp_block": 6211,
+    "pass_total": 110388
+   },
+   {
+    "t": 2,
+    "attention_block": 9534,
+    "mlp_block": 6210,
+    "pass_total": 110254
+   },
+   {
+    "t": 1000,
+    "attention_block": 11263,
+    "mlp_block": 6210,
+    "pass_total": 122495
+   },
+   {
+    "t": 1001,
+    "attention_block": 11275,
+    "mlp_block": 6209,
+    "pass_total": 122530
+   },
+   {
+    "t": 1002,
+    "attention_block": 11184,
+    "mlp_block": 6209,
+    "pass_total": 121929
+   },
+   {
+    "t": 8000,
+    "attention_block": 14679,
+    "mlp_block": 6210,
+    "pass_total": 146665
+   },
+   {
+    "t": 8001,
+    "attention_block": 14677,
+    "mlp_block": 6208,
+    "pass_total": 146657
+   },
+   {
+    "t": 32000,
+    "attention_block": 19704,
+    "mlp_block": 6211,
+    "pass_total": 181906
+   },
+   {
+    "t": 32001,
+    "attention_block": 19704,
+    "mlp_block": 6210,
+    "pass_total": 181869
+   },
+   {
+    "t": 64000,
+    "attention_block": 24144,
+    "mlp_block": 6213,
+    "pass_total": 212989
+   },
+   {
+    "t": 64001,
+    "attention_block": 24143,
+    "mlp_block": 6209,
+    "pass_total": 212940
+   },
+   {
+    "t": 131000,
+    "attention_block": 34673,
+    "mlp_block": 6210,
+    "pass_total": 286664
+   },
+   {
+    "t": 131001,
+    "attention_block": 34672,
+    "mlp_block": 6211,
+    "pass_total": 286671
+   },
+   {
+    "t": 163000,
+    "attention_block": 39522,
+    "mlp_block": 6214,
+    "pass_total": 320607
+   },
+   {
+    "t": 163001,
+    "attention_block": 39549,
+    "mlp_block": 6213,
+    "pass_total": 320708
+   }
+  ]
+ }
+}

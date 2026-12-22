@@ -1,0 +1,156 @@
+{
+ "what": "a GPU server for several long conversations, vLLM stepped by hand",
+ "vllm": "0.19.0",
+ "torch": "2.10.0+cu129",
+ "host": "node-1",
+ "job": "62613556",
+ "gpu": "NVIDIA A100-SXM4-40GB",
+ "gpus": 4,
+ "memory_bytes": 42404806656,
+ "model": "qwen38-27b",
+ "start_s": 249.1,
+ "prefix_cache": true,
+ "max_batched_tokens": 4096,
+ "write": [],
+ "read": [],
+ "mix": [],
+ "uneven": [
+  {
+   "contexts": [
+    131072,
+    131072
+   ],
+   "conversations": 2,
+   "ms_per_step": 18.069,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    250000,
+    8192
+   ],
+   "conversations": 2,
+   "ms_per_step": 17.982,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    131072,
+    8192
+   ],
+   "conversations": 2,
+   "ms_per_step": 16.564,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    131072,
+    65536
+   ],
+   "conversations": 2,
+   "ms_per_step": 17.301,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    250000,
+    8192,
+    8192,
+    8192
+   ],
+   "conversations": 4,
+   "ms_per_step": 19.35,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    131072,
+    65536,
+    32768,
+    8192
+   ],
+   "conversations": 4,
+   "ms_per_step": 17.932,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    131072,
+    131072,
+    8192,
+    8192
+   ],
+   "conversations": 4,
+   "ms_per_step": 18.215,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    131072,
+    8192,
+    8192,
+    8192,
+    8192,
+    8192,
+    8192,
+    8192
+   ],
+   "conversations": 8,
+   "ms_per_step": 20.024,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    65536,
+    65536,
+    65536,
+    65536,
+    8192,
+    8192,
+    8192,
+    8192
+   ],
+   "conversations": 8,
+   "ms_per_step": 18.908,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    131072,
+    100000,
+    80000,
+    60000,
+    40000,
+    20000,
+    8192,
+    4096
+   ],
+   "conversations": 8,
+   "ms_per_step": 21.587,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    131072,
+    100000,
+    80000,
+    60000,
+    60000,
+    50000,
+    40000,
+    40000,
+    32768,
+    30000,
+    20000,
+    20000,
+    16384,
+    8192,
+    8192,
+    4096
+   ],
+   "conversations": 16,
+   "ms_per_step": 27.571,
+   "steps": 200
+  }
+ ]
+}

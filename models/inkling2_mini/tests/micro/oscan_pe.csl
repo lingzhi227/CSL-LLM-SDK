@@ -1,0 +1,28 @@
+// csl/oscan.csl on one PE
+param memcpy_params; param SO: u16; param CM: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const k = @import_module("../../csl/oscan.csl", .{ .SO = SO, .CM = CM });
+var ctl = @zeros([4]u32);                            // slot of the packet's k and v, query head, first slot of the chunk, its slots
+var tm = @zeros([4]u32);
+var T: [CM]f32 align(8) = @zeros([CM]f32);
+var wts = @zeros([1 + CM / 2]u32);
+var kv_ptr: [*]u16 = &k.kv; var pkt_ptr: [*]f16 = &k.pkt; var wts_ptr: [*]u32 = &wts; var T_ptr: [*]f32 = &T; var acc_ptr: [*]f32 = &k.acc; var ctl_ptr: [*]u32 = &ctl; var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  const h = @as(u16, ctl[1]); const j0 = @as(u16, ctl[2]); const m = @as(u16, ctl[3]);
+  tm[0] = now();
+  k.store(@as(u16, ctl[0]));
+  tm[1] = now();
+  k.scores(h, j0, m, &T);
+  tm[2] = now();
+  k.values(h, j0, m, &wts);
+  tm[3] = now();
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(kv_ptr, "kv"); @export_symbol(pkt_ptr, "pkt"); @export_symbol(wts_ptr, "wts"); @export_symbol(T_ptr, "T"); @export_symbol(acc_ptr, "acc");
+  @export_symbol(ctl_ptr, "ctl"); @export_symbol(tm_ptr, "tm"); @export_symbol(f_init); @export_symbol(f_run);
+}

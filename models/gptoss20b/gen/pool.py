@@ -23,6 +23,7 @@ from framework.gen.collectives import (CS3, SIM, ColorRegistry, PEResources, Reg
                                        column_reduce, csl_route, csl_struct, csl_value, multicast_resources,
                                        reduce_resources, row_reduce)
 from framework.gen.emit import HERE, RouteMap, runs                # noqa: E402
+from framework.gen.simulator import cslc_args                      # noqa: E402
 
 GW, NH, D, SLICES, PR = 45, 8, 16, 4, 5                      # columns, heads, dims per slice, slices, PE rows per page row
 WIN, W_ROWS = 128, 3                                          # window layers: 128 positions visible, a ring of
@@ -313,8 +314,7 @@ def main():
     (d / "plan.json").write_text(json.dumps(p.to_json(), indent=1) + "\n")
     print(json.dumps(dict(out=a.out, SF=p.SF, positions=p.positions, **p.check)))
     if a.compile:
-        cmd = ["cslc", f"{a.out}/layout.csl", "--arch=wse3", f"--fabric-dims={GW + 7},{2 + PR * p.R + 2}", "--fabric-offsets=4,1",
-               "--memcpy", "--channels=1", "-o", f"{a.out}/out"]
+        cmd = ["cslc", f"{a.out}/layout.csl", *cslc_args(GW, 2 + PR * p.R), "-o", f"{a.out}/out"]
         sys.exit(subprocess.run(cmd, cwd=ROOT).returncode)
 
 

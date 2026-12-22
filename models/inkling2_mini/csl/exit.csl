@@ -1,0 +1,47 @@
+// exit.csl: one PE per PE of the last region's stream line, between the regions and the vocabulary strip's stream (docs/vocab.md).
+//
+// A PE takes the bundle of a visit from its stream PE, [tag | S 6 x 16 f32]; slot 5 holds the last mixing u. It makes 16 values of the head's input, x = f16(w u), w = the last norm's weights, and the line strings them
+// together on the way to the strip (csl/relay.csl): [tag | 8 words of every PE, the one next to the strip first]. The PE at the root's place takes the root PE's bundle and has no values.
+// A position that wants no result (tag bit 26) ends here: nothing is sent.
+//
+// Host symbols: c32 (f32): [w 16];  ctl (u32): [words of the stream that come from the PEs behind, own words 8 or 0].
+param memcpy_params;
+param FIRST: bool;                   // next to the strip: the tag goes before its words
+param c_in: u16;                     // the bundle
+param ln;                            // csl/relay.csl
+param res;                           // .ln (csl/relay.csl) .iq .ut .t
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const line = @import_module("relay.csl", .{ .c = ln, .res = res.ln, .done = next });
+
+const X: u16 = 16;
+var bundle: [97]u32 align(8) = @zeros([97]u32);
+var c32: [X]f32 align(8) = @zeros([X]f32);
+var ctl = @zeros([2]u32);
+var c32_ptr: [*]f32 = &c32; var ctl_ptr: [*]u32 = &ctl;
+var v: [X]f32 align(8) = @zeros([X]f32);
+var own = @zeros([1 + X / 2]u32);                    // [tag | x]
+const t_in = @get_local_task_id(res.t);
+
+fn next() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{97} -> bundle[i] }), @get_dsd(fabin_dsd, .{ .extent = 97, .input_queue = @get_input_queue(res.iq) }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut), .activate = t_in });
+}
+task got() void {
+  if ((bundle[0] & 0x4000000) != 0) { next(); return; }
+  const x = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> v[i] });
+  @fmuls(x, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> c32[i] }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &bundle[1 + 5 * X]), .extent = X }));
+  @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &own[1]), .extent = X }), x);
+  own[0] = bundle[0];
+  const n = @as(u16, ctl[1]); const up = @as(u16, ctl[0]);
+  if (FIRST) { line.start(&own, 1 + n, up); } else { line.start(@ptrcast([*]u32, &own[1]), n, up); }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void { if (!armed) { armed = true; next(); } sys_mod.unblock_cmd_stream(); }
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(got, t_in);
+  @initialize_queue(@get_input_queue(res.iq), .{ .color = @get_color(c_in) });
+  @export_symbol(c32_ptr, "c32"); @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(f_init); @export_symbol(f_run);
+}

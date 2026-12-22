@@ -1,0 +1,198 @@
+// dmid.csl: mid PE of the drafter (docs/drafter.md section 5), owner of 64 hidden values of every position of the block: root of its column's reduce and multicast.
+//
+// A pass, command [C | P << 4, ..] first, passed on to the column:
+//   sums of the projection [C][64] come in;  packet of the features;  (P > 0) then the anchor's embedding [64]:  h[0] = embedding ke, h[1 ..] = the mask token's embedding;  packet of the first layer's input
+//   the sums of a sub-block come in (attention output, then MLP, of every layer):  h += sums ks;  the next packet; the last one is of the positions 1 ..
+// A packet of norm n, np positions of y (the features' sums, or h):  x' = f16(y) w (two f16), s = f16 sums of x' over 32 values by halving:  [np][x' 64 | s 2] down and up the column at once. The norm's factor is not applied here:
+// the sums of squares of y follow when the packet is on its way (reduce along the mid row to the centre PE), and the row PEs get the factors (docs/drafter.md section 5). They pass here as well, on the tree that brings the
+// commands, and are dropped.
+// The vector operations work on PM positions: what stands behind the last one is not used.
+//
+// Host symbols: c32 (f32): weights of the norms in the order of their use, times the powers of two of their packets [2 NL + 2][64] f16, the mask's embedding [64] f32, [ks, ke]; dbg (f32, DBG): h after every sub-block
+// [2 NL][PM][64], then the last packet of features and of hidden values as they were sent [2][PM][66] f16; stats (u32, DBG): time stamps of the last pass [norm][sums in, packet out, squares under way].
+param memcpy_params;
+param NL: u16; param PM: u16; param DBG: bool;
+param cr; param cr_res;              // root of the column reduce
+param cm; param cm_res;              // root of the column multicast
+param nr; param nr_res;              // reduce along the mid row
+param tr; param tr_res;              // commands and factors (receiver)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const crd = @import_module("lib/reduce_stream.csl", .{ .cfg = cr, .res = cr_res });
+const cmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = cm, .res = cm_res });
+const nrd = @import_module("lib/reduce_stream.csl", .{ .cfg = nr, .res = nr_res });
+const tree = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = tr, .res = tr_res });
+
+const X: u16 = 64;
+const XF: u16 = X + 2;                               // f16 of a position in a packet
+const N: u16 = PM * X;
+const NORMS: u16 = 2 * NL + 2;
+const MASK: u16 = NORMS * X / 2; const KS: u16 = MASK + X;
+var c32: [KS + 2]f32 align(16) = @zeros([KS + 2]f32);
+var w16: [NORMS * X]f16 align(16) = @zeros([NORMS * X]f16);      // its weights (f_init)
+const ND: u16 = if (DBG) 2 * NL * N + PM * XF else 1;
+var dbg: [ND]f32 align(8) = @zeros([ND]f32);
+var stats = @zeros([if (DBG) 3 * NORMS else 1]u32);
+var c32_ptr: [*]f32 = &c32; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
+
+var hy: [2 * N]f32 align(16) = @zeros([2 * N]f32);       // h [PM][64], then the sums that come in, y
+var t: [N]f32 align(16) = @zeros([N]f32);
+var a16: [N]f16 align(16) = @zeros([N]f16);
+var pk: [2 * PM * XF]f16 align(16) = @zeros([2 * PM * XF]f16);   // the packets of even and odd norms
+var s16: [2 * PM * 16]f16 align(16) = @zeros([2 * PM * 16]f16);
+var ss: [2 * PM]f32 align(8) = @zeros([2 * PM]f32);              // sums of squares of even and odd norms
+var cmd = @zeros([3]u32);
+var drop = @zeros([NORMS * PM]u32);                  // the factors of a pass
+
+var C: u16 = 0; var P: u16 = 0;
+var n: u16 = 0;                                      // the norm that is made when the next sums have come: 0 features, 1 the first layer's input (the sums are the embedding), 2 + 2 l and 3 + 2 l after the sub-blocks of layer l
+var factors: bool = false;                           // the words that come on the tree are factors
+var sending: bool = false;                           // a packet is on its way down the column
+var second: bool = false;                            // the first layer's input waits for that
+var held: bool = false;                              // or the next pass's command does
+var nr_busy: bool = false;
+var nr_next: u16 = 0;                                // a reduce that waits for the one before it: norm + 1
+
+var t_words = @zeros([2]u32);
+fn stamp(m: u16, k: u16) void { if (DBG) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[3 * m + k] = t_words[0]; } }
+fn f32_at(comptime a: [*]f32, o: u16, len: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &a[o]), .extent = len }); }
+fn first(m: u16) u16 { return if (m == 0) N else if (m == NORMS - 1) X else 0; }                // of norm m's values in hy
+fn count(m: u16) u16 { return if (m == 0) C else if (m == NORMS - 1) P - 1 else P; }            // of its positions
+
+// ---- 2-D vectors go through three registers of their own: the compiler's pool is too small for all of them
+const x_d = @get_dsr(dsr_dest, 4); const x_a = @get_dsr(dsr_src0, 4); const x_b = @get_dsr(dsr_src1, 4);
+const x_xd = @get_xdsr(10); const x_xa = @get_xdsr(11); const x_xb = @get_xdsr(9);
+fn dest(comptime d: mem4d_dsd) void { @load_to_dsr_xdsr_sr(x_d, x_xd, .{}, d); }
+fn src0(comptime d: mem4d_dsd) void { @load_to_dsr_xdsr_sr(x_a, x_xa, .{}, d); }
+fn src1(comptime d: mem4d_dsd) void { @load_to_dsr_xdsr_sr(x_b, x_xb, .{}, d); }
+
+// ---- a packet
+const a1 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> a16[i] });
+fn half16(comptime n: u16) void {                    // s16[block][0 .. n) += s16[block][n .. 2 n)
+  const lo = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{2 * PM, n} -> s16[16 * i + j] });
+  const o = @as(i16, n);
+  dest(lo); src0(lo); src1(@get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{2 * PM, n} -> s16[16 * i + j + o] }));
+  @faddh(x_d, x_a, x_b);
+}
+fn first16(comptime b: i16, p: [*]f16) void {        // the first halving of the blocks b = 0 or 1 of all positions, from the packet
+  dest(@get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{PM, 16} -> s16[32 * i + 16 * b + j] }));
+  src0(@get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{PM, 16} -> pk[66 * i + j] })); @set_dsr_base_addr(x_a, @ptrcast([*]f16, &p[32 * b]));
+  src1(@get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{PM, 16} -> pk[66 * i + j] })); @set_dsr_base_addr(x_b, @ptrcast([*]f16, &p[32 * b + 16]));
+  @faddh(x_d, x_a, x_b);
+}
+noinline fn make(m: u16) void {
+  const p = @ptrcast([*]f16, &pk[(m & 1) * (PM * XF)]);
+  @fs2h(a1, f32_at(&hy, first(m), N));
+  dest(@get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{PM, X} -> pk[66 * i + j] })); @set_dsr_base_addr(x_d, p);
+  src1(@get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{PM, X} -> w16[j] })); @set_dsr_base_addr(x_b, @ptrcast([*]f16, &w16[m * X]));
+  @fmulh(x_d, a1, x_b);
+  first16(0, p); first16(1, p);
+  half16(8); half16(4); half16(2);
+  const d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * PM} -> s16[16 * i] });
+  @faddh(d, d, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * PM} -> s16[16 * i + 1] }));
+  dest(@get_dsd(mem4d_dsd, .{ .tensor_access = |i, b|{PM, 2} -> pk[66 * i + b] })); @set_dsr_base_addr(x_d, @ptrcast([*]f16, &p[64]));
+  @fmovh(x_d, d);
+}
+noinline fn send(m: u16) void {
+  stamp(m, 1);
+  sending = true;
+  const p = @ptrcast([*]u32, &pk[(m & 1) * (PM * XF)]);
+  if (DBG) { const to = if (m == 0) 2 * NL * N else 2 * NL * N + PM * XF / 2; @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &dbg[to]), .extent = PM * XF / 2 }), @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = PM * XF / 2 })); }
+  cmc.send_n(p, count(m) * (XF / 2));
+}
+
+// ---- sums of squares, by halving
+fn half(comptime len: u16) void {
+  const lo = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{PM, len} -> t[64 * i + j] });
+  const o = @as(i16, len);
+  dest(lo); src0(lo); src1(@get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{PM, len} -> t[64 * i + j + o] }));
+  @fadds(x_d, x_a, x_b);
+}
+noinline fn squares(m: u16) void {
+  const y = f32_at(&hy, first(m), N);
+  @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> t[i] }), y, y);
+  half(32); half(16); half(8); half(4); half(2); half(1);
+  @fmovs(f32_at(&ss, (m & 1) * PM, PM), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{PM} -> t[64 * i] }));
+  stamp(m, 2);
+  if (nr_busy) { nr_next = m + 1; } else { reduce(m); }
+}
+noinline fn reduce(m: u16) void { nr_busy = true; nrd.start(@ptrcast([*]f32, &ss[(m & 1) * PM])); }
+task sums_gone() void { nr_busy = false; if (nr_next > 0) { const m = nr_next - 1; nr_next = 0; reduce(m); } }
+
+// ---- the pass
+fn next_sums() void { crd.start_n(@ptrcast([*]f32, &hy[N]), P * X); }
+task tree_in() void {
+  if (factors) { factors = false; tree.arm_n(&cmd, 3); } else if (sending) { held = true; } else { command(); }
+}
+fn command() void {
+  const w0 = @as(u16, cmd[0]);
+  C = w0 & 15; P = w0 >> 4;
+  n = 0;
+  factors = true;
+  sending = true;
+  cmc.send_n(&cmd, 3);                               // (the cells use its first word only: the buffer may be written again when it has left, and no command comes before this pass is over)
+  tree.arm_n(&drop, if (P > 0) NORMS * PM else PM);
+  crd.start_n(@ptrcast([*]f32, &hy[N]), C * X);
+}
+task sums_in() void {
+  stamp(n, 0);
+  if (n == 0) {                                      // the projection's sums
+    make(0);
+    send(0);
+    if (P > 0) { n = 1; crd.start_n(@ptrcast([*]f32, &hy), X); }
+    squares(0);
+    return;
+  }
+  if (n == 1) {                                      // the anchor's embedding
+    const e = f32_at(&hy, 0, X);
+    @fmuls(e, e, c32[KS + 1]);
+    var p: u16 = 1;
+    while (p < P) : (p += 1) { @fmovs(f32_at(&hy, p * X, X), f32_at(&c32, MASK, X)); }
+    make(1);
+    if (sending) { second = true; } else { first_x(); }
+    return;
+  }
+  const a = f32_at(&hy, 0, P * X);
+  @fmacs(a, a, f32_at(&hy, N, P * X), c32[KS]);
+  const m = n;
+  make(m);
+  send(m);
+  n += 1;
+  if (n < NORMS) { next_sums(); }
+  if (DBG) { @fmovs(f32_at(&dbg, (m - 2) * N, P * X), a); }
+  squares(m);
+}
+fn first_x() void {
+  send(1);
+  n = 2;
+  next_sums();                                       // (over the features' sums: their squares were made when they came)
+  squares(1);
+}
+task sent() void {
+  sending = false;
+  if (second) { second = false; first_x(); } else if (held) { held = false; command(); }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) {
+    armed = true;
+    @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &w16), .extent = MASK }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &c32), .extent = MASK }));
+    if (DBG) { tsc.enable_tsc(); }
+    tree.arm_n(&cmd, 3);
+  }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+
+comptime {
+  @bind_local_task(tree_in, @get_local_task_id(tr_res.done));
+  @bind_local_task(sums_in, @get_local_task_id(cr_res.done));
+  @bind_local_task(sent, @get_local_task_id(cm_res.done));
+  @bind_local_task(sums_gone, @get_local_task_id(nr_res.done));
+  @export_symbol(c32_ptr, "c32");
+  if (DBG) { @export_symbol(dbg_ptr, "dbg"); @export_symbol(stats_ptr, "stats"); }
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

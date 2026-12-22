@@ -1,0 +1,116 @@
+// band.csl: band PE, between a mid PE and the KV pools below the region (docs/design.md section 6). One per cell column, on the band row.
+//
+// A band PE has a role in the window layers and, in the regions that hold one, in the full-attention layer: a slice of a KV head (csl/wslice.csl, csl/fslice.csl), the norm root of a head
+// (csl/wroot.csl, csl/froot.csl) or none. This program takes the words of the mid PE (link down: the tag and 64 sums, 96 in a full layer), hands them to the role's module, and passes the
+// result up (16 words, 32 in a full layer; zeros where there is no role, so the mid PEs need not know). A step ends when the module's sends and the words for the mid PE have left; then the
+// next step's receives are armed. A pass has NL steps, the region's attention layers in order.
+//
+// Host symbols: c32 (f32): [window role: 8 inverse frequencies | full role: 4 | w_q w_k of every attention layer]; stats: last step, TSC: 0 sums in, 1 result up, 2 step done.
+param memcpy_params;
+param LOOP: bool;
+param NL: u16;                       // attention layers of the region
+param FULL: u16;                     // bit l: layer l is a full-attention layer
+param WR: u16;                       // role in window layers: 0 none, 1 slice, 2 norm root
+param FR: u16;                       // role in full layers
+param wp; param fp;                  // the modules' parameters (0 without a role)
+param c;                             // link colors: .down .up
+param res;                           // .iq_down .oq_up .ut_down .ut_up .t_down .t_up
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const wm = @import_module(if (WR == 1) "wslice.csl" else if (WR == 2) "wroot.csl" else "none.csl", .{ .p = wp, .send_up = send_up, .finished = finished });
+const fm = @import_module(if (FR == 1) "fslice.csl" else if (FR == 2) "froot.csl" else "none.csl", .{ .p = fp, .send_up = send_up, .finished = finished });
+
+var c32: [12 + NL]f32 align(8) = @zeros([12 + NL]f32);
+var stats = @zeros([8]u32);
+var c32_ptr: [*]f32 = &c32; var stats_ptr: [*]u32 = &stats;
+var inp = @zeros([97]u32);
+var zero = @zeros([32]u32);
+
+var step: u16 = 0;
+var full: bool = false;
+var up_pending: bool = false;                        // words for the mid PE that this program sends are under way
+var role_done: bool = false;
+var pos: u32 = 0;
+
+var t_words = @zeros([2]u32);
+fn stamp(comptime k: u16) void {                     // (20 cycles: not in the closed loop)
+  if (!LOOP) {
+    tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+    stats[k] = t_words[0];
+  }
+}
+const t_down = @get_local_task_id(res.t_down);
+const t_up = @get_local_task_id(res.t_up);
+
+fn start_step() void {
+  full = ((FULL >> step) & 1) == 1;
+  up_pending = false; role_done = false;
+  if (full) {
+    if (FR > 0) { fm.arm(); }
+    @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{97} -> inp[i] }), @get_dsd(fabin_dsd, .{ .extent = 97, .input_queue = @get_input_queue(res.iq_down) }),
+           .{ .async = true, .ut_id = @get_ut_id(res.ut_down), .activate = t_down });
+  } else {
+    if (WR > 0) { wm.arm(); }
+    @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{65} -> inp[i] }), @get_dsd(fabin_dsd, .{ .extent = 65, .input_queue = @get_input_queue(res.iq_down) }),
+           .{ .async = true, .ut_id = @get_ut_id(res.ut_down), .activate = t_down });
+  }
+}
+task sums_in() void {
+  stamp(0);
+  pos = inp[0] & 0x3FFFF;                            // the tag's position
+  if (full) {
+    if (FR == 1) { fm.go(&inp, pos); } else if (FR == 2) { fm.go(&inp, c32[12 + step]); } else { send_up(&zero, 32); role_done = true; }
+  } else {
+    if (WR == 1) { wm.go(&inp, pos); } else if (WR == 2) { wm.go(&inp, c32[12 + step]); } else { send_up(&zero, 16); role_done = true; }
+  }
+}
+fn send_up(p: [*]u32, n: u16) void {
+  up_pending = true;
+  stamp(1);
+  @mov32(@set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 32, .output_queue = @get_output_queue(res.oq_up) }), n), @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_up), .activate = t_up });
+}
+task up_sent() void { up_pending = false; step_end(); }
+fn finished() void { role_done = true; step_end(); }
+fn step_end() void {
+  if (up_pending or !role_done or !answered()) { return; }
+  stamp(2);
+  step += 1;
+  if (step < NL) { start_step(); return; }
+  step = 0;
+  start_step();                                      // armed first: cos and sin of the next position take about 2,000 cycles, off the critical path
+  if (WR == 1) { wm.after(pos); }
+  if (FR == 1) { fm.after(pos); }
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+// A window slice's result comes after its packet has left: the step is not over before it has been sent up.
+fn answered() bool {
+  if (WR == 1) { if (!full) { return wm.have_acc and wm.have_l; } }
+  return true;
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) {
+    armed = true;
+    if (WR == 1) { wm.set_freq(&c32); }
+    if (FR == 1) { fm.set_freq(@ptrcast([*]f32, &c32[8])); }
+    start_step();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(sums_in, t_down);
+  @bind_local_task(up_sent, t_up);
+  @initialize_queue(@get_input_queue(res.iq_down), .{ .color = @get_color(c.down) });
+  @initialize_queue(@get_output_queue(res.oq_up), .{ .color = @get_color(c.up) });
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

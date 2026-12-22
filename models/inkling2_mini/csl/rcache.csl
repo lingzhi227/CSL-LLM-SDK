@@ -1,0 +1,136 @@
+// rcache.csl: cache PE of the ring: slice s (16 dims) of k and v for the S positions of a page, every application of the region, and two rows of the layers' relative-position tables (docs/pool.md).
+//
+// A step is a pipeline over the three query heads h, because the page's line carries four pages' streams side by side (4 cycles per word) and the softmax PE has as much to do per head as the cache PEs:
+//   0. [where] from the slice's head PE, as soon as the step's tag is known, long before the sums: page, slots, place in the tables are worked out while nobody waits.
+//   1. [4 segments] 40 words. The page that owns the position stores k and v.  [rel[h][2]] 3 words later. All on one color.
+//   2. h = 0, 1, 2: scores T[S], bias B[S] -> 2 S f32 into the page's line towards its softmax PE, added on the way, while the next head's are made.
+//      Slots that must not be seen get a bias of -1000; which ones, is known from `where`.
+//   3. h = 0, 1, 2, as soon as the softmax PE's weights [g | w[j] f16] are here:  acc[h] = g sum over j of V[j] w[j] -> 16 f32 up the column, added on the way, into the band PE
+// The order is fixed, so there are no flags: the end of a transfer activates the task that starts the next one, and where a task needs a second thing it is blocked until that is there (start() blocks them again):
+//   where -> packet -> T 0, its transfer, B 0 -> (T 0 gone) transfer of B 0, head 1 -> (gone) transfer 1, head 2 -> (gone) transfer 2; now v0 may run
+//   weights 0 (and transfer 2 begun) -> v0: values 0, up -> ..;   weights 1 -> v1: values 1;   up1: (sums 0 gone, values 1 made) up;   weights 2 -> v2;   up2;   (gone) end
+// Kernels: csl/rscan.csl.
+//
+// Host symbols: w (u16, f16 bits): the layers' tables, then keys and values (csl/rscan.csl);  ctl (u32): [page];  stats (TSC, last step): 0 packet in, 1 rel in, 2 the last scores made, 3 first weights in, 4 last weights in, 5 last sums made, 6 gone.
+param memcpy_params;
+param LOOP: bool;
+param LA: u16; param APPS: u16;
+param P: u16; param S: u16; param WIN: u16;
+param c;                             // colors .q .si .so .w .ai .ao;  .first: no scores come in, .last: no sums come in (the line furthest from the band), or, .old, those of the old pool behind it, in steps that it takes part in
+param res;                           // .iq_q .iq_s .iq_w .iq_a .oq_s .oq_a .ut_q .ut_s .ut_w .ut_a .t_where .t_in .t_s0 .t_s1 .t_s2 .t_v0 .t_v1 .t_v2 .t_u1 .t_u2 .t_end
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const tile_config = @import_module("<tile_config>");
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const k = @import_module("rscan.csl", .{ .S = S, .P = P, .APPS = APPS, .LA = LA });
+
+var ctl = @zeros([1]u32);
+var stats = @zeros([8]u32);
+var w_ptr: [*]u16 = &k.w; var ctl_ptr: [*]u32 = &ctl; var stats_ptr: [*]u32 = &stats;
+var t_words = @zeros([2]u32);
+fn stamp(comptime i: u16) void { if (!LOOP) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[i] = t_words[0]; } }
+
+var visit: u16 = 0;                                  // steps of the visit so far
+var where = @zeros([1]u32);
+var app: u16 = 0; var slot: u16 = 0; var own: bool = false;                    // this page owns the position: its slot
+var joins: bool = false;                             // the old pool takes part
+var at: u16 = 0; var newest: u16 = 0; var hidden: u16 = 0;                     // the bias: place in the tables; slot of the page's newest position; slots after it that must not be seen
+
+const t_where = @get_local_task_id(res.t_where); const t_in = @get_local_task_id(res.t_in); const t_s0 = @get_local_task_id(res.t_s0); const t_s1 = @get_local_task_id(res.t_s1); const t_s2 = @get_local_task_id(res.t_s2);
+const t_v0 = @get_local_task_id(res.t_v0); const t_v1 = @get_local_task_id(res.t_v1); const t_v2 = @get_local_task_id(res.t_v2);
+const t_u1 = @get_local_task_id(res.t_u1); const t_u2 = @get_local_task_id(res.t_u2); const t_end = @get_local_task_id(res.t_end);
+
+fn weights(comptime h: u16, comptime t: local_task_id) void {                  // receive head h's weights
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &k.wts[2 * k.WH * h]), .extent = k.WH }), @get_dsd(fabin_dsd, .{ .extent = k.WH, .input_queue = @get_input_queue(res.iq_w) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_w), .activate = t });
+}
+fn line(comptime i: u16, comptime n: u16, comptime a: anytype) void {          // n times S values of [h][T | B], from number i on, into the page's line; a: what follows
+  const d = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &k.tb[i * S]), .extent = n * S });
+  const o = @get_dsd(fabout_dsd, .{ .extent = n * S, .output_queue = @get_output_queue(res.oq_s) });
+  if (c.first) { @fmovs(o, d, a); } else { @fadds(o, d, @get_dsd(fabin_dsd, .{ .extent = n * S, .input_queue = @get_input_queue(res.iq_s) }), a); }
+}
+fn column(comptime h: u16, comptime t: local_task_id) void {                   // head h's sums of the values up the column
+  const d = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &k.acc[16 * h]), .extent = 16 });
+  const o = @get_dsd(fabout_dsd, .{ .extent = 16, .output_queue = @get_output_queue(res.oq_a) });
+  const a = .{ .async = true, .ut_id = @get_ut_id(res.ut_a), .activate = t };
+  const in = @get_dsd(fabin_dsd, .{ .extent = 16, .input_queue = @get_input_queue(res.iq_a) });
+  if (c.last and !(c.old and joins)) { @fmovs(o, d, a); } else { @fadds(o, d, in, a); }
+}
+fn scores(comptime h: u16) void { k.scores(h, app); k.bias(h, at); k.hide(h, newest, hidden); }
+
+task where_in() void {
+  const w = @ptrcast([*]u16, &where);
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &k.pkt), .extent = 40 }), @get_dsd(fabin_dsd, .{ .extent = 40, .input_queue = @get_input_queue(res.iq_q) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_q), .activate = t_in });
+  const page = w[0] & 0xFF; const mine = @as(u16, ctl[0]);
+  slot = w[0] >> 8; app = w[1] & 15;
+  own = mine == page;
+  joins = (w[1] & 0x200) != 0;
+  // the page's newest position: distance d0, slot; the last visible turn and, of that turn, the largest distance
+  var d0 = page - mine; newest = slot;
+  if (mine > page) { d0 += P; newest = (if (slot == 0) S else slot) - 1; }
+  var turns = slot; var rest = page;
+  if ((w[1] & 0x100) != 0) { turns = (WIN - 1) / P; rest = (WIN - 1) % P; }
+  if (d0 <= rest) { turns += 1; }                    // visible slots of the page
+  hidden = S - turns;
+  at = k.table((w[1] >> 4) & 15, d0, newest);
+}
+task packet_in() void {
+  stamp(0);
+  if (own) { k.store_k(app, slot); }
+  k.scores(0, app);
+  line(0, 1, .{ .async = true, .ut_id = @get_ut_id(res.ut_s), .activate = t_s0 });          // the pipeline begins with these: they do not wait for the bias
+  if (own) { k.store_v(app, slot); }
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &k.rel), .extent = 3 }), @get_dsd(fabin_dsd, .{ .extent = 3, .input_queue = @get_input_queue(res.iq_q) }));
+  stamp(1);
+  k.bias(0, at); k.hide(0, newest, hidden);
+}
+task s0() void { line(1, 1, .{ .async = true, .ut_id = @get_ut_id(res.ut_s), .activate = t_s1 }); scores(1); }
+task s1() void { line(2, 2, .{ .async = true, .ut_id = @get_ut_id(res.ut_s), .activate = t_s2 }); scores(2); stamp(2); }
+task s2() void { line(4, 2, .{ .async = true, .ut_id = @get_ut_id(res.ut_s) }); @unblock(t_v0); }               // (the last values cannot be gone before these scores are)
+task v0() void { stamp(3); weights(1, t_v1); k.values(0, app); column(0, t_u1); }
+// (a task is not interrupted, so it may unblock its follower at its beginning; at its end would be too late: what is ready then is chosen before the unblocking works)
+task v1() void { @unblock(t_u1); weights(2, t_v2); k.values(1, app); }
+task v2() void { stamp(4); @unblock(t_u2); k.values(2, app); stamp(5); }
+task up1() void { column(1, t_u2); }
+task up2() void { column(2, t_end); }
+task end() void {
+  stamp(6);
+  start();
+  visit += 1;
+  if (visit < LA) { return; }
+  visit = 0;
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+fn start() void {                                    // ready for the next packet; the sums are cleared while nobody waits
+  @block(t_v0); @block(t_u1); @block(t_u2);
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> where[i] }), @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(res.iq_q) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_q), .activate = t_where });
+  weights(0, t_v0);
+  k.clear();
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) { armed = true; start(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @comptime_assert(P <= 256 and APPS <= 16);
+  @bind_local_task(where_in, t_where); @bind_local_task(packet_in, t_in); @bind_local_task(s0, t_s0); @bind_local_task(s1, t_s1); @bind_local_task(s2, t_s2); @bind_local_task(v0, t_v0); @bind_local_task(v1, t_v1); @bind_local_task(v2, t_v2);
+  @bind_local_task(up1, t_u1); @bind_local_task(up2, t_u2); @bind_local_task(end, t_end);
+  const prio = tile_config.task_priority;            // the tasks of transfers go first
+  prio.set_task_priority(t_s0); prio.set_task_priority(t_s1); prio.set_task_priority(t_s2); prio.set_task_priority(t_u1); prio.set_task_priority(t_u2);
+  @initialize_queue(@get_input_queue(res.iq_q), .{ .color = @get_color(c.q) });
+  @initialize_queue(@get_input_queue(res.iq_w), .{ .color = @get_color(c.w) });
+  if (!c.first) { @initialize_queue(@get_input_queue(res.iq_s), .{ .color = @get_color(c.si) }); }
+  if (!c.last or c.old) { @initialize_queue(@get_input_queue(res.iq_a), .{ .color = @get_color(c.ai) }); }
+  @initialize_queue(@get_output_queue(res.oq_s), .{ .color = @get_color(c.so) });
+  @initialize_queue(@get_output_queue(res.oq_a), .{ .color = @get_color(c.ao) });
+  @export_symbol(w_ptr, "w");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

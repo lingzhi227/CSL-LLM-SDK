@@ -1,0 +1,71 @@
+// band.csl: band PE, between a mid PE and the ring of the newest positions (docs/pool.md). One per cell column, on the row below the cells.
+//
+// A step is one attention layer of one visit. The mid PE sends [tag, rq, rk, rv] as soon as it has them and [32 sums] a few hundred cycles later; 6 words (12 f16) go back.
+//   record -> begin() of the role's module: everything that does not need the sums; the module's fac is what they are multiplied with
+//   sums   -> times fac while they come in, then the module's sums()
+// The module sends the 6 words up itself and says when its part of the step is over: done(). Roles: a slice of a KV head (csl/bslice.csl), one of its softmax columns (csl/bsoft.csl).
+// A region has LA attention layers; with PASSES > 1 (looped layers) every pass has histories of its own: application = pass LA + layer.
+//
+// Host symbols: c32 (f32): constants per layer, see the modules;  ctl (u32): [slice]; stats (TSC, last step): 0 record in, 1 sums in, 2 packets out, 3 first words back from the ring, 4 last words back, 5 step done.
+param memcpy_params;
+param LOOP: bool;                    // the steps are not tied to launches (closed token loop)
+param LA: u16;
+param PASSES: u16;
+param FULL: u16;                     // bit l: layer l attends to everything
+param ROLE: u16;                     // 1 slice, 2 softmax column
+param p;                             // the module's parameters
+param lk;                            // the link: .down .up (colors) .iq .oq .ut .t_rec .t_sums
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const m = @import_module(if (ROLE == 1) "bslice.csl" else "bsoft.csl", .{ .p = p, .LA = LA, .APPS = LA * PASSES, .FULL = FULL, .rec = &rec, .iq_lk = lk.iq, .oq_lk = lk.oq, .ut_lk = lk.ut, .t_sums = @get_local_task_id(lk.t_sums),
+                                                                         .stamp = stamp, .done = done });
+
+var rec: [4]u32 align(8) = @zeros([4]u32);
+var stats = @zeros([8]u32);
+var c32_ptr: [*]f32 = &m.c32; var ctl_ptr: [*]u32 = &m.ctl; var stats_ptr: [*]u32 = &stats;
+var layer: u16 = 0;
+
+var t_words = @zeros([2]u32);
+fn stamp(comptime k: u16) void { if (!LOOP) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[k] = t_words[0]; } }
+
+const t_rec = @get_local_task_id(lk.t_rec);
+fn arm() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> rec[i] }), @get_dsd(fabin_dsd, .{ .extent = 4, .input_queue = @get_input_queue(lk.iq) }), .{ .async = true, .ut_id = @get_ut_id(lk.ut), .activate = t_rec });
+}
+task record_in() void {
+  stamp(0);
+  var app = layer;
+  if (PASSES > 1) { const t = @ptrcast([*]u16, &rec); app += ((t[1] >> 4) & 3) * LA; }          // the tag's bits 20, 21
+  m.begin(app, layer);
+}
+task sums_in() void { stamp(1); m.sums(); }
+fn done() void {
+  stamp(5);
+  layer += 1;
+  if (layer < LA) { arm(); return; }
+  layer = 0;
+  arm();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) { armed = true; m.init(); arm(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(record_in, t_rec);
+  @bind_local_task(sums_in, @get_local_task_id(lk.t_sums));
+  @initialize_queue(@get_input_queue(lk.iq), .{ .color = @get_color(lk.down) });
+  @initialize_queue(@get_output_queue(lk.oq), .{ .color = @get_color(lk.up) });
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

@@ -1,0 +1,67 @@
+// eroot.csl: root PE of an embedding column (docs/vocab.md). It takes the sum of the column's 16 values and sends [16 x
+// f32, tag] to one stream PE of the first region, on a lane of its own (static routes, 17 words).
+// The tag comes with the token from the driver. With DRAFT a tag with bit 31 is for the drafting layer M
+// (docs/design.md section 6): the same 17 words go to M's stream PE instead, on a lane of their own, and layer 0 never
+// sees them. Host symbol: stats (u32): TSC of the last sum, of its leaving, tokens.
+param memcpy_params;
+param c_id: u16; param c_lane: u16;
+param DRAFT: bool; param c_mlane: u16;
+param e_rd; param e_rd_res;          // root, without a share of its own
+param res;                           // .iq_id .ut_id .t_id .oq .ut .t, .oq_m (DRAFT)
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const erd = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = e_rd, .res = e_rd_res });
+var stats = @zeros([3]u32);
+var stats_ptr: [*]u32 = &stats;
+var id = @zeros([2]u32);
+var e: [17]f32 align(8) = @zeros([17]f32);
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn next() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> id[i] }),
+      @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(res.iq_id) }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_id), .activate = @get_local_task_id(res.t_id) });
+}
+
+task got_id() void { erd.start(&e); }
+task summed() void {
+  stats[0] = now();
+  e[16] = @bitcast(f32, id[1]);
+  const words = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &e), .extent = 17 });
+  if (DRAFT and (id[1] & 0x80000000) != 0) {
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 17, .output_queue = @get_output_queue(if (DRAFT) res.oq_m else res.oq) }),
+        words, .{ .async = true, .ut_id = @get_ut_id(res.ut), .activate = @get_local_task_id(res.t) });
+  } else {
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 17, .output_queue = @get_output_queue(res.oq) }), words,
+        .{ .async = true, .ut_id = @get_ut_id(res.ut), .activate = @get_local_task_id(res.t) });
+  }
+}
+
+task lane_out() void {
+  stats[1] = now();
+  stats[2] += 1;
+  next();
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) {
+    armed = true;
+    tsc.enable_tsc();
+    next();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(got_id, @get_local_task_id(res.t_id));
+  @bind_local_task(summed, @get_local_task_id(e_rd_res.done));
+  @bind_local_task(lane_out, @get_local_task_id(res.t));
+  @initialize_queue(@get_input_queue(res.iq_id), .{ .color = @get_color(c_id) });
+  @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(c_lane) });
+  if (DRAFT) { @initialize_queue(@get_output_queue(res.oq_m), .{ .color = @get_color(c_mlane) }); }
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

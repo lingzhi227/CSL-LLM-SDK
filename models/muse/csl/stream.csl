@@ -1,0 +1,217 @@
+// stream.csl: stream PE, owner of 32 values of the hidden vector h (docs/design.md section 6).
+//
+// A block (attention and MLP alternate, attention first), with two sums of squares to the norm PE in the middle of the stream column:
+//   x' = f16(h pre) along the row, then a sixteenth of their sum ("the mean") in a word of its own;  x' is not multiplied by the block's norm factor, that goes to the mid row:
+//   sum of h^2 to the norm PE while x' travels;
+//   the 32 totals o of the block come back (row reduce, this PE is the root);  sum of o^2 to the norm PE;  a = o post;
+//   r_post comes back:  h += r_post a
+// pre = (1 + w_pre) 2^-XS,  post = (1 + w_post) times the power of two that takes the totals to the model's units (gen/pack.py).
+//
+// A pass starts on f_run (first region of a program without a token loop), or when the previous region's h arrives (ho.recv: 32 f32 on their own color and queue). At its end h goes on
+// to the next region from a copy (ho.send), so that the next pass can start at once; if the previous copy has not left yet, this pass ends when it has. Nothing else paces the regions: back-pressure.
+// With a lane (lane.on), h also goes to the drafter once per pass, f16, right after the block whose number stands behind c32 (docs/drafter.md section 4).
+// The position's tag (csl/norm.csl) is the 33rd word that travels with the stream PE beside the norm PE (TAG): it hands the tag to the norm PE when the pass starts.
+//
+// Host symbols: h (32 f32 and the tag, read and written: without a region before it, the tag counts up by itself); c32 (f32): per block [pre 32 | post 32], then with HEAD the output norm's w_n 2^-XS; stats; dbg (f32): the last block's totals.
+// Numerics: f32, round to nearest even, except what goes along the row (f16). A multiply-add by a scalar rounds once. Sums by halving: s[0:16] += s[16:32], .., s[0] += s[1].
+param memcpy_params;
+param NB: u16;                        // blocks per pass
+param LOOP: bool;
+param a_mc; param a_mc_res;           // root of the row multicast
+param b_rd; param b_rd_res;           // root of the row reduce
+param n_rd; param n_rd_res;           // column reduce to the norm PE
+param r_mc; param r_mc_res;           // r_post on the column
+param ho;                             // hand-off: .recv .c_in .send .c_out
+param ho_res;                         // .iq .oq .ut_in .ut_out .t_in .t_out
+param HEAD: bool;                     // after the last block f16(h w_n 2^-XS) goes along the row once more, to the vocabulary head
+param TAG: bool;                      // this PE carries the position's tag
+param tg; param tg_res;               // to the norm PE: .c; .oq
+param lane; param lane_res;           // to the drafter: .on .c; .oq
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const amc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = a_mc, .res = a_mc_res });
+const brd = @import_module("lib/reduce_stream.csl", .{ .cfg = b_rd, .res = b_rd_res });
+const nrd = @import_module("lib/reduce_stream.csl", .{ .cfg = n_rd, .res = n_rd_res });
+const rmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = r_mc, .res = r_mc_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+
+const X: u16 = 32;
+const CB: u16 = 2 * X;                                // constants of a block
+const STAMPS: bool = !LOOP;
+
+var h: [X + 2]f32 align(8) = @zeros([X + 2]f32);      // TAG: and the tag (u32 bits) at [X]
+const NC: u16 = NB * CB + (if (HEAD) X else 0);
+var c32: [NC + (if (lane.on) 2 else 0)]f32 align(8) = @zeros([NC + (if (lane.on) 2 else 0)]f32);      // lane: and the number of the block whose end h leaves from
+var dbg = @zeros([X]f32);
+var stats = @zeros([if (STAMPS) 4 + NB else 1]u32);   // 0 pass start, 1 totals in, 2 r_post in of the last block; 4 + b: end of block b
+var h_ptr: [*]f32 = &h; var c32_ptr: [*]f32 = &c32; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
+
+var a: [X]f32 align(8) = @zeros([X]f32);              // o post
+var t: [X]f32 align(8) = @zeros([X]f32);
+var prod: [X]f32 align(8) = @zeros([X]f32);
+var part: [2]f32 align(8) = @zeros([2]f32);           // what goes to the norm PE
+var total: [X]f32 align(8) = @zeros([X]f32);
+var x16: [X + 2]f16 align(8) = @zeros([X + 2]f16);    // x', then the mean (f16) in a word
+var rec = @zeros([1]u32);                             // r_post
+
+var b: u16 = 0;
+var at: u16 = 0;                                      // constants of the block
+var sent: u16 = 0;                                    // words of the row: 0 nothing, 1 x' under way, 2 the mean
+var row_done: bool = false;                           // everything for the row is gone
+var sums_busy: bool = false;
+var sums_held: bool = false;
+var ended: bool = false;                              // the block's work is done
+
+var t_words = @zeros([2]u32);
+fn stamp(k: u16) void { if (STAMPS) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[k] = t_words[0]; } }
+fn f32_n(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn con(i: u16) [*]f32 { return @ptrcast([*]f32, &c32[at + i]); }
+
+fn squares(p: [*]f32) void {                          // the sum of the 32 squares, to the norm PE
+  @fmuls(f32_n(&prod, X), f32_n(p, X), f32_n(p, X));
+  for ([4]u16{ 16, 8, 4, 2 }) |n| { @fadds(f32_n(&prod, n), f32_n(&prod, n), f32_n(@ptrcast([*]f32, &prod[n]), n)); }
+  part[0] = prod[0] + prod[1];
+  if (sums_busy) { sums_held = true; } else { sums_out(); }
+}
+
+// ---- sends and reduces, one at a time each ----
+fn sums_out() void { sums_busy = true; nrd.start(&part); }
+task partial_out() void {                             // this PE's part of a norm reduce is gone
+  sums_busy = false;
+  if (sums_held) { sums_held = false; sums_out(); }
+  block_end();
+}
+task x_sent() void {                                  // the row: x', then the mean, which was made meanwhile
+  if (sent == 1) {
+    sent = 2;
+    amc.send_n(@ptrcast([*]u32, &x16[X]), 1);
+    return;
+  }
+  row_done = true;
+  if (!(HEAD and b == NB)) { brd.start(&total); }     // (root: both arms of the row reduce. Not before: it uses the microthread of the packets)
+  block_end();
+}
+
+// ---- the blocks ----
+fn start_block() void {
+  row_done = false; ended = false;
+  sent = 1;
+  const head = HEAD and b == NB;
+  @fmuls(f32_n(&t, X), f32_n(&h, X), f32_n(con(0), X));
+  @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = &x16, .extent = X }), f32_n(&t, X));
+  amc.send_n(@ptrcast([*]u32, &x16), X / 2);
+  if (!head) {
+    rmc.arm(&rec);
+  }
+  // the mean of x', for the row, and the sum of squares of h while x' travels
+  @fh2s(f32_n(&t, X), @get_dsd(mem1d_dsd, .{ .base_address = &x16, .extent = X }));
+  for ([4]u16{ 16, 8, 4, 2 }) |n| { @fadds(f32_n(&t, n), f32_n(&t, n), f32_n(@ptrcast([*]f32, &t[n]), n)); }
+  x16[X] = @as(f16, (t[0] + t[1]) * 0.0625);
+  if (head) { ended = true; return; }                 // nothing comes back
+  squares(&h);
+}
+
+task total_in() void {
+  stamp(1);
+  squares(&total);
+  @fmuls(f32_n(&a, X), f32_n(&total, X), f32_n(con(X), X));
+  if (STAMPS) { @fmovs(f32_n(&dbg, X), f32_n(&total, X)); }
+}
+
+task record_in() void {                               // r_post: the block's output, normalized, is added
+  stamp(2);
+  @fmacs(f32_n(&h, X), f32_n(&h, X), f32_n(&a, X), @bitcast(f32, rec[0]));
+  ended = true;
+  const to_lane = lane.on and @as(f32, b) == c32[NC];
+  if (to_lane) { @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = &h16, .extent = X }), f32_n(&h, X)); }          // (before block_end: after the last block that takes the next position's h)
+  block_end();
+  if (to_lane) {
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = X / 2, .output_queue = @get_output_queue(if (lane.on) lane_res.oq else 2) }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &h16), .extent = X / 2 }));
+  }
+}
+var h16: [if (lane.on) X else 2]f16 align(4) = @zeros([if (lane.on) X else 2]f16);
+
+fn block_end() void {                                 // the work is done and every send has been reported: nothing of this block comes later
+  if (!ended or !row_done or sums_busy or sums_held) { return; }
+  ended = false;
+  stamp(4 + b);
+  b += 1; at += CB;
+  if (b < (if (HEAD) NB + 1 else NB)) { start_block(); } else { finish(); }
+}
+
+// ---- hand-off ----
+const iq_ho = @get_input_queue(if (ho.recv) ho_res.iq else 2);
+const oq_ho = @get_output_queue(if (ho.send) ho_res.oq else 2);
+const t_ho_in = @get_local_task_id(if (ho.recv) ho_res.t_in else a_mc_res.start);
+const t_ho_out = @get_local_task_id(if (ho.send) ho_res.t_out else a_mc_res.start);
+const XH: u16 = if (TAG) X + 1 else X;                // words in and out
+var hout: [X + 1]f32 = @zeros([X + 1]f32);
+var out_busy: bool = false;
+var out_wait: bool = false;                           // a finished pass waits for hout
+fn receive_h() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &h), .extent = XH }), @get_dsd(fabin_dsd, .{ .extent = XH, .input_queue = iq_ho }),
+         .{ .async = true, .ut_id = @get_ut_id(if (ho.recv) ho_res.ut_in else 2), .activate = t_ho_in });
+}
+task h_in() void { begin(); }
+fn send_h() void {
+  out_busy = true;
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X + 1} -> hout[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X + 1} -> h[i] }));
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = XH, .output_queue = oq_ho }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &hout), .extent = XH }),
+         .{ .async = true, .ut_id = @get_ut_id(if (ho.send) ho_res.ut_out else 2), .activate = t_ho_out });
+}
+task h_out() void {
+  out_busy = false;
+  if (out_wait) { out_wait = false; finish(); }
+}
+
+fn finish() void {                                    // end of a pass
+  if (ho.send) {
+    if (out_busy) { out_wait = true; return; }
+    send_h();
+  }
+  rewind();
+  if (ho.recv) { receive_h(); } else if (TAG) { h[X] = @bitcast(f32, @bitcast(u32, h[X]) + 1); }
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+fn begin() void {
+  stamp(0);
+  if (TAG) {                                          // one word into an empty queue: it does not wait
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(tg_res.oq) }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &h[X]), .extent = 1 }));
+  }
+  start_block();
+}
+fn rewind() void { b = 0; at = 0; }
+
+const t_start = @get_local_task_id(a_mc_res.start);
+task start() void { begin(); }
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) { rewind(); if (ho.recv) { receive_h(); } }
+  armed = true;
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void {
+  if (LOOP) { sys_mod.unblock_cmd_stream(); return; }
+  if (!ho.recv) { @activate(t_start); }
+  if (rc.run()) { sys_mod.unblock_cmd_stream(); }
+}
+
+comptime {
+  @bind_local_task(start, t_start);
+  if (TAG) { @initialize_queue(@get_output_queue(tg_res.oq), .{ .color = @get_color(tg.c) }); }
+  if (lane.on) { @initialize_queue(@get_output_queue(lane_res.oq), .{ .color = @get_color(lane.c) }); }
+  if (ho.recv) { @bind_local_task(h_in, t_ho_in); @initialize_queue(iq_ho, .{ .color = @get_color(ho.c_in) }); }
+  if (ho.send) { @bind_local_task(h_out, t_ho_out); @initialize_queue(oq_ho, .{ .color = @get_color(ho.c_out) }); }
+  @bind_local_task(x_sent, @get_local_task_id(a_mc_res.done));
+  @bind_local_task(total_in, @get_local_task_id(b_rd_res.done));
+  @bind_local_task(partial_out, @get_local_task_id(n_rd_res.done));
+  @bind_local_task(record_in, @get_local_task_id(r_mc_res.done));
+  @export_symbol(h_ptr, "h");
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

@@ -1,0 +1,626 @@
+{
+ "passed": true,
+ "near": 0.5,
+ "total": {
+  "tokens": 9308,
+  "equal": 9297,
+  "near": 11,
+  "failures": 0
+ },
+ "runs": [
+  {
+   "name": "request0",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 112,
+   "tokens": 512,
+   "equal": 512,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request1",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 129,
+   "tokens": 512,
+   "equal": 512,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request2",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 305,
+   "tokens": 512,
+   "equal": 512,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request3",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 136,
+   "tokens": 512,
+   "equal": 511,
+   "near": 1,
+   "failures": 0,
+   "unequal": [
+    {
+     "index": 378,
+     "position": 514,
+     "wafer": 3537,
+     "golden": 327,
+     "rank": 2,
+     "gap": 0.0007,
+     "kind": "near"
+    }
+   ]
+  },
+  {
+   "name": "request4",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 744,
+   "tokens": 512,
+   "equal": 512,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request5",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 104,
+   "tokens": 512,
+   "equal": 510,
+   "near": 2,
+   "failures": 0,
+   "unequal": [
+    {
+     "index": 96,
+     "position": 200,
+     "wafer": 9998,
+     "golden": 13678,
+     "rank": 2,
+     "gap": 0.0119,
+     "kind": "near"
+    },
+    {
+     "index": 170,
+     "position": 274,
+     "wafer": 61231,
+     "golden": 220,
+     "rank": 2,
+     "gap": 0.0081,
+     "kind": "near"
+    }
+   ]
+  },
+  {
+   "name": "request6",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 2475,
+   "tokens": 50,
+   "equal": 50,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request8",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 74,
+   "tokens": 92,
+   "equal": 92,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request9",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 191,
+   "tokens": 180,
+   "equal": 180,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request10",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 397,
+   "tokens": 275,
+   "equal": 275,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request11",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 690,
+   "tokens": 201,
+   "equal": 201,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request12",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 908,
+   "tokens": 97,
+   "equal": 97,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request13",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 76,
+   "tokens": 382,
+   "equal": 381,
+   "near": 1,
+   "failures": 0,
+   "unequal": [
+    {
+     "index": 93,
+     "position": 169,
+     "wafer": 193904,
+     "golden": 598,
+     "rank": 2,
+     "gap": 0.0049,
+     "kind": "near"
+    }
+   ]
+  },
+  {
+   "name": "request14",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 475,
+   "tokens": 52,
+   "equal": 52,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request15",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 556,
+   "tokens": 609,
+   "equal": 608,
+   "near": 1,
+   "failures": 0,
+   "unequal": [
+    {
+     "index": 69,
+     "position": 625,
+     "wafer": 200007,
+     "golden": 9586,
+     "rank": 2,
+     "gap": 0.021,
+     "kind": "near"
+    }
+   ]
+  },
+  {
+   "name": "request16",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 1179,
+   "tokens": 101,
+   "equal": 100,
+   "near": 1,
+   "failures": 0,
+   "unequal": [
+    {
+     "index": 31,
+     "position": 1210,
+     "wafer": 24,
+     "golden": 328,
+     "rank": 2,
+     "gap": 0.0003,
+     "kind": "near"
+    }
+   ]
+  },
+  {
+   "name": "request20",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 47,
+   "tokens": 144,
+   "equal": 144,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request21",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 206,
+   "tokens": 113,
+   "equal": 112,
+   "near": 1,
+   "failures": 0,
+   "unequal": [
+    {
+     "index": 14,
+     "position": 220,
+     "wafer": 7767,
+     "golden": 3168,
+     "rank": 2,
+     "gap": 0.0228,
+     "kind": "near"
+    }
+   ]
+  },
+  {
+   "name": "request22",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 336,
+   "tokens": 55,
+   "equal": 55,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request23",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 411,
+   "tokens": 165,
+   "equal": 165,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request24",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 411,
+   "tokens": 165,
+   "equal": 165,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request25",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 567,
+   "tokens": 126,
+   "equal": 126,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request26",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 567,
+   "tokens": 126,
+   "equal": 126,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request27",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 565,
+   "tokens": 23,
+   "equal": 23,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request28",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 565,
+   "tokens": 23,
+   "equal": 23,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request29",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 597,
+   "tokens": 60,
+   "equal": 60,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request30",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 418,
+   "tokens": 96,
+   "equal": 96,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request31",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 547,
+   "tokens": 106,
+   "equal": 106,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request32",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 68,
+   "tokens": 338,
+   "equal": 338,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request33",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 64,
+   "tokens": 38,
+   "equal": 38,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request34",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 64,
+   "tokens": 38,
+   "equal": 38,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request35",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 74,
+   "tokens": 175,
+   "equal": 175,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request36",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 74,
+   "tokens": 898,
+   "equal": 898,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request37",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 102,
+   "tokens": 80,
+   "equal": 80,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request38",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 78,
+   "tokens": 82,
+   "equal": 82,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request39",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 98,
+   "tokens": 94,
+   "equal": 93,
+   "near": 1,
+   "failures": 0,
+   "unequal": [
+    {
+     "index": 61,
+     "position": 159,
+     "wafer": 26,
+     "golden": 310,
+     "rank": 2,
+     "gap": 0.01,
+     "kind": "near"
+    }
+   ]
+  },
+  {
+   "name": "request40",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 98,
+   "tokens": 94,
+   "equal": 93,
+   "near": 1,
+   "failures": 0,
+   "unequal": [
+    {
+     "index": 61,
+     "position": 159,
+     "wafer": 26,
+     "golden": 310,
+     "rank": 2,
+     "gap": 0.01,
+     "kind": "near"
+    }
+   ]
+  },
+  {
+   "name": "request41",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 78,
+   "tokens": 424,
+   "equal": 424,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request45",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 78,
+   "tokens": 36,
+   "equal": 36,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  },
+  {
+   "name": "request46",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 73,
+   "tokens": 340,
+   "equal": 339,
+   "near": 1,
+   "failures": 0,
+   "unequal": [
+    {
+     "index": 49,
+     "position": 122,
+     "wafer": 28858,
+     "golden": 16044,
+     "rank": 2,
+     "gap": 0.0052,
+     "kind": "near"
+    }
+   ]
+  },
+  {
+   "name": "request47",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 73,
+   "tokens": 328,
+   "equal": 327,
+   "near": 1,
+   "failures": 0,
+   "unequal": [
+    {
+     "index": 78,
+     "position": 151,
+     "wafer": 6541,
+     "golden": 1154,
+     "rank": 2,
+     "gap": 0.0224,
+     "kind": "near"
+    }
+   ]
+  },
+  {
+   "name": "request48",
+   "runs": [
+    "guesses served"
+   ],
+   "prompt": 396,
+   "tokens": 30,
+   "equal": 30,
+   "near": 0,
+   "failures": 0,
+   "unequal": []
+  }
+ ],
+ "source": "../runs/serve-hw-001/accept/runs.json"
+}

@@ -1,0 +1,307 @@
+{
+ "what": "GPT-OSS-120B alone or with the GPUs' own speculation",
+ "vllm": "0.19.0",
+ "host": "node-1",
+ "job": "62639701",
+ "gpu": "NVIDIA A100-SXM4-40GB",
+ "gpus": 4,
+ "method": "eagle3",
+ "k": 3,
+ "head": "gpt-oss-120b-eagle3-v3",
+ "categories": {
+  "coding": {
+   "prompts": 20,
+   "tokens": 19556,
+   "equal_prefix": 0.034,
+   "spec_decode_num_drafts": 7088,
+   "spec_decode_num_draft_tokens": 21264,
+   "spec_decode_num_accepted_tokens": 12469,
+   "tokens_per_pass_with_drafts": 2.759
+  },
+  "humanities": {
+   "prompts": 4,
+   "tokens": 4096,
+   "equal_prefix": 0.03,
+   "spec_decode_num_drafts": 1827,
+   "spec_decode_num_draft_tokens": 5481,
+   "spec_decode_num_accepted_tokens": 2271,
+   "tokens_per_pass_with_drafts": 2.243
+  },
+  "math": {
+   "prompts": 9,
+   "tokens": 2337,
+   "equal_prefix": 0.254,
+   "spec_decode_num_drafts": 710,
+   "spec_decode_num_draft_tokens": 2130,
+   "spec_decode_num_accepted_tokens": 1634,
+   "tokens_per_pass_with_drafts": 3.301
+  },
+  "multilingual": {
+   "prompts": 20,
+   "tokens": 13183,
+   "equal_prefix": 0.143,
+   "spec_decode_num_drafts": 4509,
+   "spec_decode_num_draft_tokens": 13527,
+   "spec_decode_num_accepted_tokens": 8685,
+   "tokens_per_pass_with_drafts": 2.926
+  },
+  "qa": {
+   "prompts": 20,
+   "tokens": 17568,
+   "equal_prefix": 0.079,
+   "spec_decode_num_drafts": 7234,
+   "spec_decode_num_draft_tokens": 21702,
+   "spec_decode_num_accepted_tokens": 10340,
+   "tokens_per_pass_with_drafts": 2.429
+  },
+  "rag": {
+   "prompts": 20,
+   "tokens": 12350,
+   "equal_prefix": 0.123,
+   "spec_decode_num_drafts": 5222,
+   "spec_decode_num_draft_tokens": 15666,
+   "spec_decode_num_accepted_tokens": 7144,
+   "tokens_per_pass_with_drafts": 2.368
+  },
+  "reasoning": {
+   "prompts": 2,
+   "tokens": 564,
+   "equal_prefix": 0.161,
+   "spec_decode_num_drafts": 216,
+   "spec_decode_num_draft_tokens": 648,
+   "spec_decode_num_accepted_tokens": 346,
+   "tokens_per_pass_with_drafts": 2.602
+  },
+  "roleplay": {
+   "prompts": 5,
+   "tokens": 4335,
+   "equal_prefix": 0.073,
+   "spec_decode_num_drafts": 1886,
+   "spec_decode_num_draft_tokens": 5658,
+   "spec_decode_num_accepted_tokens": 2449,
+   "tokens_per_pass_with_drafts": 2.299
+  },
+  "stem": {
+   "prompts": 3,
+   "tokens": 3072,
+   "equal_prefix": 0.018,
+   "spec_decode_num_drafts": 1263,
+   "spec_decode_num_draft_tokens": 3789,
+   "spec_decode_num_accepted_tokens": 1810,
+   "tokens_per_pass_with_drafts": 2.433
+  },
+  "writing": {
+   "prompts": 20,
+   "tokens": 20105,
+   "equal_prefix": 0.056,
+   "spec_decode_num_drafts": 9111,
+   "spec_decode_num_draft_tokens": 27333,
+   "spec_decode_num_accepted_tokens": 10996,
+   "tokens_per_pass_with_drafts": 2.207
+  }
+ },
+ "single": [
+  {
+   "id": "0daf539b787c4dccbb547330a8b4c3d7",
+   "category": "coding",
+   "prompt": 108,
+   "tokens": 400,
+   "ms_per_token": 3.03,
+   "spec_decode_num_drafts": 164,
+   "spec_decode_num_draft_tokens": 492,
+   "spec_decode_num_accepted_tokens": 235
+  },
+  {
+   "id": "154d2a4f6556463793035c90e4250561",
+   "category": "coding",
+   "prompt": 341,
+   "tokens": 400,
+   "ms_per_token": 2.934,
+   "spec_decode_num_drafts": 154,
+   "spec_decode_num_draft_tokens": 462,
+   "spec_decode_num_accepted_tokens": 245
+  },
+  {
+   "id": "7df494fd138345ff93caadc693a0b1b0",
+   "category": "coding",
+   "prompt": 176,
+   "tokens": 400,
+   "ms_per_token": 2.841,
+   "spec_decode_num_drafts": 152,
+   "spec_decode_num_draft_tokens": 456,
+   "spec_decode_num_accepted_tokens": 247
+  },
+  {
+   "id": "f2bf4c564d0d42a39241e98a4e6c493f",
+   "category": "coding",
+   "prompt": 222,
+   "tokens": 400,
+   "ms_per_token": 3.158,
+   "spec_decode_num_drafts": 168,
+   "spec_decode_num_draft_tokens": 504,
+   "spec_decode_num_accepted_tokens": 234
+  },
+  {
+   "id": "cb90814119944cefa1529113e8ab86fc",
+   "category": "math",
+   "prompt": 113,
+   "tokens": 244,
+   "ms_per_token": 2.058,
+   "spec_decode_num_drafts": 68,
+   "spec_decode_num_draft_tokens": 204,
+   "spec_decode_num_accepted_tokens": 176
+  },
+  {
+   "id": "bd5b0d9763bd449c9be2d7aaebbc8237",
+   "category": "math",
+   "prompt": 106,
+   "tokens": 169,
+   "ms_per_token": 2.221,
+   "spec_decode_num_drafts": 51,
+   "spec_decode_num_draft_tokens": 153,
+   "spec_decode_num_accepted_tokens": 119
+  },
+  {
+   "id": "a2d03fa1de0d493aaf7a5300d20ac74b",
+   "category": "qa",
+   "prompt": 78,
+   "tokens": 380,
+   "ms_per_token": 2.972,
+   "spec_decode_num_drafts": 154,
+   "spec_decode_num_draft_tokens": 462,
+   "spec_decode_num_accepted_tokens": 227
+  },
+  {
+   "id": "6f3dbc8404d9411ea298dd8fb7c34d5d",
+   "category": "qa",
+   "prompt": 81,
+   "tokens": 129,
+   "ms_per_token": 2.923,
+   "spec_decode_num_drafts": 52,
+   "spec_decode_num_draft_tokens": 156,
+   "spec_decode_num_accepted_tokens": 79
+  },
+  {
+   "id": "5a555855c1214f5c9eac0d56568acb52",
+   "category": "qa",
+   "prompt": 75,
+   "tokens": 400,
+   "ms_per_token": 3.139,
+   "spec_decode_num_drafts": 171,
+   "spec_decode_num_draft_tokens": 513,
+   "spec_decode_num_accepted_tokens": 229
+  },
+  {
+   "id": "16c110a393f5465285afcaf0bba7a133",
+   "category": "rag",
+   "prompt": 725,
+   "tokens": 166,
+   "ms_per_token": 2.523,
+   "spec_decode_num_drafts": 53,
+   "spec_decode_num_draft_tokens": 159,
+   "spec_decode_num_accepted_tokens": 113
+  },
+  {
+   "id": "abfc39f4c4fb448286ee4da9ab90bd43",
+   "category": "rag",
+   "prompt": 683,
+   "tokens": 400,
+   "ms_per_token": 3.226,
+   "spec_decode_num_drafts": 164,
+   "spec_decode_num_draft_tokens": 492,
+   "spec_decode_num_accepted_tokens": 236
+  },
+  {
+   "id": "ddc4b91449a847c2bb855a38dc2a1433",
+   "category": "rag",
+   "prompt": 672,
+   "tokens": 400,
+   "ms_per_token": 3.561,
+   "spec_decode_num_drafts": 180,
+   "spec_decode_num_draft_tokens": 540,
+   "spec_decode_num_accepted_tokens": 219
+  },
+  {
+   "id": "74cd8d6deab5419cbda3d5cadba49763",
+   "category": "rag",
+   "prompt": 732,
+   "tokens": 400,
+   "ms_per_token": 3.399,
+   "spec_decode_num_drafts": 172,
+   "spec_decode_num_draft_tokens": 516,
+   "spec_decode_num_accepted_tokens": 230
+  },
+  {
+   "id": "bec8b7f8659648118561e17008cc59cf",
+   "category": "writing",
+   "prompt": 1580,
+   "tokens": 400,
+   "ms_per_token": 3.248,
+   "spec_decode_num_drafts": 150,
+   "spec_decode_num_draft_tokens": 450,
+   "spec_decode_num_accepted_tokens": 249
+  },
+  {
+   "id": "492bd5d1dc5f4d038c4ec2c56ce8fb3b",
+   "category": "writing",
+   "prompt": 109,
+   "tokens": 400,
+   "ms_per_token": 3.191,
+   "spec_decode_num_drafts": 173,
+   "spec_decode_num_draft_tokens": 519,
+   "spec_decode_num_accepted_tokens": 226
+  },
+  {
+   "id": "fd260fd4dbf6467c9c255c73dde29eee",
+   "category": "writing",
+   "prompt": 942,
+   "tokens": 400,
+   "ms_per_token": 3.215,
+   "spec_decode_num_drafts": 158,
+   "spec_decode_num_draft_tokens": 474,
+   "spec_decode_num_accepted_tokens": 242
+  },
+  {
+   "id": "6ce4d69d8a8843e99d85c4760afb457c",
+   "category": "writing",
+   "prompt": 205,
+   "tokens": 400,
+   "ms_per_token": 3.483,
+   "spec_decode_num_drafts": 187,
+   "spec_decode_num_draft_tokens": 561,
+   "spec_decode_num_accepted_tokens": 212
+  },
+  {
+   "id": "2ca502cd6c2c40a8ab11e6b876fa2c7a",
+   "category": "multilingual",
+   "prompt": 150,
+   "tokens": 377,
+   "ms_per_token": 2.446,
+   "spec_decode_num_drafts": 125,
+   "spec_decode_num_draft_tokens": 375,
+   "spec_decode_num_accepted_tokens": 252
+  },
+  {
+   "id": "ecbcfa084ae14b33aade81eca89af6d4",
+   "category": "multilingual",
+   "prompt": 122,
+   "tokens": 400,
+   "ms_per_token": 2.869,
+   "spec_decode_num_drafts": 155,
+   "spec_decode_num_draft_tokens": 465,
+   "spec_decode_num_accepted_tokens": 245
+  },
+  {
+   "id": "a90fbb3335cf4925966b80c25edcbe3c",
+   "category": "multilingual",
+   "prompt": 108,
+   "tokens": 400,
+   "ms_per_token": 2.44,
+   "spec_decode_num_drafts": 131,
+   "spec_decode_num_draft_tokens": 393,
+   "spec_decode_num_accepted_tokens": 270
+  }
+ ],
+ "single_ms_per_token_mean": 2.944,
+ "single_ms_per_token_median": 3.001
+}

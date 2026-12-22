@@ -1,0 +1,49 @@
+// froot.csl: role of the band PE of a KV head's softmax column in a full-attention layer (docs/design.md section 6). Module of csl/band.csl.
+// The slices' sums of squares (8 query heads and k over all 512 dims) come along the band row; [tag, fq[8], fk] goes up the softmax column, fq = factor w_q w_k log2(e). Nothing comes back:
+// the pool's first row divides by the sums of the weights itself. The mid PE of this column gets zeros.
+param send_up; param finished;
+param p;                             // the generator's parameters:
+const CEXP = p.CEXP;
+const EPS = p.EPS;
+const n_rd = p.n_rd; const n_rd_res = p.n_rd_res;
+const c = p.c;                             // colors: .q
+const res = p.res;
+const nrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = n_rd, .res = n_rd_res });
+const fm = @import_module("fmath.csl");
+const NV: u16 = 9;
+
+var n9: [NV]f32 align(8) = @zeros([NV]f32);
+var fac = @zeros([1 + NV]u32);
+var zero = @zeros([32]u32);
+var w: f32 = 0.0;
+var tag: u32 = 0;
+var have_tag: bool = false;
+var have_n: bool = false;
+const t_q = @get_local_task_id(res.t_q);
+
+fn arm() void { have_tag = false; have_n = false; nrd.start(&n9); }
+fn go(inp: [*]u32, wqk: f32) void {
+  tag = inp[0]; w = wqk;
+  have_tag = true;
+  send_up(&zero, 32);
+  factors();
+}
+task norms_in() void { have_n = true; factors(); }
+fn factors() void {
+  if (!have_tag or !have_n) { return; }
+  fac[0] = tag;
+  for (@range(u16, NV)) |i| {
+    const a = n9[i] * 0.001953125;                   // the mean square over 512 dims
+    const r = fm.rsqrt(a + EPS);
+    if (i < 8) { const f = r * w; fac[1 + i] = @bitcast(u32, f * CEXP); } else { fac[1 + i] = @bitcast(u32, r); }
+  }
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 1 + NV, .output_queue = @get_output_queue(res.oq_q) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1 + NV} -> fac[i] }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_q), .activate = t_q });
+}
+task q_sent() void { finished(); }
+fn after(pos: u32) void {}
+comptime {
+  @bind_local_task(norms_in, @get_local_task_id(n_rd_res.done));
+  @bind_local_task(q_sent, t_q);
+  @initialize_queue(@get_output_queue(res.oq_q), .{ .color = @get_color(c.q) });
+}

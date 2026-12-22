@@ -1,0 +1,4 @@
+{"what": "states moved from Perlmutter (login node) through a Mac to the CS-3's user node, vdd relay, 4 December 2026; wall clock of the whole command, hashes checked at the end",
+ "rows": [{"prompt": "chat_lisbon", "state_bytes": 4129104, "streams": 1, "seconds": 3.62},
+          {"prompt": "long_8000", "state_bytes": 199736572, "streams": 4, "seconds": 37.35},
+          {"prompt": "long_32000", "state_bytes": 789656572, "streams": 4, "seconds": 134.68}]}

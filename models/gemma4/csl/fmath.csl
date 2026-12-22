@@ -1,0 +1,22 @@
+// fmath.csl: scalar f32 functions without library calls. Both start from a bit trick and take 4 Newton steps, every operation rounded; ref/region_engine.py has the twins. About 30 cycles each
+// (a division of two f32 numbers is a library call of about 250).
+noinline fn rsqrt(x: f32) f32 {                      // 1 / sqrt(x)
+  var y = @bitcast(f32, @as(u32, 0x5F3759DF) - (@bitcast(u32, x) >> 1));
+  const half = x * 0.5;
+  for (@range(u16, 4)) |_| {
+    const yy = y * y;
+    const hyy = half * yy;
+    const c = 1.5 - hyy;
+    y = y * c;
+  }
+  return y;
+}
+noinline fn inverse(x: f32) f32 {                    // 1 / x, 2^-100 < x < 2^120; 1.2e-7 relative
+  var y = @bitcast(f32, @as(u32, 0x7EF311C7) - @bitcast(u32, x));
+  for (@range(u16, 4)) |_| {
+    const a = x * y;
+    const b = 2.0 - a;
+    y = y * b;
+  }
+  return y;
+}

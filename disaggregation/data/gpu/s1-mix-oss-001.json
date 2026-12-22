@@ -1,0 +1,162 @@
+{
+ "what": "a GPU server for several long conversations, vLLM stepped by hand",
+ "vllm": "0.19.0",
+ "torch": "2.10.0+cu129",
+ "host": "node-1",
+ "job": "62608825",
+ "gpu": "NVIDIA A100-SXM4-40GB",
+ "gpus": 1,
+ "memory_bytes": 42404806656,
+ "model": "gpt-oss-20b",
+ "start_s": 68.8,
+ "prefix_cache": true,
+ "max_batched_tokens": 4096,
+ "write": [],
+ "read": [],
+ "mix": [
+  {
+   "context": 4096,
+   "conversations": 1,
+   "read": 16384,
+   "seconds": 2.0842,
+   "steps": 7,
+   "ms_per_step": 297.74
+  },
+  {
+   "context": 4096,
+   "conversations": 1,
+   "read": 65536,
+   "seconds": 13.9349,
+   "steps": 20,
+   "ms_per_step": 696.75
+  },
+  {
+   "context": 4096,
+   "conversations": 4,
+   "read": 16384,
+   "seconds": 1.4541,
+   "steps": 7,
+   "ms_per_step": 207.73
+  },
+  {
+   "context": 4096,
+   "conversations": 4,
+   "read": 65536,
+   "seconds": 13.9282,
+   "steps": 19,
+   "ms_per_step": 733.06
+  },
+  {
+   "context": 4096,
+   "conversations": 8,
+   "read": 16384,
+   "seconds": 1.462,
+   "steps": 7,
+   "ms_per_step": 208.86
+  },
+  {
+   "context": 4096,
+   "conversations": 8,
+   "read": 65536,
+   "seconds": 13.9389,
+   "steps": 19,
+   "ms_per_step": 733.63
+  },
+  {
+   "context": 32768,
+   "conversations": 1,
+   "read": 16384,
+   "seconds": 1.4846,
+   "steps": 7,
+   "ms_per_step": 212.08
+  },
+  {
+   "context": 32768,
+   "conversations": 1,
+   "read": 65536,
+   "seconds": 13.9564,
+   "steps": 19,
+   "ms_per_step": 734.55
+  },
+  {
+   "context": 32768,
+   "conversations": 4,
+   "read": 16384,
+   "seconds": 1.4957,
+   "steps": 7,
+   "ms_per_step": 213.67
+  },
+  {
+   "context": 32768,
+   "conversations": 4,
+   "read": 65536,
+   "seconds": 13.9595,
+   "steps": 19,
+   "ms_per_step": 734.71
+  },
+  {
+   "context": 32768,
+   "conversations": 8,
+   "read": 16384,
+   "seconds": 1.51,
+   "steps": 7,
+   "ms_per_step": 215.71
+  },
+  {
+   "context": 32768,
+   "conversations": 8,
+   "read": 65536,
+   "seconds": 13.9981,
+   "steps": 19,
+   "ms_per_step": 736.74
+  },
+  {
+   "context": 65536,
+   "conversations": 1,
+   "read": 16384,
+   "seconds": 1.5678,
+   "steps": 7,
+   "ms_per_step": 223.97
+  },
+  {
+   "context": 65536,
+   "conversations": 1,
+   "read": 65536,
+   "seconds": 14.0233,
+   "steps": 19,
+   "ms_per_step": 738.07
+  },
+  {
+   "context": 65536,
+   "conversations": 4,
+   "read": 16384,
+   "seconds": 1.5932,
+   "steps": 7,
+   "ms_per_step": 227.59
+  },
+  {
+   "context": 65536,
+   "conversations": 4,
+   "read": 65536,
+   "seconds": 14.0752,
+   "steps": 19,
+   "ms_per_step": 740.8
+  },
+  {
+   "context": 65536,
+   "conversations": 8,
+   "read": 16384,
+   "seconds": 1.6212,
+   "steps": 7,
+   "ms_per_step": 231.6
+  },
+  {
+   "context": 65536,
+   "conversations": 8,
+   "read": 65536,
+   "seconds": 14.1482,
+   "steps": 19,
+   "ms_per_step": 744.64
+  }
+ ]
+}

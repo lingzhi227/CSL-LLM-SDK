@@ -1,0 +1,11 @@
+{
+  "name": "Qwen4-35B-A3B with its drafting layer",
+  "build": "sh models/qwen4/tools/build.sh",
+  "layout": "hw/qwen4/layout.csl",
+  "flags": "--arch=wse3 --fabric-dims=762,1172 --fabric-offsets=4,1 --memcpy --channels=16",
+  "compile_mem_gb": 96,
+  "compile_hours": 0.25,
+  "key": "dfa573d8faacf9bca94b44a9721c48a2",
+  "content": "38ebfe491bd1431bfcc3f30132794529c691c3bed9f81c5ea371b36e09df53eb",
+  "measured": "wafer-hw-019 (compiled in wafer-hw-018)"
+}

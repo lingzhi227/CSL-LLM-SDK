@@ -1,0 +1,69 @@
+// sink.csl: test only (gen/qsa.py --front feed): row 1, takes what comes up a trunk. Host symbols vout (f32) [128]: the
+// last step's n words (n = 0: nothing comes); stats (u32) [time of the last arrival | hash of all words of all steps
+// since f_init(1): h = (h xor word) 16777619 | time of f_run]. f_run() ends when vin[6] steps have come.
+param memcpy_params;
+param n: u16;
+param colour: u16;
+param W: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const L: u16 = if (n > 0) n else 1;
+const t_in = @get_local_task_id(8);
+const iq = @get_input_queue(2);
+var vin = @zeros([8]u32);
+var vin_ptr: [*]u32 = &vin;
+var vout = @zeros([128]f32);
+var vout_ptr: [*]f32 = &vout;
+var stats = @zeros([8]u32);
+var stats_ptr: [*]u32 = &stats;
+var tw = @zeros([2]u32);
+fn arm() void {
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{L} -> vout[i] }),
+      @get_dsd(fabin_dsd, .{ .extent = L, .input_queue = iq }),
+      .{ .async = true, .ut_id = @get_ut_id(2), .activate = t_in });
+}
+
+var armed: bool = false; var left: i32 = 0;          // steps asked for minus steps come (they may come first)
+task got() void {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &tw)); stats[0] = tw[0];
+  var h = stats[1];
+  for (@range(u16, L)) |i| { h = (h ^ @bitcast(u32, vout[i])) * 16777619; }
+  stats[1] = h;
+  arm(); left -= 1;
+  if (left == 0) { sys_mod.unblock_cmd_stream(); }
+}
+
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  stats[1] = 2166136261;
+  if (n > 0 and !armed) {
+    armed = true;
+    arm();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &tw));
+  stats[2] = tw[0];
+  if (n == 0) {
+    sys_mod.unblock_cmd_stream();
+    return;
+  }
+  left += @as(i32, vin[6]);
+  if (left == 0) {
+    sys_mod.unblock_cmd_stream();
+  }
+}
+
+comptime {
+  @bind_local_task(got, t_in);
+  if (n > 0) {
+    @initialize_queue(iq, .{ .color = @get_color(colour) });
+  }
+  @export_symbol(vin_ptr, "vin");
+  @export_symbol(vout_ptr, "vout");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

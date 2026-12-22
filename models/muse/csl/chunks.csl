@@ -1,0 +1,6 @@
+// chunks.csl — how the n slots a page works on are cut into chunks (csl/cache.csl, csl/softmax.csl; ref/pool_engine.py chunk_len).
+// The cache PEs send the scores chunk by chunk and go on computing while the softmax PE turns the earlier ones into weights, so its work overlaps theirs.
+const CM: u16 = 16;                                  // longest chunk
+const ONE: u16 = 6;                                  // up to so many slots one chunk is fastest, then two, then chunks of CM
+fn len(n: u16) u16 { return if (n <= ONE) n else if (n <= 2 * CM) (n + 1) >> 1 else CM; }
+fn count(n: u16) u16 { return if (n == 0) 0 else if (n <= ONE) 1 else if (n <= 2 * CM) 2 else (n + CM - 1) >> 4; }

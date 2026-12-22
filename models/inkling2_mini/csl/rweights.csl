@@ -1,0 +1,107 @@
+// rweights.csl: scores of a page -> softmax weights, one query head h at a time, S slots j. No fabric, no tasks. Module of csl/rsoftmax.csl; tests/micro/rweights_pe.csl runs it on one PE.
+//
+//   factors(): F[h][j] = fk[j] fq[h], fv[j]                         once per step
+//   join(h):   west, east: [scores T[j] | bias B[j]] of the two arms of the page's line.   y = (T_west + T_east) F[h] + (B_west + B_east): the scores times log2 e;  west and east are free again
+//   make(h):   y = max(y, YMIN): hidden slots have a y far below YMIN
+//              e = 2^y: 2^n (n = y rounded to even) times a degree-3 polynomial of the rest (1.0e-4 relative at the edges, 7.5e-5 typical)
+//              l[h] = sum over j of e, by halving;  2^k <= l[h] < 2^(k + 1)
+//              packet[h] = [g | w[j]]:  w = (e fv[j]) 2^(PS - k) as f16,  g = 2^(k - PS): the cache PEs multiply their sums with it
+// The numeric window. No maximum is exchanged between the pages: |q . k| / sqrt(128) <= 45.3 tau (both are clipped) and |bias| is a few units, so |y| <= 66 tau + a few, 100 at the most for every tau that the context allows.
+// l <= 2^111 with all 1,088 slots and the sink, >= 2^-100: f32 (normal from 2^-126 to 2^128) holds both ends without a bias, and fmath.inverse takes 2^-100 .. 2^120. YMIN = -110: beside the smallest
+// sum of visible slots the hidden ones are 2^-10. The factors 2^(PS - k), 2^(k - PS) are multiplied, not added to exponents: a product that leaves the range at the lower end becomes zero, not a large number.
+// PS = 5: w <= 2 x 1000 x 2^5 < 65504 for every possible factor fv = 1 / sqrt(mean v^2 + 1e-6); a weight of p = 2^-18 still has its 11 bits when fv = 1.
+// Descriptors are in registers (loaded before the program starts or in init()) or constants (arrays by name, not by pointer): an operation starts in 1 to 5 cycles. Two f32 operands of one instruction lie 4 words
+// apart (mod 8): one product per cycle instead of one in two.
+// (Never an explicit destination register with a descriptor as the first source: the compiler loads that one into the source register of the same number, over what was kept there. And never a kept register in an
+// asynchronous operation: it works once, then it stands at the end of its vector.)
+param S: u16;
+
+const S_I: i16 = @as(i16, S);
+const YMIN: f32 = -110.0;
+const PS: u16 = 5;
+const WH: u16 = 1 + (S + 1) / 2;                     // words of a query head's packet
+var west: [2 * S]f32 align(16) = @zeros([2 * S]f32);
+var east: [2 * S + 2]f32 align(16) = @zeros([2 * S + 2]f32);          // from [2] on
+var e: [S]f32 align(16) = @zeros([S]f32);
+var y: [2 + S]f32 align(16) = @zeros([2 + S]f32);    // from [2] on
+var fv: [2 + S]f32 align(16) = @zeros([2 + S]f32);   // from [2] on
+var F: [1 + 3 * S]f32 align(16) = @zeros([1 + 3 * S]f32);      // from [1] on: never at the same offset (mod 8 words) as the scores
+var f: [S]f32 align(16) = @zeros([S]f32);            // the sums by halving
+var n16: [S]i16 align(16) = @zeros([S]i16);
+var l: [3]f32 align(8) = @zeros([3]f32);
+var m = @zeros([1]f32);                              // 2^(PS - k)
+var packet: [3 * WH]u32 align(8) = @zeros([3 * WH]u32);
+
+const ye = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{S} -> y[2 + i] });
+const ee = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{S} -> e[i] });
+const ne = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{S} -> n16[i] });
+const fe = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{S} -> fv[2 + i] });
+const west_v = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * S} -> west[i] }); const east_v = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * S} -> east[2 + i] });
+const y_d = @get_dsr(dsr_dest, 2); const y_0 = @get_dsr(dsr_src0, 2); const y_1 = @get_dsr(dsr_src1, 2);
+const e_d = @get_dsr(dsr_dest, 4); const e_0 = @get_dsr(dsr_src0, 4); const e_1 = @get_dsr(dsr_src1, 4);
+const n_d = @get_dsr(dsr_dest, 6); const n_0 = @get_dsr(dsr_src0, 6); const n_1 = @get_dsr(dsr_src1, 6);
+const h_d = @get_dsr(dsr_dest, 8); const h_0 = @get_dsr(dsr_src0, 8);          // the exponents' halves of e
+const v_1 = @get_dsr(dsr_src1, 8);
+const p_d = .{ @get_dsr(dsr_dest, 10), @get_dsr(dsr_dest, 12), @get_dsr(dsr_dest, 14) };                       // the weights' place in a head's packet
+comptime {
+  const keep = .{ .save_address = false };
+  @load_to_dsr(y_d, ye, keep); @load_to_dsr(y_0, ye, keep); @load_to_dsr(y_1, ye, keep);
+  @load_to_dsr(e_d, ee, keep); @load_to_dsr(e_0, ee, keep); @load_to_dsr(e_1, ee, keep);
+  @load_to_dsr(n_d, ne, keep); @load_to_dsr(n_0, ne, keep); @load_to_dsr(n_1, ne, keep);
+  @load_to_dsr(v_1, fe, keep);
+}
+fn init() void {
+  const hi = @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &e), .extent = S, .stride = 2 }), 1, u16);
+  @load_to_dsr(h_d, hi, .{ .save_address = false }); @load_to_dsr(h_0, hi, .{ .save_address = false });
+  place(0); place(1); place(2);
+}
+fn place(comptime h: u16) void { @load_to_dsr(p_d[h], @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &packet[h * WH + 1]), .extent = S }), .{ .save_address = false }); }
+
+fn factors(fq: [*]f32, fk: [*]f32, fvs: [*]f32) void {
+  const k = @get_dsd(mem1d_dsd, .{ .base_address = fk, .extent = S });
+  @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |j|{S} -> F[1 + j] }), k, fq[0]);
+  @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |j|{S} -> F[1 + S_I + j] }), k, fq[1]);
+  @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |j|{S} -> F[1 + 2 * S_I + j] }), k, fq[2]);
+  @fmovs(fe, @get_dsd(mem1d_dsd, .{ .base_address = fvs, .extent = S }));
+}
+fn join(comptime h: i16) void {
+  @fadds(west_v, west_v, east_v);
+  @fmuls(ye, @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{S} -> F[1 + S_I * h + j] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{S} -> west[j] }));
+  @fadds(ye, ye, @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{S} -> west[S_I + j] }));
+}
+
+fn fold(comptime n: u16) void {                      // f[0 .. n / 2) += f[n - n / 2 .. n), until one is left
+  if (n > 1) {
+    const k = n / 2; const at = @as(i16, n - k);
+    const lo = @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{k} -> f[j] });
+    @fadds(lo, lo, @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{k} -> f[at + j] }));
+    fold(n - k);
+  }
+}
+fn exponentials() void {
+  @fmaxs(y_d, y_0, YMIN);
+  @fs2xp16(n_d, y_1);
+  @xp162fs(e_d, n_1);
+  @fsubs(y_d, y_0, e_1);                             // |y| <= 1/2 from here on
+  @fmuls(e_d, 0.0551716610789299, y_1);
+  @fadds(e_d, e_0, 0.2426111251115799); @fmuls(e_d, e_0, y_1);
+  @fadds(e_d, e_0, 0.6932609677314758); @fmuls(e_d, e_0, y_1);
+  @fadds(e_d, e_0, 0.9999280571937561);
+  @sll16(n_d, n_0, @as(u16, 7));
+  @add16(h_d, h_0, n_1);
+  const k = S / 2; const up = @as(i16, S - k);
+  @fadds(@get_dsd(mem1d_dsd, .{ .tensor_access = |j|{k} -> f[j] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{k} -> e[j] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{k} -> e[up + j] }));
+  if (S % 2 == 1) { f[k] = e[k]; }
+  fold(S - k);
+  @fmuls(y_d, e_0, v_1);
+}
+fn make(comptime h: u16) void {
+  exponentials();
+  l[h] = f[0];
+  const g = @ptrcast([*]u16, &packet); const mh = @ptrcast([*]u16, &m); const lh = @ptrcast([*]u16, &l);
+  const x = lh[2 * h + 1] & 0x7F80;                  // (k + 127) << 7
+  g[2 * h * WH + 1] = x - (PS << 7);
+  mh[1] = ((254 + PS) << 7) - x;
+  @fmuls(y_d, y_0, m[0]);
+  @fs2h(p_d[h], y_1);
+}

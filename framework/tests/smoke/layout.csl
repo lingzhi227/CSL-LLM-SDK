@@ -1,0 +1,7 @@
+// The program of framework/tests/smoke/run.py: 8 x 8 PEs, each adds a number that the host gives it to 16 words.
+const memcpy = @import_module("<memcpy/get_params>", .{ .width = 8, .height = 8 });
+layout {
+  @set_rectangle(8, 8);
+  for (@range(u16, 8)) |x| { for (@range(u16, 8)) |y| { @set_tile_code(x, y, "pe.csl", .{ .memcpy_params = memcpy.get_params(x) }); } }
+  @export_name("a", [*]u32, true); @export_name("f_add", fn(i16)void);
+}

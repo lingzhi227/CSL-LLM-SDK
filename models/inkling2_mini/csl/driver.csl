@@ -1,0 +1,240 @@
+// driver.csl: the token loop (docs/vocab.md). One PE, in the vocabulary strip's special row, in the lookup column.
+//
+// It sends [token | tag] to the table PEs; the token's embedding goes into the first region, the tag travels with it. A result [logit, token, runner-up's logit] comes back from the two halves of the pick column, one per
+// position that wants one, in order. The host writes the prompt and ctl, launches f_run, which returns at once, polls cnt and reads log: it is not in the loop.
+//
+// Positions go in as waves of 1 to 8; the tag: bits 0 - 19 position, 22 - 25 positions of the wave less one, 26 no result wanted.
+// Turn: the prompt but its last token, in waves of WP, without results. Then waves [known token | guesses]: the result of the known token is the text's next token. If it is the first guess, the second result counts too,
+//   and so on. At the first difference the results that the wave still owes (`stale`) are ignored when they come, and the next wave, from the right token on and at its position, goes out at once.
+//   The regions need no other word: what was written for a position is written again. The output does not depend on guesses.
+// Guesses come from the conversation itself (csl/lookup.csl): what followed the last tokens the last time they occurred. If less than wanted is known behind that place, the text between it and the end is taken to repeat.
+//   Their number: 1 at first and after a wrong one, twice as many after a wave that was right to its end, at most GM and never more than the turn can use.
+// The turn ends at a stop token, after max_new tokens, or with the next token when the host sets ctl[0]. The last token is not fed: the next turn's prompt starts with it. max_new = 0: the prompt goes in whole, without a
+//   result, and the turn is over when it has left (a prompt longer than the buffer goes in as several turns).
+// The host gives every turn its position and the two tokens before it, so to go back is only to say so.
+//
+// Host symbols: prompt (u32);  ctl (u32): [halt, tokens of the prompt, max_new, position, token before it, the one before that, WP, GM, 4 stop tokens];
+//   cnt (u32): [results that came, tokens generated, done, TSC at the turn's start, waves, guesses fed, guesses right, position of the next turn, TSC at its end];  log (u32): per generated token [token, logit, runner-up's logit, TSC], a ring of LMAX.
+//   The log's entry is written before cnt[1], cnt[2] after everything else: when the host sees `done` it reads cnt again.
+param memcpy_params;
+param PMAX: u16;                     // prompt buffer
+param LMAX: u16;                     // token log, a power of two
+param c;                             // .id .n .s .ask
+param a_rd; param a_rd_res;          // the lookup PEs' answers: root
+param res;                           // .oq_id .ut_id .t_id, .iq_n .ut_n .t_n, .iq_s .ut_s .t_s, .oq_ask, .t_go
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const ard = @import_module("../../../framework/csl/lib/reduce_op.csl", .{ .cfg = a_rd, .res = a_rd_res });
+
+const G: u16 = 7;                                    // guesses of a wave at most
+const MARK: u32 = 0x10000000;                        // csl/lookup.csl
+const HALT: u16 = 0; const NPROMPT: u16 = 1; const MAX_NEW: u16 = 2; const POSITION: u16 = 3; const BEFORE: u16 = 4; const WP: u16 = 6; const GM: u16 = 7; const STOPS: u16 = 8;
+const RESULTS: u16 = 0; const NEW: u16 = 1; const DONE: u16 = 2; const START: u16 = 3; const WAVES: u16 = 4; const FED: u16 = 5; const RIGHT: u16 = 6; const NEXT: u16 = 7; const END: u16 = 8;
+var prompt = @zeros([PMAX]u32);
+var ctl = @zeros([12]u32);
+var cnt = @zeros([9]u32);
+var log = @zeros([4 * LMAX]u32);
+var prompt_ptr: [*]u32 = &prompt; var ctl_ptr: [*]u32 = &ctl; var cnt_ptr: [*]u32 = &cnt; var log_ptr: [*]u32 = &log;
+
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+
+// ---- the text ----
+var text: u32 = 0;                                   // tokens of the conversation that are known: the next one's position
+var known = @zeros([3]u32);                          // the last three, newest first
+var msg = @zeros([4]u32);
+fn ask() void {                                      // (the lookup PEs take every message at once: this does not wait long)
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 4, .output_queue = @get_output_queue(res.oq_ask) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> msg[i] }));
+}
+noinline fn learn(x: u32) void {
+  msg[0] = text; msg[1] = x; msg[2] = known[0]; msg[3] = known[1];
+  ask();
+  known[2] = known[1]; known[1] = known[0]; known[0] = x;
+  text += 1;
+}
+
+// ---- waves out ----
+var wave = @zeros([2 * (G + 1)]u32);                 // [token | tag] of every position
+var busy: bool = false;                              // a wave is on its way out
+var waiting: bool = false;                           // the next one is known already
+var reading: bool = false;                           // the prompt is going in
+var fed: u16 = 0;                                    // tokens of the prompt that have
+fn send(n: u16) void {
+  busy = true;
+  cnt[WAVES] += 1;
+  @mov32(@set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(res.oq_id) }), 2 * n), @get_dsd(mem1d_dsd, .{ .base_address = &wave, .extent = 2 * n }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_id), .activate = t_id });
+}
+fn read_on() void {                                  // the next wave of the prompt
+  const n_prompt = @as(u16, ctl[NPROMPT]);
+  const whole = ctl[MAX_NEW] == 0;
+  const left = (if (whole) n_prompt else n_prompt - 1) - fed;
+  if (left == 0) {
+    reading = false;
+    if (whole) { end_turn(); return; }
+    learn(prompt[fed]);
+    next_wave();
+    return;
+  }
+  const wp = @as(u16, ctl[WP]);
+  const n = if (left < wp) left else wp;
+  const bits = @as(u32, n - 1) << 22 | 0x4000000;
+  for (@range(u16, n)) |i| {
+    wave[2 * i] = prompt[fed];
+    wave[2 * i + 1] = text | bits;
+    learn(prompt[fed]);
+    fed += 1;
+  }
+  send(n);
+}
+var guess = @zeros([G]u32);
+var m: u16 = 0;                                      // guesses of the wave
+var took: u16 = 0;                                   // results of the wave so far
+var want: u16 = 1;                                   // guesses wanted
+noinline fn next_wave() void {                       // the last known token and guesses behind it
+  const g = @as(u16, ctl[GM]);
+  m = if (want < g) want else g;
+  const left = ctl[MAX_NEW] - cnt[NEW] - 1;          // tokens that the turn can take besides the first result
+  if (@as(u32, m) > left) { m = @as(u16, left); }
+  if (m > 0) {
+    msg[0] = 0x80000000 | text; msg[1] = known[0]; msg[2] = known[1]; msg[3] = known[2];
+    question();
+  } else { build(); }
+}
+fn build() void {
+  if (busy) { waiting = true; return; }
+  const bits = @as(u32, m) << 22;
+  wave[0] = known[0]; wave[1] = (text - 1) | bits;
+  for (@range(u16, m)) |i| { wave[2 * i + 2] = guess[i]; wave[2 * i + 3] = (text + @as(u32, i)) | bits; }
+  cnt[FED] += @as(u32, m);
+  took = 0;
+  send(m + 1);
+}
+const t_id = @get_local_task_id(res.t_id);
+task wave_out() void {
+  busy = false;
+  if (reading) { read_on(); } else if (waiting) { waiting = false; build(); }
+}
+
+// ---- guesses ----
+var ans: [G + 1]f32 align(8) = @zeros([G + 1]f32);     // the answer
+var where: bool = true;                              // the first question is open: where; then: what
+fn question() void {
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{G} -> ans[i] }), 0.0);
+  ard.start(&ans, true);
+  ask();
+}
+task answered() void {
+  const a = @ptrcast([*]u32, &ans);
+  if (where) {
+    if (a[0] == 0) { m = 0; build(); return; }
+    where = false;
+    const p = a[0] & 0x3FFFF;
+    behind = text - 1 - p;
+    msg[0] = 0x40000000 | p;
+    question();
+    return;
+  }
+  where = true;
+  for (@range(u16, m)) |i| { guess[i] = if (@as(u32, i) < behind) a[i] - MARK else guess[i - @as(u16, behind)]; }
+  build();
+}
+var behind: u32 = 0;                                 // tokens known behind the place
+
+// ---- results ----
+var from_n = @zeros([3]u32);
+var from_s = @zeros([3]u32);
+var halves: u16 = 0;
+const t_n = @get_local_task_id(res.t_n); const t_s = @get_local_task_id(res.t_s);
+fn arm_results() void {
+  halves = 0;
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3} -> from_n[i] }), @get_dsd(fabin_dsd, .{ .extent = 3, .input_queue = @get_input_queue(res.iq_n) }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_n), .activate = t_n });
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3} -> from_s[i] }), @get_dsd(fabin_dsd, .{ .extent = 3, .input_queue = @get_input_queue(res.iq_s) }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_s), .activate = t_s });
+}
+task n_in() void { half(); }
+task s_in() void { half(); }
+fn half() void {
+  halves += 1;
+  if (halves < 2) { return; }
+  const n = @bitcast(f32, from_n[0]); const s = @bitcast(f32, from_s[0]);
+  var top = n; var id = from_n[1]; var loses = s;
+  if (s > n or (s == n and from_s[1] < id)) { top = s; id = from_s[1]; loses = n; }
+  var second = @bitcast(f32, from_n[2]);
+  const y = @bitcast(f32, from_s[2]);
+  if (y > second) { second = y; }
+  if (loses > second) { second = loses; }
+  arm_results();
+  result(id, top, second);
+}
+var stale: u16 = 0;                                  // results to ignore
+var ending: bool = false;                            // the turn is over but for them
+fn result(id: u32, top: f32, second: f32) void {     // one per position that wanted one, in order
+  cnt[RESULTS] += 1;
+  if (stale > 0) {
+    stale -= 1;
+    if (stale == 0 and ending) { end_turn(); }
+    return;
+  }
+  const at = (@as(u16, cnt[NEW]) & (LMAX - 1)) * 4;
+  log[at] = id; log[at + 1] = @bitcast(u32, top); log[at + 2] = @bitcast(u32, second); log[at + 3] = now();
+  cnt[NEW] += 1;
+  took += 1;
+  const owed = m + 1 - took;
+  if (id == ctl[STOPS] or id == ctl[STOPS + 1] or id == ctl[STOPS + 2] or id == ctl[STOPS + 3] or cnt[NEW] >= ctl[MAX_NEW] or ctl[HALT] != 0) {
+    stale = owed;
+    if (owed > 0) { ending = true; } else { end_turn(); }
+    return;
+  }
+  learn(id);
+  if (owed > 0) {
+    if (guess[took - 1] == id) { cnt[RIGHT] += 1; return; }
+    stale = owed;
+    want = 1;
+  } else if (m > 0) { want = if (want > 3) G else 2 * want; }
+  next_wave();
+}
+
+// ---- turns ----
+fn end_turn() void {
+  ending = false;
+  cnt[NEXT] = text;
+  cnt[END] = now();
+  cnt[DONE] = 1;
+}
+task go() void { read_on(); }
+fn f_run() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{9} -> cnt[i] }), 0);
+  cnt[START] = now();
+  text = ctl[POSITION];
+  known[0] = ctl[BEFORE]; known[1] = ctl[BEFORE + 1]; known[2] = 0xFFFFFFFF;
+  fed = 0; want = 1; reading = true;
+  @activate(@get_local_task_id(res.t_go));
+  sys_mod.unblock_cmd_stream();
+}
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) { armed = true; tsc.enable_tsc(); arm_results(); cnt[DONE] = 1; }
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @comptime_assert((LMAX & (LMAX - 1)) == 0);
+  @bind_local_task(wave_out, t_id);
+  @bind_local_task(n_in, t_n);
+  @bind_local_task(s_in, t_s);
+  @bind_local_task(go, @get_local_task_id(res.t_go));
+  @bind_local_task(answered, @get_local_task_id(a_rd_res.done));
+  @initialize_queue(@get_output_queue(res.oq_id), .{ .color = @get_color(c.id) });
+  @initialize_queue(@get_input_queue(res.iq_n), .{ .color = @get_color(c.n) });
+  @initialize_queue(@get_input_queue(res.iq_s), .{ .color = @get_color(c.s) });
+  @initialize_queue(@get_output_queue(res.oq_ask), .{ .color = @get_color(c.ask) });
+  @export_symbol(prompt_ptr, "prompt");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(cnt_ptr, "cnt");
+  @export_symbol(log_ptr, "log");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

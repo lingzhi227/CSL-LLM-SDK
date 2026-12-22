@@ -1,0 +1,598 @@
+// slice.csl: one slice of a page of the sparse-attention pool (docs/qsa.md): 16 dims of K and V of one KV head for all
+// slots of the page (a slot = a block of 4 positions), 16 dims of the index keys of every 4th slot, and the ranking of
+// some of those. All slices are alike but for their place in the lines; roles come as parameters (r), the page's column
+// and the index group as data (ctl).
+//
+// Packets along the row (H; at the tap from the trunk, passed on):
+//   index  [m 8][iq dim 2 x head 4 | ik 2] f16 | t | page << 16 | slot of t's block               42 words
+//   KV     [column 8][q dim 2 x head 8 | k 2 | v 2] f16                                           80 words (the trunk
+//     brings both KV heads' packets)
+// Packets down the column (M), in order: start [t | page, slot | r_b | lo | inv | r_iq 4 | r_k | r_q 8 f16];  when
+//   blocks are selected: decisions [op | a | b] until op = 0 (threshold a), then the list [n | slot 41] (u16, oldest
+//   first);  then per chunk [k' << 7, 8 | p 8 x 16 f16].
+// Index sums within a group of 8 slices (GR), [slot][head 4]: partial sums run inward (V) and outward (W); slice i of
+// the group ends up with the sums of its slots RS i .. RS i + RS - 1.
+// Up the chain (V, towards the softmax PE), through all slices of the half: histogram (counts f32), bitmap of the
+// chosen slots, then per chunk [head 8][position 16].
+// Storage and kernels: att.csl (host symbols raw, part ..), rank.csl.
+// Descriptors are constants wherever an address can be one: a constant costs one cycle to load, a computed one 10 to
+// 20, and messages are what the steps before the attention consist of.
+param memcpy_params;
+// LOOP: no times for the host;  tests: HOST: the host may load the contents and look at the top of the memory, FILL:
+// contents from a seed
+param LOOP: bool;
+param HOST: bool;
+param FILL: bool;
+// .SF slots per page, .SG slots per group, .RS slots ranked by a slice, .GR slices of a group, .BW words of a page's
+// bitmap, .BUD blocks attended without a selection
+param P;
+// .half (KV head), .first (outermost of the chain), .gi (place in the index group), .tap, .up (root column of the row
+// reduce)
+param r;
+param c;                             // colours .h_in .h_out .v_in .v_out .w_in .w_out .m .up
+param q;                             // queues, microthreads, tasks
+param a_rd; param a_rd_res;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const ard = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = a_rd, .res = a_rd_res });
+
+// query heads of a KV head, positions of a chunk, scores of a chunk, attention sums
+const NH: u16 = 8;
+const CP: u16 = 16;
+const CN: u16 = NH * CP;
+const AN: u16 = 128;
+// words of the packets: index, KV, start, list
+const P1: u16 = 42;
+const P2: u16 = 80;
+const ML: u16 = 14;
+const LW: u16 = 21;
+const WW: u16 = 4 + CN / 2; const NB: u16 = 64;                                           // a chunk's weights; bins
+const SG: u16 = P.SG; const PT: u16 = 4 * P.RS;  // words of a slice's part of the index sums
+const GF: bool = r.gi == 0; const GL: bool = r.gi + 1 == P.GR;  // outermost, innermost of the group
+const k = @import_module("att.csl", .{ .SF = P.SF, .SG = SG });
+const rk = @import_module("rank.csl", .{ .RS = P.RS, .BW = P.BW, .hist = &k.acc, .si = &k.score,
+    .at = @as(i16, PT * r.gi) });
+const fl = @import_module(if (FILL) "fill.csl" else "none.csl",
+    if (FILL) .{ .SF = P.SF, .SG = SG } else .{ .cfg = 0, .res = 0 });
+
+var ctl = @zeros([if (FILL) 3 else 2]u32);           // [column, index group 0 .. 3, seed of the tests' contents]
+// times: 0 index packet, 1 index sums done, 2 KV packet, 3 list known, 4 first scores done, 5 first weights in, 6 a
+// done, 7 f_run (the PEs' clocks do not start together; launches reach them within about a hundred cycles), 8 sums of
+// the own slots complete, 9 ranked, 10 threshold, 11 chosen; chunks 0 .. 3: 12 + c scores done, 16 + c weights in, 20 +
+// c values done, 24 + c scores left (tests only)
+var stats = @zeros([if (LOOP) 1 else 28]u32);
+var kv_ptr: [*]u16 = &k.kv;
+var ex_ptr: [*]u16 = &k.ex;
+var ix_ptr: [*]u16 = &k.ix;
+var is_ptr: [*]f16 = &k.is;
+var raw_ptr: [*]f16 = &k.raw;
+var part_ptr: [*]f16 = &k.part;
+var rb_ptr: [*]f32 = &rk.rb;
+var top_ptr: [*]u16 = &k.kv;
+var ctl_ptr: [*]u32 = &ctl; var stats_ptr: [*]u32 = &stats;
+const p1: [*]f16 = &k.p1;
+const p2: [*]f16 = &k.p2;
+const acc: [*]f32 = &k.acc;
+const rq_: [*]f16 = &k.rq;
+const hist: [*]f32 = &k.acc;
+const score: [*]f32 = &k.score;
+const bm: [*]u16 = &rk.bm;
+
+var m1 = @zeros([ML]u32);
+var dec = @zeros([3]u32);
+var lp = @zeros([LW]u32);  // the list [n, slot 41]: the attended slots, at most 40 complete ones and the incomplete one
+var from_in: [PT]f32 align(16) = @zeros([PT]f32);    // what comes outward for the own slots
+var wts: [2 * 2 * WW]i16 align(16) = @zeros([2 * 2 * WW]i16);
+
+var tw = @zeros([2]u32);
+noinline fn now() void { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &tw)); }
+fn stamp(comptime i: u16) void { if (!LOOP) { now(); stats[i] = tw[0]; } }
+fn stamp_c(comptime i: u16, c: u16) void { if (!LOOP) { if (c < 4) { now(); stats[i + c] = tw[0]; } } }
+fn w_at(p: [*]u32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn s_at(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn fi(comptime iq: u16, comptime n: u16) fabin_dsd {
+  return @get_dsd(fabin_dsd, .{ .extent = n, .input_queue = @get_input_queue(iq) });
+}
+
+fn fo(comptime oq: u16, comptime n: u16) fabout_dsd {
+  return @get_dsd(fabout_dsd, .{ .extent = n, .output_queue = @get_output_queue(oq) });
+}
+
+fn w_(comptime p: [*]u32, comptime n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> p[i] });
+}
+
+fn f_(comptime p: [*]f32, comptime o: i16, comptime n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> p[o + i] });
+}
+
+const t_h = @get_local_task_id(q.t_h);
+const t_x = @get_local_task_id(q.t_x);
+const t_v = @get_local_task_id(q.t_v);
+const t_m = @get_local_task_id(q.t_m);
+const t_w = @get_local_task_id(q.t_w);
+const t_u = @get_local_task_id(q.t_u);
+const u_h = @get_ut_id(q.ut_h);
+const u_x = @get_ut_id(q.ut_x);
+const u_v = @get_ut_id(q.ut_v);
+const u_m = @get_ut_id(q.ut_m);
+const u_u = @get_ut_id(q.ut_u);
+
+// ---------------------------------------------------------------- what the step is, from t and the place of its block
+var known: bool = false;
+var slot: u16 = 0; var qp: u16 = 0;
+var own: bool = false;                               // the block of position t is on this page
+var sel: bool = false;                               // more complete blocks than the budget
+var ne: u16 = 0;                                     // complete slots of the page in this index group
+var tail: u16 = 0;                                   // positions of the incomplete block, if it is here
+// attended complete slots; place of the newest block in the list (its K and V are still in f16), 1000: not on this page
+// or not attended
+var n_list: u16 = 0; var fresh: u16 = 0;
+// chunks, positions
+var nc: u16 = 0;
+var npos: u16 = 0;
+var listed: bool = false;
+noinline fn derive(t: u32, place: u32) void {
+  if (known) { return; }
+  known = true;
+  slot = @as(u16, place & 0xFFFF); qp = @as(u16, t & 3);
+  const m = @as(u16, place >> 16);
+  const col = @as(u16, ctl[0]);
+  const g = @as(u16, ctl[1]);
+  own = m == col;
+  sel = ((t + 1) >> 2) > @as(u32, P.BUD);
+  tail = if (own and qp < 3) qp + 1 else 0;
+  const np = slot + (if (col < m or (own and qp == 3)) @as(u16, 1) else 0);               // complete slots of the page
+  ne = (np + 3 - g) >> 2;
+  if (!sel) {
+    const l = @ptrcast([*]u16, &lp);
+    n_list = 0;
+    while (n_list < np) : (n_list += 1) {
+      l[1 + n_list] = n_list;
+    }
+    blocks_known();
+  }
+}
+
+noinline fn blocks_known() void {
+  const l = @ptrcast([*]u16, &lp);
+  npos = 4 * n_list + tail; fresh = 1000;
+  if (tail > 0) { l[1 + n_list] = slot; fresh = n_list; }
+  else if (own) {
+    var i = n_list;
+    while (i > 0) {
+      i -= 1;
+      if (l[1 + i] == slot) {
+        fresh = i;
+        i = 0;
+      }
+    }
+  }
+  nc = (npos + CP - 1) >> 4; listed = true;
+  stamp(3);
+}
+
+// ---------------------------------------------------------------- along the row
+var hp: u16 = 0;                                     // packets of the step so far
+const SMALL: u16 = if (SG > 16) 16 else SG;          // up to so many slots of a group a shorter scan does
+const HP: u16 = if (r.tap) 3 else 2;
+const MINE: u16 = if (r.tap and r.half == 1) 2 else 1;
+var have_q: bool = false; var have_m1: bool = false;
+var fwd_busy: bool = false;
+var fwd_next: bool = false;
+var fwds: u16 = 0;
+noinline fn take_h(p: [*]u32, n: u16) void {
+  @mov32(w_at(p, n), @set_dsd_length(fi(q.iq_h, 1), n), .{ .async = true, .ut_id = u_h, .activate = t_h });
+}
+
+fn arm_p2() void { take_h(@ptrcast([*]u32, p2), P2); }
+// (the other KV head's packet goes where the weights will come)
+fn arm_junk() void { take_h(@ptrcast([*]u32, &wts), P2); }
+fn arm_p1() void { take_h(@ptrcast([*]u32, p1), P1); }
+noinline fn fwd(p: [*]f16, n: u16) void {                        // the tap passes its packets on along the row
+  if (r.tap) {
+    fwd_busy = true;
+    @mov32(@set_dsd_length(fo(q.oq_h, 1), n), @get_dsd(mem1d_dsd,
+        .{ .base_address = @ptrcast([*]u32, p), .extent = n }), .{ .async = true, .ut_id = u_x, .activate = t_x });
+  }
+}
+
+task h_in() void {
+  const i = hp; hp += 1;
+  if (i == 0) {
+    stamp(0);
+    if (MINE == 1) { arm_p2(); } else { arm_junk(); }
+    if (r.tap) { fwd(p1, P1); }
+    const w = @ptrcast([*]u32, p1);
+    derive(w[40], w[41]);
+    // this group keeps the index key of the block
+    if (own and (slot & 3) == @as(u16, ctl[1])) { k.store_index(slot >> 2, qp); }
+    if (sel) {
+      if (ne > SMALL) { k.index_sums(SG); } else if (ne > 0) { k.index_sums(SMALL); }
+      stamp(1);
+      scatter();
+    }
+  } else {
+    if (hp < HP) { if (MINE == 1) { arm_junk(); } else { arm_p2(); } }
+    if (i == MINE) {
+      stamp(2);
+      if (r.tap) { if (fwd_busy) { fwd_next = true; } else { fwd(p2, P2); } }
+      have_q = true;
+      newest();
+    }
+    if (hp == HP) { row_over(); }
+  }
+}
+
+fn row_over() void { if (hp == HP and (!r.tap or fwds == 2)) { ended(1); } }
+task x_out() void {  // tap: a packet has left;  root column: the sum has left (never the same PE)
+  if (r.tap) {
+    fwds += 1;
+    fwd_busy = false;
+    if (fwd_next) {
+      fwd_next = false;
+      fwd(p2, P2);
+    } else {
+      row_over();
+    }
+  }
+  if (r.up) { ended(4); }
+}
+
+noinline fn newest() void {                          // the new position's K and V and its factors are here
+  if (!have_q or !have_m1) { return; }
+  if (own) { k.store(qp, @bitcast(f32, m1[9])); }
+  go();
+}
+
+// ---------------------------------------------------------------- the line inward (V): one operation at a time
+// 1 partial index sums for the own slots, 2 those for the slices farther in, 3 histogram, 4 bitmap, 5 scores of a chunk
+var v_kind: u16 = 0;                                 // what runs, 0: nothing
+var v_hist: bool = false; var v_bits: bool = false;  // ready to be sent
+var scored: u16 = 0; var sent: u16 = 0;              // chunks
+fn part_of(i: u16) [*]f32 { return @ptrcast([*]f32, &score[PT * i]); }
+// own words, added to what comes from outside (if anything does), on to the next slice
+noinline fn inward(kind: u16, p: [*]f32, n: u16) void {
+  v_kind = kind;
+  const y = s_at(p, n);
+  const o = @set_dsd_length(fo(q.oq_v, 1), n);
+  if (r.first) { @fmovs(o, y, .{ .async = true, .ut_id = u_v, .activate = t_v }); }
+  else {
+    if (GF) { if (kind == 2) { @fmovs(o, y, .{ .async = true, .ut_id = u_v, .activate = t_v }); return; } }
+    @fadds(o, y, @set_dsd_length(fi(q.iq_v, 1), n), .{ .async = true, .ut_id = u_v, .activate = t_v });
+  }
+}
+
+noinline fn pump_v() void {
+  if (v_kind != 0) { return; }
+  if (v_hist) { v_hist = false; inward(3, hist, NB); }
+  else if (v_bits) {
+    v_bits = false; v_kind = 4;
+    const b = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{P.BW} -> bm[i] });
+    if (r.first) {
+      @mov16(fo(q.oq_v, P.BW), b, .{ .async = true, .ut_id = u_v, .activate = t_v });
+    } else {
+      @or16(fo(q.oq_v, P.BW), b, fi(q.iq_v, P.BW), .{ .async = true, .ut_id = u_v, .activate = t_v });
+    }
+  } else if (sent < scored) { inward(5, @ptrcast([*]f32, &score[(sent & 1) * CN]), CN); }
+}
+
+task v_out() void {
+  const w = v_kind;
+  if (w == 5) {
+    v_kind = 0;
+    stamp_c(24, sent);
+    sent += 1;
+    go();
+    if (sent == nc) {
+      ended(2);
+      return;
+    }
+    pump_v();
+  }
+  else if (w == 1) { farther(); }
+  else {
+    v_kind = 0;
+    if (w == 2) {
+      met(1);
+    } else {
+      pump_v();
+    }
+  }
+}
+
+// ---- index sums over the group: every slice gets those of its own slots
+var nd: u16 = 0;                                     // slices of the group that have slots
+var meet: u16 = 0;                                   // 1 the inward line is done, 2 the outward one
+noinline fn scatter() void {
+  nd = 0;
+  var n = ne;
+  while (n > 0) {
+    nd += 1;
+    n = if (n > P.RS) n - P.RS else 0;
+  }
+  meet = 0;
+  if (GF or r.gi >= nd) { farther(); }
+  else if (!GF) {
+    v_kind = 1;
+    const y = s_at(part_of(r.gi), PT);
+    @fadds(y, y, fi(q.iq_v, PT), .{ .async = true, .ut_id = u_v, .activate = t_v });
+  }
+  // outward: first what belongs to the slices farther out, then the own part
+  const m = PT * (if (r.gi < nd) r.gi else nd);
+  if (m > 0) {
+    u_kind = 1; const y = s_at(score, m);
+    if (GL) { @fmovs(@set_dsd_length(fo(q.oq_u, 1), m), y, .{ .async = true, .ut_id = u_u, .activate = t_u }); }
+    else {
+      @fadds(@set_dsd_length(fo(q.oq_u, 1), m), y, @set_dsd_length(fi(q.iq_u, 1), m),
+          .{ .async = true, .ut_id = u_u, .activate = t_u });
+    }
+  } else { inner(); }
+}
+
+noinline fn farther() void {                         // sums for the slices farther in
+  if (nd > r.gi + 1) {
+    inward(2, part_of(r.gi + 1), PT * (nd - 1 - r.gi));
+  } else {
+    v_kind = 0;
+    met(1);
+  }
+}
+
+var u_kind: u16 = 0;
+noinline fn inner() void {                           // the own part of what comes from inside
+  if (!GL) {
+    if (r.gi < nd) {
+      u_kind = 2;
+      @fmovs(f_(&from_in, 0, PT), fi(q.iq_u, PT), .{ .async = true, .ut_id = u_u, .activate = t_u });
+      return;
+    }
+  }
+  met(2);
+}
+
+task u_out() void { if (u_kind == 1) { inner(); } else { met(2); } }
+noinline fn met(b: u16) void {
+  meet = meet | b;
+  if (meet != 3) { return; }
+  if (!GL) { if (r.gi < nd) { const y = s_at(part_of(r.gi), PT); @fadds(y, y, f_(&from_in, 0, PT)); } }
+  summed_up = true; rank();
+}
+
+// ---------------------------------------------------------------- ranking of the own slots: scores, histogram, choice
+var summed_up: bool = false;
+noinline fn rank() void {
+  if (!summed_up or !have_m1) { return; }
+  summed_up = false; stamp(8);
+  const b = P.RS * r.gi; const mine = if (ne > b) ne - b else 0;  // the group's slots RS gi .. that exist
+  rk.scores(mine, @ptrcast([*]f32, &m1[5]));
+  histogram(@bitcast(f32, m1[3]), @bitcast(f32, m1[4]), @as(f32, NB - 1));
+}
+
+noinline fn histogram(lo: f32, inv: f32, cap: f32) void {
+  rk.histogram(lo, inv, cap);
+  stamp(9);
+  v_hist = true;
+  pump_v();
+}
+
+// ---------------------------------------------------------------- down the column
+var ms: u16 = 0;                                     // what comes next: 0 start, 1 decision, 2 the list, 4 weights
+var weighed: u16 = 0;
+var summed: u16 = 0;
+var w_armed: bool = false;
+noinline fn take_m(p: [*]u32, n: u16) void {
+  @mov32(w_at(p, n), @set_dsd_length(fi(q.iq_m, 1), n), .{ .async = true, .ut_id = u_m, .activate = t_m });
+}
+
+noinline fn arm_w() void {                           // two buffers: a packet may come while the one before is used
+  if (w_armed or !listed or weighed >= nc or weighed >= summed + 2) { return; }
+  w_armed = true;
+  take_m(@ptrcast([*]u32, &wts[(weighed & 1) * 2 * WW]), WW);
+}
+
+task m_in() void {
+  if (ms == 4) {
+    if (weighed == 0) { stamp(5); } stamp_c(16, weighed);
+    w_armed = false; weighed += 1;
+    arm_w();
+    go();
+  } else if (ms == 0) {
+    derive(m1[0], m1[1]);
+    // (below 0: wraps to a large number)
+    if (own and qp == 3 and (slot & 3) == @as(u16, ctl[1])) {
+      const e = (slot >> 2) - P.RS * r.gi;
+      if (e < P.RS) {
+        rk.rb[e] = @bitcast(f32, m1[2]);
+      }
+    }
+    have_m1 = true;
+    @fmovh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> rq_[i] }),
+        @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &m1[10]), .extent = NH }));
+    if (sel) {
+      ms = 1;
+      take_m(&dec, 3);
+    } else {
+      ms = 4;
+      arm_w();
+    }
+    newest();
+    rank();
+  } else if (ms == 1) {
+    if (dec[0] == 0) {
+      ms = 2;
+      take_m(&lp, LW);
+      stamp(10);
+      rk.choose(@bitcast(f32, dec[1]), 4 * P.RS * r.gi + @as(u16, ctl[1]));
+      v_bits = true;
+      stamp(11);
+      pump_v();
+    }
+    else { take_m(&dec, 3); histogram(@bitcast(f32, dec[1]), @bitcast(f32, dec[2]), @as(f32, NB)); }
+  } else {
+    n_list = @as(u16, lp[0] & 0xFFFF); ms = 4;
+    blocks_known();
+    arm_w();
+    go();
+  }
+}
+
+// ---------------------------------------------------------------- attention, chunk by chunk
+fn go() void { @activate(t_w); }
+// of the chunk in hand: positions, place of the newest block, slots
+var cn: u16 = 0;
+var cf: u16 = 0;
+var cl: [*]u16 = &k.any;
+noinline fn chunk(ch: u16) void {
+  cn = npos - CP * ch; if (cn > CP) { cn = CP; }
+  cf = fresh - 4 * ch; if (cf > 4) { cf = 4; }       // (wraps)
+  const l = @ptrcast([*]u16, &lp); cl = @ptrcast([*]u16, &l[1 + 4 * ch]);
+}
+
+var a_started: bool = false;
+var coded: u16 = 4; var c_slot: u16 = 0;             // parts of the last complete block that are in its slot
+task work() void {                                   // the next unit that is ready, if any
+  if (!have_q or !have_m1) { return; }
+  if (coded < 4) {
+    k.encode(c_slot, coded);
+    coded += 1;
+    go();
+    return;
+  }
+  if (!listed) { return; }
+  if (scored < nc and scored < sent + 2) {
+    const c0 = scored; chunk(c0);
+    const o = @ptrcast([*]f32, &score[(c0 & 1) * CN]);
+    k.score_chunk(o, cl, (cn + 3) >> 2, cf);
+    stamp_c(12, c0); scored = c0 + 1;
+    if (c0 == 0) { stamp(4); }
+    pump_v();
+    go();
+  } else if (summed < weighed) {
+    const c0 = summed; chunk(c0);
+    k.value_chunk(@ptrcast([*]i16, &wts[(c0 & 1) * 2 * WW]), cl, cn, cf, c0 == 0);
+    stamp_c(20, c0);
+    summed = c0 + 1;
+    if (summed == nc) {
+      a_sum();
+    } else {
+      arm_w();
+      go();
+    }
+  // nothing on this page
+  } else if (nc == 0 and !a_started) {
+    @fmovs(f_(acc, 0, AN), 0.0);
+    a_sum();
+    ended(2);
+  }
+}
+
+fn a_sum() void {
+  stamp(6);
+  a_started = true;
+  ard.start(&k.acc);
+}
+
+// ---------------------------------------------------------------- the sum over the pages, and the end of the step
+task a_done() void {
+  if (r.up) { @fmovs(fo(q.oq_x, AN), f_(acc, 0, AN), .{ .async = true, .ut_id = u_x, .activate = t_x }); }
+  if (!r.up) { ended(4); }
+}
+
+var over: u16 = 0;  // 1 the row's packets are through, 2 all scores have left, 4 the sum has left
+// (a block is complete: it goes into its slot in FP8 before the next step's first scores)
+noinline fn ended(b: u16) void {
+  over = over | b;
+  if (over == 7) {
+    if (own and qp == 3) {
+      coded = 0;
+      c_slot = slot;
+    }
+    start_step();
+  }
+}
+
+noinline fn start_step() void {
+  over = 0;
+  hp = 0;
+  fwds = 0;
+  known = false;
+  have_q = false;
+  listed = false;
+  have_m1 = false;
+  scored = 0;
+  sent = 0;
+  weighed = 0;
+  summed = 0;
+  a_started = false;
+  ms = 0;
+  arm_p1();
+  take_m(&m1, ML);
+}
+
+fn u_(p: [*]f16) [*]u16 { return @ptrcast([*]u16, p); }
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (FILL) {
+    if (op == 3 or op == 4) {
+      const s = @as(u16, ctl[if (FILL) 2 else 1]);
+      fl.slice(s, &k.kv, &k.ex, &k.ix, u_(&k.is), u_(&k.part), u_(&k.raw));
+      fl.factors(s, @ptrcast([*]u32, &rk.rb), P.RS);
+    }
+  }
+  // f_init(0): start, f_init(1): another conversation. A complete block of the old one that is not yet in its slot is
+  // dropped. Tests (HOST): 2 the top of the memory for the host, 3 contents from a seed or the host, 4 the same and 5
+  // another conversation without dropping that block (negative tests)
+  if (HOST) {
+    if (op == 2) {
+      top_ptr = @bitcast([*]u16, @as(u16, 0xBF00));
+    } else if (op != 4 and op != 5) {
+      coded = 4;
+    }
+  } else {
+    coded = 4;
+  }
+  if (!armed) {
+    armed = true;
+    k.init();
+    start_step();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+// (everything starts by the packets' arrival; the host waits for the results' receivers)
+fn f_run() void { stamp(7); sys_mod.unblock_cmd_stream(); }
+
+comptime {
+  @comptime_assert(@as(u32, P.SF) * 64 < 32768 and 4 * SG >= P.SF and P.RS * P.GR >= SG and SG <= 64
+      and 16 * P.BW >= P.SF);
+  @bind_local_task(h_in, t_h);
+  @bind_local_task(v_out, t_v);
+  @bind_local_task(m_in, t_m);
+  @bind_local_task(work, t_w);
+  if (r.tap or r.up) { @bind_local_task(x_out, t_x); }
+  @bind_local_task(u_out, t_u);
+  @bind_local_task(a_done, @get_local_task_id(a_rd_res.done));
+  @initialize_queue(@get_input_queue(q.iq_h), .{ .color = @get_color(c.h_in) });
+  @initialize_queue(@get_input_queue(q.iq_m), .{ .color = @get_color(c.m) });
+  if (!r.first) { @initialize_queue(@get_input_queue(q.iq_v), .{ .color = @get_color(c.v_in) }); }
+  @initialize_queue(@get_output_queue(q.oq_v), .{ .color = @get_color(c.v_out) });
+  if (r.tap) { @initialize_queue(@get_output_queue(q.oq_h), .{ .color = @get_color(c.h_out) }); }
+  if (r.up) { @initialize_queue(@get_output_queue(q.oq_x), .{ .color = @get_color(c.up) }); }
+  if (!GL) { @initialize_queue(@get_input_queue(q.iq_u), .{ .color = @get_color(c.w_in) }); }
+  if (!GF) { @initialize_queue(@get_output_queue(q.oq_u), .{ .color = @get_color(c.w_out) }); }
+  if (HOST) {
+    @export_symbol(kv_ptr, "kv");
+    @export_symbol(ex_ptr, "ex");
+    @export_symbol(ix_ptr, "ix");
+    @export_symbol(is_ptr, "is");
+    @export_symbol(raw_ptr, "raw");
+    @export_symbol(part_ptr, "part");
+    @export_symbol(rb_ptr, "rb");
+    @export_symbol(top_ptr, "top");
+  }
+  @export_symbol(ctl_ptr, "ctl"); if (!LOOP) { @export_symbol(stats_ptr, "stats"); }
+  @export_symbol(f_init); @export_symbol(f_run);
+}

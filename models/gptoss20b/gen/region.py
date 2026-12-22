@@ -33,6 +33,7 @@ from framework.gen.collectives import (CS3, SIM, ColorRegistry, PEResources, Reg
                                        reduce_resources, row_multicast, row_reduce)
 from framework.gen.collectives import Route, csl_route      # noqa: E402
 from framework.gen.emit import HERE, Placed, check_routes, runs   # noqa: E402
+from framework.gen.simulator import cslc_args                     # noqa: E402
 from models.gptoss20b.gen.pool import GW, PR, PoolPlan      # noqa: E402
 
 PMAX, LMAX = 4096, 2048              # prompt buffer and token log of the loop driver, in tokens
@@ -261,8 +262,7 @@ def plan_from_json(d: dict) -> RegionPlan:
 
 
 def compile_args(plan: RegionPlan, fabric: str = "", channels: int = 1) -> List[str]:
-    f = fabric or f"{plan.RW + 7},{plan.TH + 2}"
-    return ["--arch=wse3", f"--fabric-dims={f}", "--fabric-offsets=4,1", "--memcpy", f"--channels={channels}"]
+    return cslc_args(plan.RW, plan.TH, channels, fabric)
 
 
 def main():

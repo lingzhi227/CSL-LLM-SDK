@@ -1,0 +1,90 @@
+[07:08:46] listening on 127.0.0.1:40846; loading
+[07:08:46] planning the wafer
+[07:08:51] starting the device
+[     5.0 s] starting SdkRuntime (artifact upload, program load)
+Event 2026-12-22 07:09:10 +0000 UTC reason=InconsistentVersion wsjob=wsjob-eww8vajbuy3rzjzxfhhrv9 message='Warning: client semantic version 1.14.0 is inconsistent with cluster server semantic version 1.20.2, there's a risk job could fail due to inconsistent setup.'
+Could not find coordinator IP:port in cluster details
+Empty ingress service url. Falling back to default server: [address]
+[  1614.6 s] runtime up
+[07:35:40] loading
+[  1619.8 s] layer 0: 495 MiB sent
+[  1624.8 s] layer 1: 535 MiB sent
+[  1629.9 s] layer 2: 495 MiB sent
+[  1635.0 s] layer 3: 488 MiB sent
+[  1640.3 s] layer 4: 495 MiB sent
+[  1645.3 s] layer 5: 495 MiB sent
+[  1650.4 s] layer 6: 495 MiB sent
+[  1655.6 s] layer 7: 488 MiB sent
+[  1660.7 s] layer 8: 495 MiB sent
+[  1666.2 s] layer 9: 495 MiB sent
+[  1671.8 s] layer 10: 495 MiB sent
+[  1677.2 s] layer 11: 488 MiB sent
+[  1682.5 s] layer 12: 495 MiB sent
+[  1688.1 s] layer 13: 495 MiB sent
+[  1693.1 s] layer 14: 495 MiB sent
+[  1698.5 s] layer 15: 488 MiB sent
+[  1703.8 s] layer 16: 495 MiB sent
+[  1709.3 s] layer 17: 495 MiB sent
+[  1714.9 s] layer 18: 495 MiB sent
+[  1720.1 s] layer 19: 488 MiB sent
+[  1725.4 s] layer 20: 495 MiB sent
+[  1730.6 s] layer 21: 495 MiB sent
+[  1735.9 s] layer 22: 495 MiB sent
+[  1740.8 s] layer 23: 488 MiB sent
+[  1746.2 s] layer 24: 495 MiB sent
+[  1751.4 s] layer 25: 495 MiB sent
+[  1756.2 s] layer 26: 495 MiB sent
+[  1761.1 s] layer 27: 488 MiB sent
+[  1766.4 s] layer 28: 495 MiB sent
+[  1771.7 s] layer 29: 495 MiB sent
+[  1777.1 s] layer 30: 495 MiB sent
+[  1782.4 s] layer 31: 488 MiB sent
+[  1787.6 s] layer 32: 495 MiB sent
+[  1792.9 s] layer 33: 495 MiB sent
+[  1798.0 s] layer 34: 495 MiB sent
+[  1803.2 s] layer 35: 488 MiB sent
+[  1808.5 s] layer 36: 495 MiB sent
+[  1813.8 s] layer 37: 495 MiB sent
+[  1818.9 s] layer 38: 495 MiB sent
+[  1824.7 s] layer 39: 496 MiB sent
+[  1830.4 s] M: 512 MiB sent
+[  1832.8 s] n-gram table: head 0 sent
+[  1835.1 s] n-gram table: head 1 sent
+[  1838.1 s] n-gram table: head 2 sent
+[  1840.5 s] n-gram table: head 3 sent
+[  1842.9 s] n-gram table: head 4 sent
+[  1845.2 s] n-gram table: head 5 sent
+[  1847.4 s] n-gram table: head 6 sent
+[  1849.7 s] n-gram table: head 7 sent
+[  1851.8 s] n-gram table: head 8 sent
+[  1854.1 s] n-gram table: head 9 sent
+[  1856.4 s] n-gram table: head 10 sent
+[  1858.6 s] n-gram table: head 11 sent
+[  1860.8 s] n-gram table: head 12 sent
+[  1863.1 s] n-gram table: head 13 sent
+[  1865.4 s] n-gram table: head 14 sent
+[  1867.6 s] n-gram table: head 15 sent
+[  1886.3 s] all parts sent: 26.1 GiB in 272 s
+[07:40:12] reading back
+[  1900.0 s] every part read back
+[07:40:26] ready
+[07:40:53] request: 47 prompt tokens (0 cached), 55 generated, prefill 0.003 s, 1679 tok/s, 34 of 159 guesses right, stop, 101 resident
+[07:40:53] request: 120 prompt tokens (101 cached), 71 generated, prefill 0.002 s, 1620 tok/s, 43 of 212 guesses right, stop, 190 resident
+[07:40:53] request: 216 prompt tokens (190 cached), 47 generated, prefill 0.002 s, 1947 tok/s, 32 of 118 guesses right, stop, 262 resident
+[07:40:54] request: 288 prompt tokens (262 cached), 79 generated, prefill 0.002 s, 1713 tok/s, 50 of 219 guesses right, stop, 366 resident
+[07:40:54] request: 387 prompt tokens (366 cached), 23 generated, prefill 0.002 s, 2093 tok/s, 16 of 52 guesses right, stop, 409 resident
+[07:40:54] request: 58 prompt tokens (0 cached), 225 generated, prefill 0.004 s, 1814 tok/s, 149 of 606 guesses right, stop, 282 resident
+[07:40:54] request: 307 prompt tokens (282 cached), 127 generated, prefill 0.002 s, 1823 tok/s, 84 of 340 guesses right, stop, 433 resident
+[07:40:54] request: 469 prompt tokens (433 cached), 290 generated, prefill 0.003 s, 1846 tok/s, 195 of 763 guesses right, stop, 758 resident
+[07:40:54] request: 39 prompt tokens (0 cached), 17 generated, prefill 0.003 s, 1646 tok/s, 10 of 47 guesses right, stop, 55 resident
+[07:40:54] request: 40 prompt tokens (0 cached), 137 generated, prefill 0.003 s, 1901 tok/s, 93 of 354 guesses right, stop, 176 resident
+[07:40:56] request: 27897 prompt tokens (0 cached), 66 generated, prefill 1.529 s, 1570 tok/s, 42 of 181 guesses right, stop, 27962 resident
+[07:40:56] request: 27992 prompt tokens (27962 cached), 5 generated, prefill 0.003 s, 1175 tok/s, 2 of 15 guesses right, stop, 27996 resident
+[07:40:56] request: 28025 prompt tokens (27996 cached), 112 generated, prefill 0.003 s, 1616 tok/s, 72 of 312 guesses right, stop, 28136 resident
+[07:40:56] request: 175 prompt tokens (0 cached), 28 generated, prefill 0.009 s, 1647 tok/s, 17 of 80 guesses right, stop, 202 resident
+[07:40:57] request: 228 prompt tokens (202 cached), 13 generated, prefill 0.002 s, 1525 tok/s, 7 of 38 guesses right, stop, 240 resident
+[07:40:57] request: 33 prompt tokens (0 cached), 25 generated, prefill 0.003 s, 1225 tok/s, 11 of 95 guesses right, cancelled, 57 resident
+[07:40:57] request: 39 prompt tokens (0 cached), 4 generated, prefill 0.003 s, 1004 tok/s, 1 of 15 guesses right, stop, 42 resident
+[07:40:57] signal SIGTERM: stopping
+[07:40:57] closing: stopped by a signal
+[07:41:02] device closed, the CS-3 is released

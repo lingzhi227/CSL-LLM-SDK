@@ -1,0 +1,36 @@
+// dstub.csl: stands for the drafter's centre PE in tests of the driver (gen/draft_stub.py): writes down the commands and answers a block with the drafts the host has put there for its first position.
+// Host symbols: table (u32): [position][6] drafts; cmds (u32): [number][3] the commands, a ring; ncmd (u32).
+param memcpy_params;
+param NP: u16;                       // positions of the table
+param NC: u16;                       // commands kept
+param c_cmd: u16; param c_dr: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const BLOCK: u16 = 6;
+var table: [NP * BLOCK]u32 = @zeros([NP * BLOCK]u32);
+var cmds: [NC * 3]u32 = @zeros([NC * 3]u32);
+var ncmd = @zeros([1]u32);
+var table_ptr: [*]u32 = &table; var cmds_ptr: [*]u32 = &cmds; var ncmd_ptr: [*]u32 = &ncmd;
+var cmd = @zeros([3]u32);
+const t_in = @get_local_task_id(8); const t_out = @get_local_task_id(9);
+const iq = @get_input_queue(2); const oq = @get_output_queue(2);
+fn arm() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3} -> cmd[i] }), @get_dsd(fabin_dsd, .{ .extent = 3, .input_queue = iq }), .{ .async = true, .ut_id = @get_ut_id(2), .activate = t_in });
+}
+task command() void {
+  const n = @as(u16, ncmd[0]);
+  if (n < NC) { for (@range(u16, 3)) |i| { cmds[3 * n + i] = cmd[i]; } }
+  ncmd[0] += 1;
+  if ((cmd[0] >> 4) == 0) { arm(); return; }
+  const p = @as(u16, cmd[1]);
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = BLOCK, .output_queue = oq }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &table[(if (p < NP) p else 0) * BLOCK]), .extent = BLOCK }),
+         .{ .async = true, .ut_id = @get_ut_id(3), .activate = t_out });
+}
+task sent() void { arm(); }
+var armed: bool = false;
+fn f_init(op: i16) void { if (!armed) { armed = true; arm(); } sys_mod.unblock_cmd_stream(); }
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(command, t_in); @bind_local_task(sent, t_out);
+  @initialize_queue(iq, .{ .color = @get_color(c_cmd) }); @initialize_queue(oq, .{ .color = @get_color(c_dr) });
+  @export_symbol(table_ptr, "table"); @export_symbol(cmds_ptr, "cmds"); @export_symbol(ncmd_ptr, "ncmd"); @export_symbol(f_init); @export_symbol(f_run);
+}

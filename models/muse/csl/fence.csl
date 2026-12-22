@@ -1,0 +1,9 @@
+// fence.csl: csl/idle.csl with the symbol `ctl` of the band and pool PEs around it, so that the host can read one word of every PE of the rectangle in one transfer and knows that all have run the launch before
+// (host/engine.py fence: a blocking launch returns earlier, and a PE that has not the symbol would halt).
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+var ctl = @zeros([2]u32);
+var ctl_ptr: [*]u32 = &ctl;
+fn f_init(op: i16) void { sys_mod.unblock_cmd_stream(); }
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime { @export_symbol(ctl_ptr, "ctl"); @export_symbol(f_init); @export_symbol(f_run); }

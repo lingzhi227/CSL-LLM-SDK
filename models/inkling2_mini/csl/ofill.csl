@@ -1,0 +1,16 @@
+// ofill.csl: what goes ahead of the old pool's packets (docs/pool.md): where the step's position belongs and which positions are old. No fabric, no tasks. Module of csl/bslice.csl and csl/bsoft.csl.
+//   [page of the position | pass << 12, its slot within the pass | page, slot of the newest old position t - EXT (0xFFFF: there is none yet)]         4 x u16
+param P: u16;                        // pages
+param S: u16;                        // slots of a pass
+param EXT: u16;                      // the ring sees the EXT newest positions
+const now = @import_module("rfill.csl", .{ .P = P, .S = S, .WIN = 0 });
+const old = @import_module("rfill.csl", .{ .P = P, .S = S, .WIN = 0 });
+var head = @zeros([2]u32);
+fn make(t: u32, pass: u16) void {
+  const w = @ptrcast([*]u16, &head);
+  now.to(t);
+  w[0] = now.page | (pass << 12); w[1] = now.slot;
+  w[2] = 0xFFFF;
+  if (t >= @as(u32, EXT)) { old.to(t - @as(u32, EXT)); w[2] = old.page; w[3] = old.slot; }
+}
+comptime { @comptime_assert(P < 4096); }

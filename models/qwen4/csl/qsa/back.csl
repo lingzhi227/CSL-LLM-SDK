@@ -1,0 +1,111 @@
+// back.csl: row 1 of a pool, the way back (docs/qsa.md section 5, step 15): the attention output of a cell column's two
+// dims, o = a / l.
+//   in: l [head 16] (f32, along the whole row);  a of KV head 0 and of KV head 1, each [head 8][dim 16 of the KV slice]
+//     (f32, along the slice's 8 columns): dims 2 c, 2 c + 1 are this column's
+//   out: link up to the mid PE, 16 words = 2^-5 o, f16 [head 16][dim 2]: the region multiplies them with 2^11
+//     sigmoid(gate) in f16 and must not overflow
+// Host symbol c32 (f32) [1]: 2^-5 divided by the values' scale (band.csl; gen/qsa.py UP_SCALE, VSCALE)
+param memcpy_params;
+param LOOP: bool;
+param r;                             // .c: 0 .. 7 of the KV slice
+param c;                             // .l .a0 .a1 .up
+param q;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+// 0 l here, 1 both a here, 2 out, 7 f_run
+var c32 = @constants([16]f32, 1.0);
+var c_ptr: [*]f32 = &c32;
+var stats = @zeros([8]u32);
+var stats_ptr: [*]u32 = &stats;
+var l: [16]f32 align(16) = @zeros([16]f32);
+var rl: [18]f32 align(16) = @zeros([18]f32);
+var tmp: [18]f32 align(16) = @zeros([18]f32);
+var a: [256]f32 align(16) = @zeros([256]f32);
+var o: [32]f32 align(16) = @zeros([32]f32);
+var o16: [32]f16 align(16) = @zeros([32]f16);
+var tw = @zeros([2]u32);
+noinline fn now() void { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &tw)); }
+fn stamp(comptime k: u16) void { if (!LOOP) { now(); stats[k] = tw[0]; } }
+const t_l = @get_local_task_id(q.t_l);
+const t_0 = @get_local_task_id(q.t_0);
+const t_1 = @get_local_task_id(q.t_1);
+const t_o = @get_local_task_id(q.t_o);
+fn v(comptime p: [*]f32, comptime at: i16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> p[at + i] });
+}
+
+var have: u16 = 0;
+fn first(x: f32) f32 { return @bitcast(f32, @as(u32, 0x7EF31000) - @bitcast(u32, x)); }
+task l_in() void {                                   // 1 / l: three Newton steps from a bit-trick start
+  stamp(0);
+  @map(first, v(&l, 0), v(&rl, 2));
+  for (@range(u16, 3)) |_| {
+    @fmuls(v(&tmp, 2), v(&l, 0), v(&rl, 2));
+    @fsubs(v(&tmp, 2), 2.0, v(&tmp, 2));
+    @fmuls(v(&rl, 2), v(&rl, 2), v(&tmp, 2));
+  }
+  @fmuls(v(&rl, 2), v(&rl, 2), c32[0]);
+  both(1);
+}
+
+task a0_in() void { both(2); }
+task a1_in() void { both(4); }
+fn dim(comptime e: i16) void {                       // one dim of the 16 heads
+  const at = 2 * @as(i16, r.c) + e;
+  @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |h|{16} -> o[2 * h + e] }),
+      @get_dsd(mem1d_dsd, .{ .tensor_access = |h|{16} -> a[16 * h + at] }), v(&rl, 2));
+}
+
+noinline fn both(b: u16) void {
+  have = have | b;
+  if (have != 7) { return; }
+  have = 0; stamp(1);
+  dim(0); dim(1);
+  @fs2h(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> o16[i] }),
+      @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> o[i] }));
+  stamp(2);
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 16, .output_queue = @get_output_queue(q.oq_o) }),
+      @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &o16), .extent = 16 }),
+      .{ .async = true, .ut_id = @get_ut_id(q.ut_o), .activate = t_o });
+  start_step();
+}
+
+task sent() void {}
+fn rx(comptime iq: u16, comptime n: u16) fabin_dsd {
+  return @get_dsd(fabin_dsd, .{ .extent = n, .input_queue = @get_input_queue(iq) });
+}
+
+noinline fn start_step() void {
+  @fmovs(v(&l, 0), rx(q.iq_l, 16), .{ .async = true, .ut_id = @get_ut_id(q.ut_l), .activate = t_l });
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{128} -> a[i] }), rx(q.iq_0, 128),
+      .{ .async = true, .ut_id = @get_ut_id(q.ut_0), .activate = t_0 });
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{128} -> a[128 + i] }), rx(q.iq_1, 128),
+      .{ .async = true, .ut_id = @get_ut_id(q.ut_1), .activate = t_1 });
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) {
+    armed = true;
+    start_step();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void { stamp(7); sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(l_in, t_l);
+  @bind_local_task(a0_in, t_0);
+  @bind_local_task(a1_in, t_1);
+  @bind_local_task(sent, t_o);
+  @initialize_queue(@get_input_queue(q.iq_l), .{ .color = @get_color(c.l) });
+  @initialize_queue(@get_input_queue(q.iq_0), .{ .color = @get_color(c.a0) });
+  @initialize_queue(@get_input_queue(q.iq_1), .{ .color = @get_color(c.a1) });
+  @initialize_queue(@get_output_queue(q.oq_o), .{ .color = @get_color(c.up) });
+  @export_symbol(c_ptr, "c32");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

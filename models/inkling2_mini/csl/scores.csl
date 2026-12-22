@@ -1,0 +1,63 @@
+// scores.csl: the router's scores of a mid PE's 4 experts: s = 1 / (1 + 2^(-z log2 e)), score = s + bias, as a key of csl/lib/top8.csl. No fabric, no tasks. Module of csl/mid.csl; tests/micro/mid_pe.csl runs it on one PE.
+//   of_states: z[e] = sum over the 6 states i, in order, of (Z[i] KR) sums[e][i]          of_x: z[e] = sums[e] t    (t: KR times the input's norm factor)
+// Vector operations of 4 elements, all descriptors known at compile time: about 9 cycles each.
+param sums: [*]f32;                  // [e 4][state 6], or [e 4]
+param tags: [*]u16;                  // 127 - index of the 4 experts
+const Q: u16 = 4;
+var z: [Q]f32 align(16) = @zeros([Q]f32);
+var f: [2 + Q]f32 align(16) = @zeros([2 + Q]f32);
+var y: [Q]f32 align(16) = @zeros([Q]f32);
+var score: [2 + Q]f32 align(16) = @zeros([2 + Q]f32);          // scores at 2 ..
+var n: [Q]i16 align(8) = @zeros([Q]i16);
+const zv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Q} -> z[i] });
+const fv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Q} -> f[2 + i] });
+const yv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Q} -> y[i] });
+const sv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Q} -> score[2 + i] });
+const nv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Q} -> n[i] });
+
+noinline fn of_states(c: [*]f32, kr: f32, bias: [*]f32) void {
+  @fmuls(zv, @get_dsd(mem1d_dsd, .{ .tensor_access = |e|{Q} -> sums[6 * e] }), c[0] * kr);
+  inline_rows(c, kr);
+  sigmoid(bias);
+}
+fn inline_rows(c: [*]f32, kr: f32) void {
+  @fmacs(zv, zv, @get_dsd(mem1d_dsd, .{ .tensor_access = |e|{Q} -> sums[6 * e + 1] }), c[1] * kr);
+  @fmacs(zv, zv, @get_dsd(mem1d_dsd, .{ .tensor_access = |e|{Q} -> sums[6 * e + 2] }), c[2] * kr);
+  @fmacs(zv, zv, @get_dsd(mem1d_dsd, .{ .tensor_access = |e|{Q} -> sums[6 * e + 3] }), c[3] * kr);
+  @fmacs(zv, zv, @get_dsd(mem1d_dsd, .{ .tensor_access = |e|{Q} -> sums[6 * e + 4] }), c[4] * kr);
+  @fmacs(zv, zv, @get_dsd(mem1d_dsd, .{ .tensor_access = |e|{Q} -> sums[6 * e + 5] }), c[5] * kr);
+}
+noinline fn of_x(t: f32, bias: [*]f32) void {
+  @fmuls(zv, @get_dsd(mem1d_dsd, .{ .tensor_access = |e|{Q} -> sums[e] }), t);
+  sigmoid(bias);
+}
+noinline fn sigmoid(bias: [*]f32) void {
+  @fmuls(fv, zv, -1.4426950408889634);
+  @fmaxs(fv, fv, -126.0);                            // (z > -87: above that 2^x would leave f32; a router logit is a few units)
+  @fs2xp16(nv, fv);                                  // round to nearest even
+  @xp162fs(yv, nv);
+  @fsubs(fv, fv, yv);
+  @fmuls(yv, fv, 0.0551716610789299);
+  @fadds(yv, yv, 0.2426111251115799); @fmuls(yv, yv, fv);
+  @fadds(yv, yv, 0.6932609677314758); @fmuls(yv, yv, fv);
+  @fadds(yv, yv, 0.9999280571937561);
+  @sll16(nv, nv, @as(u16, 7));
+  const yb = @ptrcast([*]u16, &y); const sb = @ptrcast([*]u16, &score);
+  const yh = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &yb[1]), .extent = Q, .stride = 2 });
+  @add16(yh, yh, nv);
+  @fadds(yv, yv, 1.0);                               // d = 1 + 2^x;  1 / d: a first guess from the high half of its bits, then Newton steps
+  const sh = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &sb[5]), .extent = Q, .stride = 2 });
+  @fmovs(sv, 0.0);
+  @xor16(sh, yh, @as(u16, 0xFFFF));
+  @add16(sh, sh, @as(u16, 0x7EF4));                   // 0x7EF3 - the high half
+  newton(); newton(); newton();
+  @fadds(sv, sv, @get_dsd(mem1d_dsd, .{ .base_address = bias, .extent = Q }));
+  const sl = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &sb[4]), .extent = Q, .stride = 2 });
+  @and16(sl, sl, @as(u16, 0xFF80));
+  @or16(sl, sl, @get_dsd(mem1d_dsd, .{ .base_address = tags, .extent = Q }));
+}
+fn newton() void {
+  @fmuls(fv, yv, sv);
+  @fsubs(fv, 2.0, fv);
+  @fmuls(sv, sv, fv);
+}

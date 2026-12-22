@@ -1,0 +1,2 @@
+  1732 s  layer 3: error of the experts' output on held-out text, relative (rms), 31 experts: plain 4 0.125, plain 5 0.062, plain 6 0.029, gptq 4 0.090, gptq 4, down exact 0.060, gptq 4, gate and up exact 0.067, gptq 4 own 0.087, gptq 5 0.045, gptq gate up 4, down 5 0.069
+  3042 s  layer 12: error of the experts' output on held-out text, relative (rms), 31 experts: plain 4 0.137, plain 5 0.069, plain 6 0.035, gptq 4 0.132, gptq 4, down exact 0.088, gptq 4, gate and up exact 0.098, gptq 4 own 0.132, gptq 5 0.067, gptq gate up 4, down 5 0.101

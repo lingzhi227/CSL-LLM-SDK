@@ -1,0 +1,52 @@
+// fkernels.csl: scores and values of a chunk of slots of a full-attention page. No fabric, no tasks. Module of csl/fcache.csl; tests/micro/fkernels_pe.csl runs it on one PE.
+//
+//   K[dim 8][slot S], V[slot S][dim 8], f16.  Slots j0 .. j0 + m - 1:
+//   scores  s[j][h] = sum over i of K[i][j] q[i][h], i in order            a vector operation makes the 8 heads of a slot; the loop over the slots is inside: one descriptor set per dim
+//   values  a[h][i] = sum over j of V[j][i] w[j][h], j in order            .. the 8 dims of a head; one descriptor set per head
+// One f32 rounding per add. 300 + 42 m cycles each.
+param S: u16;
+
+const NH: u16 = 8; const D: u16 = 8;
+const AT_V: u16 = D * S;
+var kv: [2 * D * S]u16 align(16) = @zeros([2 * D * S]u16);          // K, then V
+
+fn f16_at(at: u16) [*]f16 { return @ptrcast([*]f16, &kv[at]); }
+fn put(slot: u16, k: [*]f16, v: [*]f16) void {       // K and V of a slot, 8 values each
+  var at = slot;                                     // one by one: a descriptor's stride has 8 bits and a sign, and S is more. The compiler cuts it off without a word
+  for (@range(u16, D)) |i| { kv[at] = @bitcast(u16, k[i]); at += S; }
+  @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = f16_at(AT_V + D * slot), .extent = D }), @get_dsd(mem1d_dsd, .{ .base_address = v, .extent = D }));
+}
+
+var tf = @zeros([D]f32); var th = @zeros([D]f16);    // (only the types of descriptors)
+const eight_f = @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{D} -> tf[j] });
+const eight_h = @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{D} -> th[j] });
+const g_dst = @get_dsr(dsr_dest, 2); const g_acc = @get_dsr(dsr_src0, 2); const g_vec = @get_dsr(dsr_src1, 2);
+fn mac(x: f16) void { @fmachs(g_dst, g_acc, g_vec, x); }
+
+noinline fn scores(j0: u16, m: u16, q: [*]f16, out: [*]f32) void {            // q [i][h], out [j][h]
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = out, .extent = m * NH }), 0.0);
+  var x = @get_dsd(mem1d_dsd, .{ .base_address = f16_at(j0), .extent = m });
+  var v = q;
+  for (@range(u16, D)) |_| {
+    @load_to_dsr(g_dst, eight_f, .{ .save_address = true }); @load_to_dsr(g_acc, eight_f, .{ .save_address = true });              // walk through the slots
+    @load_to_dsr(g_vec, eight_h, .{ .save_address = false });
+    @set_dsr_base_addr(g_dst, out); @set_dsr_base_addr(g_acc, out); @set_dsr_base_addr(g_vec, v);
+    @map(mac, x);
+    x = @increment_dsd_offset(x, S, f16);
+    v = @ptrcast([*]f16, &v[NH]);
+  }
+}
+noinline fn values(j0: u16, m: u16, w: [*]f16, out: [*]f32) void {            // w [j][h], out [h][i]
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = out, .extent = NH * D }), 0.0);
+  var x = @get_dsd(mem1d_dsd, .{ .base_address = w, .extent = m, .stride = @as(i16, NH) });
+  const v = f16_at(AT_V + D * j0);
+  var o = out;
+  @load_to_dsr(g_dst, eight_f, .{ .save_address = false }); @load_to_dsr(g_acc, eight_f, .{ .save_address = false });
+  for (@range(u16, NH)) |_| {
+    @load_to_dsr(g_vec, eight_h, .{ .save_address = true });                                                                       // walks through the slots
+    @set_dsr_base_addr(g_dst, o); @set_dsr_base_addr(g_acc, o); @set_dsr_base_addr(g_vec, v);
+    @map(mac, x);
+    x = @increment_dsd_offset(x, 1, f16);
+    o = @ptrcast([*]f32, &o[D]);
+  }
+}

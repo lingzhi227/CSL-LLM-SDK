@@ -1,0 +1,22 @@
+// one PE: csl/top8.csl on 128 values from the host; cycles of set, of the first 4 ids and of all 8
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const t8 = @import_module("../../csl/top8.csl");
+var z: [128]f32 align(8) = @zeros([128]f32);
+var out = @zeros([12]u32);
+var z_ptr: [*]f32 = &z; var out_ptr: [*]u32 = &out;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); t8.init(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  out[8] = now();
+  t8.set(&z);
+  out[9] = now();
+  for (@range(u16, 4)) |i| { out[i] = @as(u32, t8.pop()); }
+  out[10] = now();
+  for (@range(u16, 4)) |i| { out[4 + i] = @as(u32, t8.pop()); }
+  out[11] = now();
+  sys_mod.unblock_cmd_stream();
+}
+comptime { @export_symbol(z_ptr, "z"); @export_symbol(out_ptr, "out"); @export_symbol(f_init); @export_symbol(f_run); }

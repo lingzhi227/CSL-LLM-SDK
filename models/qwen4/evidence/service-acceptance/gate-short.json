@@ -1,0 +1,170 @@
+{
+ "spec": "e=dir:/projects/AgenticCSL/qwen4-wse3/data/q4,s=dir:/projects/AgenticCSL/qwen4-wse3/data/q4,t=dir:/projects/AgenticCSL/qwen4-wse3/data/table,k=e4m3,b=dir:/projects/AgenticCSL/qwen4-wse3/data/vocab:embed16,h=dir:/projects/AgenticCSL/qwen4-wse3/data/vocab:head",
+ "delta": 0.5,
+ "expert_ties_below": 0.01,
+ "texts": {
+  "request01": {
+   "steps": 55,
+   "strict": 54,
+   "near": 55,
+   "fails": [],
+   "near_ties": [
+    {
+     "step": 48,
+     "token": 777,
+     "gap": 0.0766,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    }
+   ]
+  },
+  "request02": {
+   "steps": 71,
+   "strict": 71,
+   "near": 71,
+   "fails": [],
+   "near_ties": []
+  },
+  "request03": {
+   "steps": 47,
+   "strict": 47,
+   "near": 47,
+   "fails": [],
+   "near_ties": []
+  },
+  "request04": {
+   "steps": 79,
+   "strict": 79,
+   "near": 79,
+   "fails": [],
+   "near_ties": []
+  },
+  "request05": {
+   "steps": 23,
+   "strict": 23,
+   "near": 23,
+   "fails": [],
+   "near_ties": []
+  },
+  "request06": {
+   "steps": 225,
+   "strict": 224,
+   "near": 224,
+   "fails": [],
+   "near_ties": [],
+   "expert_ties": [
+    {
+     "step": 112,
+     "token": 3702,
+     "gap": 0.5232,
+     "rank": 1,
+     "strict": false,
+     "near": false,
+     "layer": 31,
+     "router_gap": 0.00345,
+     "gap_after": 0.4813
+    }
+   ]
+  },
+  "request07": {
+   "steps": 127,
+   "strict": 126,
+   "near": 127,
+   "fails": [],
+   "near_ties": [
+    {
+     "step": 7,
+     "token": 1030,
+     "gap": 0.3785,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    }
+   ]
+  },
+  "request08": {
+   "steps": 290,
+   "strict": 290,
+   "near": 290,
+   "fails": [],
+   "near_ties": []
+  },
+  "request09": {
+   "steps": 17,
+   "strict": 17,
+   "near": 17,
+   "fails": [],
+   "near_ties": []
+  },
+  "request10": {
+   "steps": 137,
+   "strict": 137,
+   "near": 137,
+   "fails": [],
+   "near_ties": []
+  },
+  "request14": {
+   "steps": 28,
+   "strict": 28,
+   "near": 28,
+   "fails": [],
+   "near_ties": []
+  },
+  "request15": {
+   "steps": 13,
+   "strict": 12,
+   "near": 13,
+   "fails": [],
+   "near_ties": [
+    {
+     "step": 6,
+     "token": 220,
+     "gap": 0.2065,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    }
+   ]
+  },
+  "request16": {
+   "steps": 25,
+   "strict": 23,
+   "near": 24,
+   "fails": [],
+   "near_ties": [
+    {
+     "step": 9,
+     "token": 7892,
+     "gap": 0.4101,
+     "rank": 1,
+     "strict": false,
+     "near": true
+    }
+   ],
+   "expert_ties": [
+    {
+     "step": 13,
+     "token": 2250,
+     "gap": 0.5635,
+     "rank": 1,
+     "strict": false,
+     "near": false,
+     "layer": 14,
+     "router_gap": 0.00581,
+     "gap_after": 0.1226
+    }
+   ]
+  },
+  "request17": {
+   "steps": 4,
+   "strict": 4,
+   "near": 4,
+   "fails": [],
+   "near_ties": []
+  }
+ },
+ "tokens": 1141,
+ "failed": 0,
+ "expert_near_ties": 2
+}

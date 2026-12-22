@@ -1,0 +1,8 @@
+// none.csl: stands in for csl/vocab/arm.csl where there is no block.
+param NT: u16;
+param NB: u16;
+param cfg;
+param res;
+param first: [*]u32;
+param I: u16;
+param finished: fn() void;

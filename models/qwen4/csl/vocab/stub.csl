@@ -1,0 +1,117 @@
+// stub.csl: test only (gen/strip.py alone), stands in for the regions: a PE is one stream PE of the first region and
+//   the same one of the last. A model without layers but with a state, as a GDN layer has one: s(p) = s(p - 1) / 2 +
+//   embedding,  x = f16(s(p) wn),  s(0) = 0 (the first token does not count: then csl/vocab/stub_m.csl, M, can follow
+//   the state from its own messages) The state is kept in V versions (ring, position mod V) and follows the tag: a
+//   position fed again reads the version before it. A wrong token that is not taken back rightly, or one too many under
+//   way, changes the later outputs. The pass takes STAGE cycles before the next token is taken and x leaves DELAY
+//   cycles after the embedding came: several positions are under way behind each other.
+// Host symbols: h (f32): the last 16 values and the tag;  wn (f32);  stats (u32): passes, largest number of x waiting.
+param memcpy_params;
+param V: u16;
+param STAGE: u32; param DELAY: u32;
+param c;                             // .c_in .c_out
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+var h = @zeros([17]f32);
+var wn = @zeros([16]f32);
+var s = @zeros([16 * V]f32);
+var stats = @zeros([4]u32);
+var h_ptr: [*]f32 = &h;
+var wn_ptr: [*]f32 = &wn;
+var stats_ptr: [*]u32 = &stats;
+const Q: u16 = 16;                                   // more than positions under way
+var x = @zeros([8 * Q]u32);
+var due = @zeros([Q]u32);
+var made: u16 = 0; var gone: u16 = 0;                // mod 2^16, compared by difference
+var sending: bool = false;
+var took: u32 = 0;
+var taken: bool = false;
+const iq = @get_input_queue(2);
+const oq = @get_output_queue(2);
+const t_in = @get_local_task_id(8);
+const t_out = @get_local_task_id(9);
+const t_wait = @get_local_task_id(10);
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn at(v: [*]f32, i: u16, n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &v[i]), .extent = n });
+}
+
+fn arm() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{17} -> h[i] }),
+      @get_dsd(fabin_dsd, .{ .extent = 17, .input_queue = iq }),
+      .{ .async = true, .ut_id = @get_ut_id(2), .activate = t_in });
+}
+
+task got() void {
+  took = now();
+  taken = true;
+  stats[0] += 1;
+  const k = made & (Q - 1);
+  const tag = @as(u16, @bitcast(u32, h[16]) & 0xFFFFF);
+  const new = 16 * (tag & (V - 1)); const old = 16 * ((tag + V - 1) & (V - 1));
+  var t = @zeros([16]f32);
+  const tv = at(&t, 0, 16);
+  @fmuls(tv, at(&s, old, 16), 0.5);
+  @fadds(tv, tv, at(&h, 0, 16));
+  if (@bitcast(u32, h[16]) == 0) { @fmovs(tv, 0.0); }
+  @fmovs(at(&s, new, 16), tv);
+  @fmuls(tv, tv, at(&wn, 0, 16));
+  @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &x[8 * k]), .extent = 16 }), tv);
+  due[k] = took + DELAY;
+  made += 1;
+  if (@as(u32, made - gone) > stats[1]) { stats[1] = @as(u32, made - gone); }
+  @activate(t_wait);
+}
+
+task wait() void {
+  var again = false;
+  if (taken) {
+    if (now() - took >= STAGE) {
+      taken = false;
+      arm();
+    } else {
+      again = true;
+    }
+  }
+  if (!sending and made != gone) {
+    const k = gone & (Q - 1);
+    if (now() - due[k] < 0x80000000) {
+      sending = true;
+      @mov32(@get_dsd(fabout_dsd, .{ .extent = 8, .output_queue = oq }),
+          @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &x[8 * k]), .extent = 8 }),
+          .{ .async = true, .ut_id = @get_ut_id(3), .activate = t_out });
+    } else { again = true; }
+  }
+  if (again) { @activate(t_wait); }
+}
+
+task sent() void {
+  sending = false;
+  gone += 1;
+  @activate(t_wait);
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) {
+    armed = true;
+    tsc.enable_tsc();
+    arm();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(got, t_in);
+  @bind_local_task(sent, t_out);
+  @bind_local_task(wait, t_wait);
+  @initialize_queue(iq, .{ .color = @get_color(c.c_in) });
+  @initialize_queue(oq, .{ .color = @get_color(c.c_out) });
+  @export_symbol(h_ptr, "h");
+  @export_symbol(wn_ptr, "wn");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

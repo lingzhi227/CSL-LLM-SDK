@@ -1,0 +1,68 @@
+// rank.csl: ranking of the RS slots a slice is responsible for: scores, histogram, choice (no fabric, no tasks; twin:
+// ref/qsa_engine.py Pool.scores, bins; tests/micro/run_qsa_rank.py)
+// slots; words of a page's bitmap; where the histogram is made (64 f32)
+param RS: u16;
+param BW: u16;
+param hist: [*]f32;
+param si: [*]f32; param at: i16;  // the sums over the 128 dims [slot][head 4] of the RS slots are at si[at ..]
+
+const NB: u16 = 64;
+var rb: [RS]f32 align(16) = @zeros([RS]f32);                     // norm factors of the index keys
+var s: [RS + 2]f32 align(16) = @zeros([RS + 2]f32);              // the scores
+var v: [RS + 4]f32 align(16) = @zeros([RS + 4]f32);
+var qb: [RS]i16 align(16) = @zeros([RS]i16);
+var cnt: [NB + 2]i16 align(16) = @zeros([NB + 2]i16);            // [below | bins | above]
+var bm: [BW]u16 align(16) = @zeros([BW]u16);  // bit u mod 16 of word u div 16: slot u of the page is chosen
+
+// (always all RS slots: constant descriptors are a third of the code. A slot that does not exist gets a score that is
+// never counted and never chosen)
+const all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4 * RS} -> si[at + i] });
+const o = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{RS} -> s[i] });
+const t = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{RS} -> v[2 + i] });
+fn head(comptime h: i16, f: f32) void {
+  const x = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{RS} -> si[at + 4 * i + h] });
+  if (h == 0) {
+    @fmuls(o, x, f);
+  } else {
+    @fmuls(t, x, f);
+    @fadds(o, o, t);
+  }
+}
+
+noinline fn scores(ne: u16, riq: [*]f32) void {                  // s = r_b sum over the heads of max(r_iq sum, 0)
+  @fmaxs(all, all, 0.0);
+  head(0, riq[0]);
+  head(1, riq[1]);
+  head(2, riq[2]);
+  head(3, riq[3]);
+  @fmuls(o, o, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{RS} -> rb[i] }));
+  var e = ne; while (e < RS) : (e += 1) { s[e] = -1.0e30; }
+}
+
+fn inc(i: i16) void { cnt[@as(u16, i + 1)] += 1; }
+// bin = rne((s - lo) inv); below 0: not counted, above cap: in bin cap (round 1: the last; round 2: not counted)
+noinline fn histogram(lo: f32, inv: f32, cap: f32) void {
+  @mov16(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NB + 2} -> cnt[i] }), 0);
+  const x = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{RS} -> v[i] });
+  const b = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{RS} -> qb[i] });
+  @fsubs(x, o, lo);
+  @fmuls(x, x, inv);
+  @fmaxs(x, x, -1.0);
+  @fnegs(x, x);
+  @fmaxs(x, x, -cap);
+  @fnegs(x, x);
+  @fs2xp16(b, x);
+  @map(inc, b);
+  @xp162fs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NB} -> hist[i] }),
+      @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NB} -> cnt[i + 1] }));
+}
+
+const t16 = [16]u16{ 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768 }; var bit = t16;
+var th: f32 = 0.0; var u: u16 = 0;
+fn pick(x: f32) void { if (x >= th) { bm[u >> 4] |= bit[u & 15]; } u += 4; }
+// first: slot of the page of the first one (the group's slots are 4 apart)
+noinline fn choose(threshold: f32, first: u16) void {
+  @mov16(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{BW} -> bm[i] }), 0);
+  th = threshold; u = first;
+  @map(pick, o);
+}

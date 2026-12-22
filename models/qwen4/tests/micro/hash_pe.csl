@@ -1,0 +1,41 @@
+param memcpy_params;
+param M: [9]u16;
+param P: [16]u32;
+param EOT: u32;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const h = @import_module("../../csl/ngram_hash.csl", .{ .M = M, .P = P, .EOT = EOT });
+const K: u16 = 40;
+var toks = @zeros([3 * K]u32);
+var out = @zeros([16 * K]u32);
+var tm = @zeros([2]u32);
+var toks_ptr: [*]u32 = &toks;
+var out_ptr: [*]u32 = &out;
+var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void {
+  tsc.enable_tsc();
+  h.init();
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void {
+  tm[0] = now();
+  var k: u16 = 0;
+  while (k < K) : (k += 1) {
+    h.hash(toks[3 * k], toks[3 * k + 1], toks[3 * k + 2]);
+    for (@range(u16, 16)) |i| {
+      out[16 * k + i] = h.rows[i];
+    }
+  }
+  tm[1] = now(); sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(toks_ptr, "toks");
+  @export_symbol(out_ptr, "out");
+  @export_symbol(tm_ptr, "tm");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

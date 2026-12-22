@@ -1,0 +1,87 @@
+// the driver (csl/vocab/driver.csl) between a one-PE model (west; with SRC = 2 also the drafting layer M) and NL lookup
+// PEs (a column, east; used with SRC = 1)
+param NL: u16;
+param N: u16;
+param GMAX: u16;
+param LIMIT: u32;
+param STAGE: u32;
+param DELAY: u32;
+param MDELAY: u32;
+param SRC: u16;
+param FLIGHT: u32 = 39;
+const memcpy = @import_module("<memcpy/get_params>", .{ .width = 3, .height = NL });
+const ID = 0;
+const NO = 1;
+const SO = 2;
+const ASK = 3;
+const A0 = 4;
+const A1 = 5;
+const KD = 6;
+layout {
+  @set_rectangle(3, NL);
+  @set_tile_code(0, 0, "vocab_loop_pe.csl", .{ .memcpy_params = memcpy.get_params(0), .V = 8, .STAGE = STAGE,
+      .DELAY = DELAY, .MDELAY = MDELAY, .M = SRC == 2, .c_id = ID, .c_n = NO, .c_s = SO, .c_k = KD });
+  @set_tile_code(1, 0, "../../csl/vocab/driver.csl", .{
+    .memcpy_params = memcpy.get_params(1), .PMAX = 256, .LMAX = 2048, .GMAX = GMAX, .LIMIT = LIMIT, .FLIGHT = FLIGHT, .NR = 2, .SRC = SRC, .c = .{ .id = ID,
+        .r = [2]u16{ NO, SO }, .ask = ASK, .answer = A0, .kind = KD },
+    .res = .{ .oq_id = 2, .oq_ask = 3, .iq_r = [2]u16{ 2, 3 }, .iq_a = 4, .iq_k = 5, .ut_id = 2, .ut_r = [2]u16{ 3, 4 },
+        .ut_a = 5, .ut_k = 6, .t_id = 8, .t_r = [2]u16{ 9, 10 }, .t_a = 11, .t_k = 13, .t_go = 12 }
+    });
+  for (@range(u16, NL)) |y| {
+    if (y > 0) {
+      for (@range(u16, 2)) |x| {
+        @set_tile_code(x, y, "../../csl/vocab/idle.csl", .{ .memcpy_params = memcpy.get_params(x) });
+      }
+    }
+    @set_tile_code(2, y, "../../csl/vocab/lookup.csl", .{
+      .memcpy_params = memcpy.get_params(2), .N = N, .last = y == NL - 1, .c = .{ .down = ASK,
+          .in = if (y % 2 == 0) A1 else A0, .out = if (y % 2 == 0) A0 else A1 },
+      .res = .{ .iq = 2, .iq_up = 3, .oq = 2, .ut = 2, .ut_up = 3, .t = 8, .t_up = 9 } });
+  }
+  @set_color_config(1, 0, @get_color(ID), .{ .routes = .{ .rx = .{RAMP}, .tx = .{WEST} } });
+  @set_color_config(0, 0, @get_color(ID), .{ .routes = .{ .rx = .{EAST}, .tx = .{RAMP} } });
+  @set_color_config(0, 0, @get_color(NO), .{ .routes = .{ .rx = .{RAMP}, .tx = .{EAST} } });
+  @set_color_config(1, 0, @get_color(NO), .{ .routes = .{ .rx = .{WEST}, .tx = .{RAMP} } });
+  @set_color_config(0, 0, @get_color(SO), .{ .routes = .{ .rx = .{RAMP}, .tx = .{EAST} } });
+  @set_color_config(1, 0, @get_color(SO), .{ .routes = .{ .rx = .{WEST}, .tx = .{RAMP} } });
+  if (SRC == 2) {
+    @set_color_config(0, 0, @get_color(KD), .{ .routes = .{ .rx = .{RAMP}, .tx = .{EAST} } });
+    @set_color_config(1, 0, @get_color(KD), .{ .routes = .{ .rx = .{WEST}, .tx = .{RAMP} } });
+  }
+  @set_color_config(1, 0, @get_color(ASK), .{ .routes = .{ .rx = .{RAMP}, .tx = .{EAST} } });
+  @set_color_config(1, 0, @get_color(A0), .{ .routes = .{ .rx = .{EAST}, .tx = .{RAMP} } });
+  for (@range(u16, NL)) |y| {
+    if (y == 0) {
+      if (NL > 1) {
+        @set_color_config(2, y, @get_color(ASK), .{ .routes = .{ .rx = .{WEST}, .tx = .{ RAMP, SOUTH } } });
+      } else {
+        @set_color_config(2, y, @get_color(ASK), .{ .routes = .{ .rx = .{WEST}, .tx = .{RAMP} } });
+      }
+    }
+    else if (y < NL - 1) {
+      @set_color_config(2, y, @get_color(ASK), .{ .routes = .{ .rx = .{NORTH}, .tx = .{ RAMP, SOUTH } } });
+    } else {
+      @set_color_config(2, y, @get_color(ASK), .{ .routes = .{ .rx = .{NORTH}, .tx = .{RAMP} } });
+    }
+    const out = @get_color(if (y % 2 == 0) A0 else A1);
+    const in = @get_color(if (y % 2 == 0) A1 else A0);
+    if (y == 0) {
+      @set_color_config(2, y, out, .{ .routes = .{ .rx = .{RAMP}, .tx = .{WEST} } });
+    } else {
+      @set_color_config(2, y, out, .{ .routes = .{ .rx = .{RAMP}, .tx = .{NORTH} } });
+    }
+    if (y < NL - 1) { @set_color_config(2, y, in, .{ .routes = .{ .rx = .{SOUTH}, .tx = .{RAMP} } }); }
+  }
+  @export_name("wrong", [*]u32, true);
+  @export_name("mlog", [*]u32, true);
+  @export_name("mdelay", [*]u32, true);
+  @export_name("t", [*]u32, true);
+  @export_name("mp", [*]u32, true);
+  @export_name("seen", [*]u32, true);
+  @export_name("vctl", [*]u32, true);
+  @export_name("vprompt", [*]u32, true);
+  @export_name("vcnt", [*]u32, true);
+  @export_name("vlog", [*]u32, true);
+  @export_name("vlook", [*]u32, true);
+  @export_name("f_init", fn(i16)void); @export_name("f_run", fn()void);
+}

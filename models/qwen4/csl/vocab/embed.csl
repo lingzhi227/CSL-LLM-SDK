@@ -1,0 +1,61 @@
+// embed.csl: PE of the token embedding (docs/vocab.md): 16 hidden values of NT tokens, BITS bits each
+// (csl/vocab/values.csl).
+// [token, tag] comes to all PEs from the driver. The PE that holds the token gives its 16 values to the column's
+// reduce, all others zeros; csl/vocab/eroot.csl takes the sum.
+// Host symbols: vw (u16): (u32) the PE's first token, (f32) the factor of the scales, then the records;  stats (u32):
+// tokens seen, tokens answered, TSC of the last one.
+param memcpy_params;
+param NT: u16; param BITS: u16;
+param c_id: u16;
+param e_rd; param e_rd_res;
+param res;                           // .iq_id .ut_id .t_id
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const erd = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = e_rd, .res = e_rd_res });
+const WORDS: u16 = 4 + NT * (1 + BITS);
+var w: [WORDS + WORDS % 2]u16 align(8) = @zeros([WORDS + WORDS % 2]u16);
+var w_ptr: [*]u16 = &w;
+const vm = @import_module("values.csl", .{ .NT = NT, .BITS = BITS, .AT = 4, .w = &w });
+var stats = @zeros([3]u32);
+var stats_ptr: [*]u32 = &stats;
+var id = @zeros([2]u32);
+var e: [16]f32 align(8) = @zeros([16]f32);
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+
+fn next() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> id[i] }),
+      @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(res.iq_id) }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_id), .activate = @get_local_task_id(res.t_id) });
+}
+
+task got_id() void {
+  const own = @ptrcast([*]u32, &w);
+  const row = id[0] - own[0];                        // (below the first token: wraps to a large number)
+  stats[0] += 1; stats[2] = now();
+  if (row < @as(u32, NT)) { stats[1] += 1; vm.values(&e, @as(u16, row), @bitcast(f32, own[1])); }
+  else { @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> e[i] }), 0.0); }
+  erd.start(&e);
+}
+
+task sent() void { next(); }
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) {
+    armed = true;
+    tsc.enable_tsc();
+    next();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(got_id, @get_local_task_id(res.t_id));
+  @bind_local_task(sent, @get_local_task_id(e_rd_res.done));
+  @initialize_queue(@get_input_queue(res.iq_id), .{ .color = @get_color(c_id) });
+  @export_symbol(w_ptr, "vw");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

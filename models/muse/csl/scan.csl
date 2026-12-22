@@ -1,0 +1,120 @@
+// scan.csl — the arithmetic of a cache PE (csl/cache.csl): scores and values of a chunk of slots. No fabric, no tasks. tests/micro/scan_pe.csl runs it on one PE.
+//
+//   K[j][i], V[j][i]: f16, slot after slot, D = 16 dims of this PE's slice; i = 8 e + d, the order of the query columns' values (gen/pool.py k_order)
+//   T            the slice's packet as it comes from the row (csl/band.csl): [10 rows][NH + 2 columns] words. Column h + 1: the query of head h, rows 0 .. 4 its second half e = 1, rows 5 .. 9 the first:
+//                four words of two dims each and the half's sum of squares (f32).  Column 0: the new key's 8 words, its sum of squares, nothing.  Column NH + 1: the tag, nothing, the new value's 8 words
+//   sq_0, sq_1   the heads' sums of squares, two halves to be added
+//   untangle()   T -> q[i][h], contiguous over the heads
+//   scores       S[j][h] = sum over i of K[j][i] q[i][h]          in f16, i in order, one rounding per step; raw(m): as they are, the caller widens them
+//   sums         A[i][h] = sum over j of V[j][i] p[j][h]          in f16, j in order
+//   finish       part 0 or 1 of the dims of A, widened, times 2^(ks[h] / 128) PRE, into (first chunk) or onto acc
+//   wts          two chunks' weights: [ks, NH x i16 | p, f16 [j][h] | r of the new key f32]
+//
+// ks = (k + KB) << 7 goes to the exponent field of an f32 by an integer add. It is never negative (csl/weights.csl): a sum that is exactly zero becomes a tiny number, not garbage. The factor PRE = 2^-24,
+// which makes room for KB, is the multiplier of the widening.
+//
+// Speed (simulator): 108 cycles per slot for either product (16 operations of 16 elements, 4 elements per cycle and 3 cycles each; nothing in the operands' places changes that).
+// A descriptor built at run time costs 20 to 50 cycles, more than many of the operations; one that is known at compile time a cycle.
+param NH: u16;
+param CM: u16;                                       // longest chunk
+param PRE: f16;                                      // 2^-24
+const D: u16 = 16;
+const N: u16 = CM * NH;
+const NA: u16 = D * NH;
+const PARTS: u16 = 2;                                // the sums leave in two parts: the line is the slowest of the way back (2 cycles per word), the first part shall be on it early
+const NP: u16 = NA / PARTS;
+const WW: u16 = NH + N + 8;                          // i16 of a chunk's weights, rounded up to 8: the packet is NH + m NH + 2 long
+
+const TC: i16 = @as(i16, NH) + 2;                    // columns of T
+const PKT: u16 = 10 * (NH + 2);                      // words of a packet
+var T: [2 * PKT]f16 align(16) = @zeros([2 * PKT]f16);
+var q: [NA]f16 align(16) = @zeros([NA]f16);
+var s16: [N]f16 align(16) = @zeros([N]f16);
+var a16: [NA]f16 align(16) = @zeros([NA]f16);        // s16 and a16 are always left cleared
+var wts: [2 * WW]i16 align(16) = @zeros([2 * WW]i16);          // two chunks: one comes in while the other is used
+var acc: [NA]f32 align(16) = @zeros([NA]f32);        // the sums of the page, all chunks
+var zero = @zeros([1]f32);
+var highs = @zeros([1]i16);                          // (only a type for the descriptors of exponents)
+
+// Registers: destination id = first source's id in one operation. There are 14 ids, the PE's streams and FIFOs need most of them, so the kernels share three. FIFOs and 4D descriptors the compiler places take the low
+// extended registers, without a message if an explicit one is used twice: ours are the last ones.
+const pd = @get_dsr(dsr_dest, 2); const p0 = @get_dsr(dsr_src0, 2); const p1 = @get_dsr(dsr_src1, 2);             // the products: a slot's scores, q walking over the dims;  a16 walking over the dims, a slot's weights
+const wd = @get_dsr(dsr_dest, 4); const w0 = @get_dsr(dsr_src0, 4); const w1 = @get_dsr(dsr_src1, 4);             // untangle;  a part of the values, widened
+const xd = @get_dsr(dsr_dest, 5); const x0 = @get_dsr(dsr_src0, 5);                                              // the high halves of the values
+const k1 = @get_dsr(dsr_src1, 5);                                                                                // a chunk's exponents, once per dim
+const fixed = .{ .save_address = false };
+const walk = .{ .save_address = true };
+const slot = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> s16[i] });
+const dim = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> a16[i] });
+comptime {
+  const high = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NP} -> highs[2 * i] });
+  @load_to_dsr(xd, high, fixed);
+  @load_to_dsr(x0, high, fixed);
+  @load_to_dsr_xdsr_sr(k1, @get_xdsr(10), .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |i, h|{D / PARTS, NH} -> wts[h] }), fixed);
+}
+fn mac(x: f16) void { @fmach(pd, p0, p1, x); }
+fn off(p: [*]f16, i: u16) [*]f16 { return @ptrcast([*]f16, &p[i]); }
+fn h16(p: [*]f16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+
+var sq_0: mem1d_dsd; var sq_1: mem1d_dsd;
+fn init() void {                                     // the two halves of the squares, f32 views of T (a pointer cannot be cast before the start)
+  sq_0 = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &T[2 * (4 * (NH + 2) + 1)]), .extent = NH });
+  sq_1 = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &T[2 * (9 * (NH + 2) + 1)]), .extent = NH });
+}
+fn untangle() void {
+  @load_to_dsr(wd, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NA} -> q[i] }), fixed);
+  @load_to_dsr_xdsr_sr(w1, @get_xdsr(11), .{ @get_sr(13), @get_sr(14), @get_sr(15) }, @get_dsd(mem4d_dsd, .{ .tensor_access = |e, w, b, h|{2, 4, 2, NH} -> T[((5 - 5 * e + w) * TC + h + 1) * 2 + b] }), fixed);
+  @fmovh(wd, w1);
+}
+
+fn weights(odd: u16) [*]i16 { return @ptrcast([*]i16, &wts[odd * WW]); }
+fn raw(m: u16) mem1d_dsd { return h16(&s16, m * NH); }           // the scores of m slots, f16
+fn scores(k: [*]f16, m: u16) void {                  // m slots from k on
+  @load_to_dsr(pd, slot, fixed); @load_to_dsr(p0, slot, fixed);
+  @load_to_dsr(p1, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> q[i] }), walk);
+  var sp: [*]f16 = &s16;
+  var kd = h16(k, D);
+  var j: u16 = 0;
+  while (j < m) : (j += 1) {
+    @set_dsr_base_addr(pd, sp);
+    @set_dsr_base_addr(p0, sp);
+    @set_dsr_base_addr(p1, &q);
+    @map(mac, kd);
+    sp = off(sp, NH);
+    kd = @increment_dsd_offset(kd, D, f16);
+  }
+}
+fn clear_scores(m: u16) void { @fmovh(raw(m), 0.0); }
+
+fn sums(v: [*]f16, m: u16, odd: u16) void {          // a16 for m slots
+  @load_to_dsr(pd, dim, walk); @load_to_dsr(p0, dim, walk); @load_to_dsr(p1, dim, fixed);
+  var pp = @ptrcast([*]f16, &wts[odd * WW + NH]);
+  var vs = h16(v, D);
+  var j: u16 = 0;
+  while (j < m) : (j += 1) {
+    @set_dsr_base_addr(pd, &a16);
+    @set_dsr_base_addr(p0, &a16);
+    @set_dsr_base_addr(p1, pp);
+    @map(mac, vs);
+    pp = off(pp, NH);
+    vs = @increment_dsd_offset(vs, D, f16);
+  }
+}
+fn later() [*]f32 { return @ptrcast([*]f32, &T[4]); }        // part of a later chunk's values: in the packet's place, which is free until the next step; 4 words on: never in the bank of the sums they are added to
+fn finish(comptime i: u16, odd: u16, first: bool) void {       // part i of the chunk's sums, widened and with the chunk's exponents, into acc; the first chunk goes straight there
+  const at = @as(i16, i * NP);
+  const here = @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{NP} -> acc[at + j] });
+  @load_to_dsr(wd, here, fixed);
+  @load_to_dsr(w0, @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{NP} -> zero[0] }), fixed);
+  @load_to_dsr(w1, @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{NP} -> a16[at + j] }), fixed);
+  var to = @ptrcast([*]i16, &acc[i * NP]);
+  if (!first) { to = @ptrcast([*]i16, later()); @set_dsr_base_addr(wd, later()); }
+  const high = @ptrcast([*]i16, &to[1]);
+  @set_dsr_base_addr(xd, high); @set_dsr_base_addr(x0, high);
+  @set_dsr_base_addr(k1, weights(odd));
+  @fmachs(wd, w0, w1, PRE);
+  @add16(xd, x0, k1);
+  if (!first) { @fadds(here, here, @get_dsd(mem1d_dsd, .{ .base_address = later(), .extent = NP })); }
+}
+fn part(comptime i: u16) mem1d_dsd { const at = @as(i16, i * NP); return @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{NP} -> acc[at + j] }); }
+fn clear_values() void { @fmovh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NA} -> a16[i] }), 0.0); }

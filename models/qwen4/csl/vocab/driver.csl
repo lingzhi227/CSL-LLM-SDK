@@ -1,0 +1,420 @@
+// driver.csl: the token loop (docs/vocab.md). One PE.
+//
+// It sends [token, tag] to all embedding PEs (and to the hash PEs of the n-gram table): the token's embedding goes into
+// the first region, the tag travels with it. Bits 19 .. 0 of the tag are the position, the others are 0. The results
+// [logit, token] come back from the pick columns, one pair per column and position, in order; the best of them is the
+// position's: the larger logit, then the lower token.
+// The host writes a prompt, launches f_run, which returns at once, polls vcnt and reads vlog: it is not in the loop.
+//
+// A turn. Place g = the g-th token after the prompt, at position base + n_prompt + g. Its token is certain when the
+//   result of the position before it has come back. The results of earlier prompt positions are counted and dropped.
+//   The turn ends at a stop token, after max_new tokens (the host may lower vctl[1] during the turn to end it early),
+//   when the context is full, or when no logit is a number.
+//   The last token is not fed: the next turn's prompt starts with it.
+//
+// Proposed tokens. A result comes back after 40 regions, and 39 of them are idle while one token is under way. So more
+//   tokens can follow it for free. `tok` is the queue: the certain tokens and behind them, up to place `have`, proposed
+//   ones. They are fed like certain ones, at most `room` = min(vctl[5], GMAX) places beyond the last certain one. When
+//   a result comes, its place's proposal is right or wrong; a wrong one takes everything behind it back: proposals are
+//   dropped, positions already fed on them are marked (`stale`): their results are ignored, and the right token is fed
+//   with the position of the wrong one. The regions need no other word, their states follow the tag: they keep V = 8
+//   versions, so GMAX = 7 (the newest wrong position is then 6 behind the one that is fed again). The output does not
+//   depend on proposals.
+// Who proposes is a module (`src`): csl/vocab/guess_m.csl, the model's own drafting layer M;
+// csl/vocab/guess_lookup.csl, earlier places of the conversation; guess_none.csl. Its part:
+//     init()                          once, at f_init
+//     certain(token, position)        every certain token of the conversation as soon as it is known, in order (a
+//       position may be written again after a turn's end)
+//     passed(token, q, ask, serial)   the result of position q - 1 has come back and `token` is the certain token at q,
+//           of the prompt or generated: every position once, in order. ask: the token is the chain's end and nobody has
+//           been asked about it. Returns true if the question went out with it
+//     want(serial, known, tail, q, proposed)   please propose what follows the chain's end; tail[0 .. 2]: the chain's
+//           last tokens, newest first; known: certain tokens of the conversation so far; q: position of the chain's
+//           end; proposed: the end is a proposal
+//   and it calls propose(serial, token): the chain's end is numbered, every token added and every taking back gives it
+//   a new number; a proposal for an old end is dropped (false). A source that has several tokens in a row calls
+//   propose(s, a), propose(s + 1, b), ... M's messages go out by post(token, tag) on the tokens' own color, before
+//   waiting tokens (docs/design.md section 6 has the tag's bits); its answers come through the head like results. The
+//   gate tells the kind of every vector that the head takes, 0 a result, 1 an answer of M, in the order in which the
+//   results come.
+//
+// f_init(op): 0 start, 1 new conversation at position 0. Only while no token is under way (vcnt[2] = 1). Questions to M
+// may be under way then and when a turn ends: their answers are for an old end.
+// Host symbols: vprompt (u32); vctl (u32): [n_prompt, max_new, stop token 0, 1, 2, proposals under way at most, cycles
+// between two tokens at least (0: as fast as they are taken), 0];
+//   vcnt (u32): [results, generated, done, TSC at the turn's start, proposals fed, right ones among them, position of
+//         the turn's first token, position of the next turn's, why the turn ended (1 stop token, 2 max_new, 3 context
+//         full, 4 no logit is a number), positions fed and taken back; since the start: questions to M, answers,
+//         answers for an old end, messages lost (must be 0), questions that went on from a draft when a certain token
+//         came, questions under way when the last turn ended];
+//   vlog (u32): per generated token [id, TSC] (a ring of LMAX tokens).
+param memcpy_params;
+param PMAX: u16;                     // prompt buffer
+param LMAX: u16;                     // token log, a power of two
+param GMAX: u16;                     // proposals under way at most: the regions' state versions less one
+param LIMIT: u32;                    // positions of the context
+// tokens under way at most (fed, no result yet): no more than the regions hold, one each, so that the first region
+// takes every token that is fed. A token that stood in front of it would hold up the messages to M behind it, and M's
+// ring may be what the regions wait for (csl/stream.csl, ring_take)
+param FLIGHT: u32;
+param NR: u16;  // results per position, 1 .. 5: one per pick column of the head's blocks, wherever they are
+param SRC: u16;                      // who proposes: 0 nobody, 1 the lookup PEs, 2 the drafting layer M
+param c;                             // .id .r [NR] .ask .answer .kind
+param res;                           // .oq_id .oq_ask .iq_r [NR] .iq_a .iq_k, .ut_* and .t_* of each, .t_go
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const M: bool = SRC == 2;
+const src = @import_module(if (SRC == 1) "guess_lookup.csl" else if (M) "guess_m.csl" else "guess_none.csl",
+    .{ .propose = propose, .post = post, .c = c, .res = res });
+
+const RING: u16 = 32;                                // more than GMAX + 1
+var prompt: [PMAX]u32 = @zeros([PMAX]u32);
+var ctl = @zeros([8]u32);
+var cnt = @zeros([16]u32);
+var log = @zeros([2 * LMAX]u32);
+var prompt_ptr: [*]u32 = &prompt;
+var ctl_ptr: [*]u32 = &ctl;
+var cnt_ptr: [*]u32 = &cnt;
+var log_ptr: [*]u32 = &log;
+
+var t_words = @zeros([2]u32);
+noinline fn now() u32 {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+  return t_words[0];
+}
+
+var running: bool = false;
+var ending: bool = false;                            // the turn is over, taken-back positions are still under way
+var id_busy: bool = false;                           // a token is on its way out
+var waiting: bool = false;                           // t_go will come
+var sent_at: u32 = 0;                                // TSC of the last token
+var base: u32 = 0;                                   // position of this turn's first token
+var fed: u32 = 0;                                    // tokens of this turn sent out (those taken back not counted)
+var stale: u32 = 0;                                  // results to ignore
+var have: u32 = 0;                                   // places with a token: cnt[1] certain ones, then proposed ones
+var tok = @zeros([RING]u32);                         // by place
+var known = @zeros([3]u32);                          // the last certain tokens of the conversation, newest first
+var tail = @zeros([3]u32);                           // the chain's last tokens, proposals included
+var serial: u32 = 0;                                 // number of the chain's end
+var wanted: bool = false;                            // the source has been asked about this end
+var word2 = @zeros([2]u32);
+var ignored: bool = false;                           // (a value that is not needed)
+
+fn push(a: [*]u32, x: u32) void {
+  a[2] = a[1];
+  a[1] = a[0];
+  a[0] = x;
+}
+
+fn room() u32 { return if (ctl[5] < @as(u32, GMAX)) ctl[5] else @as(u32, GMAX); }
+fn new_end() void { serial += 1; wanted = false; }
+
+const t_id = @get_local_task_id(res.t_id);
+const t_go = @get_local_task_id(res.t_go);
+
+// ---- tokens and messages out ----
+const QM: u16 = 64;  // messages to M that wait: more than results can come while one is held up
+var mq = @zeros([if (M) 2 * QM else 2]u32);
+var mq_made: u16 = 0; var mq_gone: u16 = 0;          // mod 2^16, compared by difference
+fn out(x: u32, tag: u32) void {
+  word2[0] = x; word2[1] = tag;
+  id_busy = true;
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 2, .output_queue = @get_output_queue(res.oq_id) }),
+      @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> word2[i] }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_id), .activate = t_id });
+}
+
+fn kick() void { if (!waiting) { waiting = true; @activate(t_go); } }
+fn post(x: u32, tag: u32) void {                     // a message to M
+  if (M) {
+    if (mq_made - mq_gone >= QM) { cnt[13] += 1; return; }
+    const i = 2 * (mq_made & (QM - 1));
+    mq[i] = x; mq[i + 1] = tag;
+    mq_made += 1;
+    if (!id_busy) { kick(); }
+  }
+}
+
+fn next() void {  // messages to M before tokens: they are few, and a token has to wait for the first region anyway
+  if (id_busy) { return; }
+  if (M) {
+    if (mq_made != mq_gone) {
+      const i = 2 * (mq_gone & (QM - 1));
+      mq_gone += 1;
+      out(mq[i], mq[i + 1]);
+      return;
+    }
+  }
+  feed();
+}
+
+fn feed() void {                                     // the next token, if it is certain or proposed
+  if (id_busy or waiting or !running or fed - cnt[0] >= FLIGHT) { return; }
+  const n = ctl[0];
+  const g = fed - n;                                 // its place (behind the prompt)
+  if (fed >= n) {
+    if (g >= have) { return; }
+    if (g >= cnt[1] and (g >= cnt[1] + room() or base + fed >= LIMIT)) { return; }
+  }
+  if (now() - sent_at < ctl[6]) { kick(); return; }
+  var x: u32 = 0;
+  if (fed < n) {
+    x = prompt[@as(u16, fed)];
+    push(&known, x);
+  } else {
+    x = tok[@as(u16, g) & (RING - 1)];
+    if (g >= cnt[1]) { cnt[4] += 1; }
+  }
+  const p = base + fed;
+  fed += 1;
+  sent_at = now();
+  out(x, p);
+  if (fed > n) { return; }
+  // the last result of the turn before: its position is passed now that the token behind it is known
+  if (fed == 1 and base > 0) { ignored = src.passed(x, base, false, 0); }
+  src.certain(x, p);                                 // (last: a source may keep the driver waiting)
+  // the prompt's end is the chain's
+  if (fed == n) {
+    tail[0] = known[0];
+    tail[1] = known[1];
+    tail[2] = known[2];
+    new_end();
+    ignored = more();
+  }
+}
+
+task id_out() void { id_busy = false; next(); }
+task go() void { waiting = false; next(); }
+
+// ---- proposals ----
+fn may_ask() bool {  // one more token behind the chain's end may be fed, and the end's own position exists
+  return running and have < cnt[1] + room() and base + ctl[0] + have <= LIMIT;
+}
+
+fn more() bool {                                     // ask for a token behind the chain's end, if there is room for one
+  if (wanted or fed < ctl[0] or !may_ask()) { return false; }
+  wanted = true;
+  src.want(serial, base + ctl[0] + cnt[1], &tail, base + ctl[0] + have - 1, have > cnt[1]);
+  return true;
+}
+
+fn propose(s: u32, x: u32) bool {
+  if (s != serial or !running or have >= cnt[1] + room()) { return false; }
+  tok[@as(u16, have) & (RING - 1)] = x;
+  have += 1;
+  push(&tail, x);
+  new_end();
+  next();
+  ignored = more();
+  return true;
+}
+
+// ---- results ----
+var from = @zeros([2 * NR]u32);                      // [logit, token] of every pick column
+var missing: u16 = NR;
+fn listen(comptime k: u16) void {
+  if (k < NR) {
+    @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> from[if (k < NR) 2 * @as(i16, k) + i else 0] }),
+        @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(if (k < NR) res.iq_r[k] else 2) }),
+           .{ .async = true, .ut_id = @get_ut_id(if (k < NR) res.ut_r[k] else 2),
+               .activate = @get_local_task_id(if (k < NR) res.t_r[k] else res.t_id) });
+  }
+}
+
+fn arm_results() void {
+  missing = NR;
+  listen(0);
+  listen(1);
+  listen(2);
+  listen(3);
+  listen(4);
+}
+
+task in0() void { one(); }
+task in1() void { one(); }
+task in2() void { one(); }
+task in3() void { one(); }
+task in4() void { one(); }
+fn one() void {
+  missing -= 1;
+  if (missing == 0) { best(); }
+}
+
+// kinds of the vectors that the head has taken (M only)
+const KR: u16 = 16;                                  // more than vectors between the gate and the driver
+var kinds = @zeros([KR]u16);
+var k_made: u16 = 0; var k_gone: u16 = 0;
+var k_word = @zeros([1]u32);
+fn listen_kind() void {
+  if (M) {
+    @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> k_word[i] }),
+        @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(if (M) res.iq_k else 2) }),
+           .{ .async = true, .ut_id = @get_ut_id(if (M) res.ut_k else 2),
+               .activate = @get_local_task_id(if (M) res.t_k else res.t_id) });
+  }
+}
+
+task kind_in() void {
+  kinds[k_made & (KR - 1)] = @as(u16, k_word[0]);
+  k_made += 1;
+  listen_kind();
+  if (missing == 0) { best(); }                      // a result waited for it
+}
+
+fn best() void {
+  if (M and k_made == k_gone) { return; }            // its kind is not here yet: kind_in comes back
+  var top = @bitcast(f32, from[0]); var id = from[1];
+  var k: u16 = 1;
+  while (k < NR) : (k += 1) {                        // the larger logit, then the lower token
+    const v = @bitcast(f32, from[2 * k]);
+    if (v > top or (v == top and from[2 * k + 1] < id)) { top = v; id = from[2 * k + 1]; }
+  }
+  arm_results();
+  const number = top > -3.0e38;
+  if (M) {
+    const draft = kinds[k_gone & (KR - 1)] == 1;
+    k_gone += 1;
+    if (draft) {
+      src.answer(id, number);
+      counts();
+      return;
+    }
+  }
+  result(id, number);
+  counts();
+}
+
+fn counts() void {
+  cnt[10] = src.questions;
+  cnt[11] = src.answers;
+  cnt[12] = src.old;
+}
+
+const LOG_MASK: u32 = @as(u32, LMAX - 1);
+fn result(id: u32, number: bool) void {              // one per position, in order
+  if (stale > 0) {
+    stale -= 1;
+    if (stale == 0 and ending) { end_turn(); }
+    return;
+  }
+  if (!running) { return; }
+  cnt[0] += 1;
+  if (cnt[0] < ctl[0]) {                             // the prompt is not finished: not a generated token
+    ignored = src.passed(prompt[@as(u16, cnt[0])], base + cnt[0], false, 0);
+    next();                                          // (FLIGHT may have held the next token)
+    return;
+  }
+  const g = cnt[1];
+  const at = @as(u16, g & LOG_MASK) * 2;
+  log[at] = id;
+  log[at + 1] = now();
+  cnt[1] = g + 1;
+  const ahead = fed - (ctl[0] + g);                  // positions fed in this place and behind it
+  const p = base + ctl[0] + g;                       // its position
+  var why: u32 = 0;
+  if (id == ctl[2] or id == ctl[3] or id == ctl[4]) { why = 1; }
+  else if (cnt[1] >= ctl[1]) { why = 2; }
+  else if (p >= LIMIT) { why = 3; }                  // there is no position for this token
+  if (!number) { why = 4; }
+  if (why > 0) {
+    cnt[8] = why;
+    running = false;
+    ending = true;
+    take_back(ahead);
+    src.certain(id, p);
+    if (stale == 0) { end_turn(); }
+    return;
+  }
+  push(&known, id);
+  if (have > g and tok[@as(u16, g) & (RING - 1)] == id) {
+    if (ahead > 0) { cnt[5] += 1; }
+  } else {
+    take_back(ahead);
+    tok[@as(u16, g) & (RING - 1)] = id;
+    have = g + 1;
+    tail[0] = known[0];
+    tail[1] = known[1];
+    tail[2] = known[2];
+    new_end();
+  }
+  next();
+  src.certain(id, p);
+  if (src.passed(id, p, !wanted and have == g + 1 and may_ask(), serial)) { wanted = true; }
+  if (more() and have > cnt[1]) { cnt[14] += 1; }
+}
+
+// the n positions fed last
+fn take_back(n: u32) void {
+  stale = n;
+  fed -= n;
+  cnt[9] += n;
+}
+
+fn end_turn() void {
+  ending = false;
+  cnt[15] = src.questions - src.answers;             // questions to M under way when the turn ended
+  base += ctl[0] + cnt[1] - 1;
+  cnt[7] = base;
+  cnt[2] = 1;
+}
+
+// ---- turns ----
+fn f_run() void {
+  cnt[0] = 0;
+  cnt[1] = 0;
+  cnt[2] = 0;
+  cnt[3] = now();
+  cnt[4] = 0;
+  cnt[5] = 0;
+  cnt[6] = base;
+  cnt[8] = 0;
+  cnt[9] = 0;
+  fed = 0; have = 0;
+  new_end();
+  sent_at = cnt[3] - ctl[6];
+  running = true;
+  kick();
+  sys_mod.unblock_cmd_stream();
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) {
+    armed = true;
+    tsc.enable_tsc();
+    arm_results();
+    listen_kind();
+    src.init();
+  }
+  base = 0;
+  known[0] = 0;
+  known[1] = 0;
+  known[2] = 0;
+  cnt[7] = 0;
+  cnt[2] = 1;
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @comptime_assert(NR >= 1 and NR <= 5 and GMAX + 1 < RING and (LMAX & (LMAX - 1)) == 0);
+  @bind_local_task(id_out, t_id);
+  @bind_local_task(in0, @get_local_task_id(res.t_r[0]));
+  if (NR > 1) { @bind_local_task(in1, @get_local_task_id(res.t_r[1])); }
+  if (NR > 2) { @bind_local_task(in2, @get_local_task_id(res.t_r[2])); }
+  if (NR > 3) { @bind_local_task(in3, @get_local_task_id(res.t_r[3])); }
+  if (NR > 4) { @bind_local_task(in4, @get_local_task_id(res.t_r[4])); }
+  @bind_local_task(go, t_go);
+  @initialize_queue(@get_output_queue(res.oq_id), .{ .color = @get_color(c.id) });
+  if (M) {
+    @bind_local_task(kind_in, @get_local_task_id(res.t_k));
+    @initialize_queue(@get_input_queue(res.iq_k), .{ .color = @get_color(c.kind) });
+  }
+  for (@range(u16, NR)) |k| { @initialize_queue(@get_input_queue(res.iq_r[k]), .{ .color = @get_color(c.r[k]) }); }
+  @export_symbol(prompt_ptr, "vprompt");
+  @export_symbol(ctl_ptr, "vctl");
+  @export_symbol(cnt_ptr, "vcnt");
+  @export_symbol(log_ptr, "vlog");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

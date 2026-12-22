@@ -1,0 +1,35 @@
+// csl/weights.csl on one PE: one or two chunks, with the cycles of every step (run_weights.py)
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const NH: u16 = 16; const CM: u16 = 16; const N: u16 = NH * CM;
+const wt = @import_module("../../csl/weights.csl", .{ .NH = NH, .CM = CM, .E2 = 0.00064, .CY = 5.583229808240288, .RK = 11.313708498984761, .KB = 64,
+  .poly = .{ .c1 = 0.6931217908859253, .c2 = 0.240247443318367, .c3 = 0.05591786280274391, .c4 = 0.009570102207362652 } });
+const PW: u16 = (NH + N) / 2 + 4;
+var inp: [NH + 2 + 2 * N]f32 align(16) = @zeros([NH + 2 + 2 * N]f32);          // sums of squares, scores of two chunks
+var cfg = @zeros([4]u32);                            // slots of the chunks, new, hide (of the last chunk)
+var pk: [2 * PW]u32 align(16) = @zeros([2 * PW]u32);
+var tm = @zeros([12]u32);
+var inp_ptr: [*]f32 = &inp; var cfg_ptr: [*]u32 = &cfg; var pk_ptr: [*]u32 = &pk; var l_ptr: [*]f32 = &wt.l; var r_ptr: [*]f32 = &wt.r; var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_run() void {
+  tsc.enable_tsc();
+  const m0 = @as(u16, cfg[0]); const m1 = @as(u16, cfg[1]); const new = @as(u16, cfg[2]); const hide = @as(u16, cfg[3]);
+  @fmovs(wt.f32_at(&wt.y0, N), wt.f32_at(@ptrcast([*]f32, &inp[NH + 2]), N));
+  @fmovs(wt.f32_at(&wt.y1, N), wt.f32_at(@ptrcast([*]f32, &inp[NH + 2 + N]), N));
+  wt.init();
+  @fmovs(wt.f32_at(&wt.hdr, NH + 2), wt.f32_at(&inp, NH + 2));
+  tm[0] = now(); wt.factors();
+  tm[1] = now(); wt.spread(m0);
+  tm[2] = now(); wt.ready(false, m0, &pk);
+  tm[3] = now(); wt.weigh(false, m0, if (m1 == 0) new else wt.NONE, if (m1 == 0) hide else wt.NONE, &pk);
+  tm[4] = now(); wt.sum_up(true, m0, &pk);
+  tm[5] = now();
+  if (m1 > 0) { wt.ready(true, m1, @ptrcast([*]u32, &pk[PW])); tm[6] = now(); wt.weigh(true, m1, new, hide, @ptrcast([*]u32, &pk[PW])); tm[7] = now(); wt.sum_up(false, m1, @ptrcast([*]u32, &pk[PW])); tm[8] = now(); }
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(inp_ptr, "inp"); @export_symbol(cfg_ptr, "cfg"); @export_symbol(pk_ptr, "pk"); @export_symbol(l_ptr, "l"); @export_symbol(r_ptr, "r"); @export_symbol(tm_ptr, "tm");
+  @export_symbol(f_run);
+}

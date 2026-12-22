@@ -1,0 +1,34 @@
+// reduce.csl: a PE's part of a tree reduce of f32 vectors, run-time lengths, with a call when the PE's program is free again. Same roles, routes and numbers as the reduce of
+// framework/csl/lib/collectives.csl (non-root PEs only); cfg and res as there.
+//
+// A PE that leads a segment adds its segment's sums first (phase 1) and then passes on, adding them to the stream of the other leaders (phase 2). Between the two a task must run: if the program is busy
+// with something long then, the whole line waits. So before `free()` is called no long task should start, and after it a long task costs the line nothing: what is left runs on the microthread.
+param cfg;
+param res;
+param free: fn() void;               // called in start_n (a PE without a segment) or in the task between the phases
+
+var len: u16 = 0;
+var y: [*]f32;
+fn mem() mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = y, .extent = len }); }
+fn fin(comptime q: u16) fabin_dsd { return @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = cfg.n, .input_queue = @get_input_queue(q) }), len); }
+const out = @get_dsd(fabout_dsd, .{ .extent = cfg.n, .output_queue = @get_output_queue(res.oq) });
+
+fn start_n(a: [*]f32, n: u16) void {                 // a must stay untouched until the task res.done
+  y = a; len = n;
+  if (cfg.acc) {
+    @fadds(mem(), mem(), fin(res.iq_acc), .{ .async = true, .ut_id = @get_ut_id(res.ut), .activate = @get_local_task_id(res.step) });
+  } else { pass_on(); }
+}
+fn pass_on() void {
+  if (cfg.fwd) { @fadds(@set_dsd_length(out, len), mem(), fin(res.iq_fwd), .{ .async = true, .ut_id = @get_ut_id(res.ut), .activate = @get_local_task_id(res.done) }); }
+  else { @fmovs(@set_dsd_length(out, len), mem(), .{ .async = true, .ut_id = @get_ut_id(res.ut), .activate = @get_local_task_id(res.done) }); }
+  free();
+}
+task step() void { pass_on(); }
+
+comptime {
+  @comptime_assert(cfg.is_reduce and cfg.out);
+  if (cfg.acc) { @bind_local_task(step, @get_local_task_id(res.step)); @initialize_queue(@get_input_queue(res.iq_acc), .{ .color = @get_color(cfg.c_acc) }); }
+  if (cfg.fwd) { @initialize_queue(@get_input_queue(res.iq_fwd), .{ .color = @get_color(cfg.c_fwd) }); }
+  @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(cfg.c_out) });
+}

@@ -1,0 +1,58 @@
+// wfill.csl: the ring of the window layers: which page and slot a position has, and what a page may see (docs/design.md section 6). No fabric, no tasks.
+//
+// P pages (one per pool row), S slots each: position t is at entry t mod (P S), entry e on page e mod P, slot e div P. The WIN newest positions are visible. The ring has a few more
+// entries than the window (P S - WIN <= P of them), so positions fed on a guess that turned out wrong overwrite nothing that is needed when the conversation goes back.
+// to(p) moves on to position p: one step forward (the normal case) and a few back are cheap, anything else counts from 0.
+param P: u16;
+param S: u16;
+param WIN: u16;
+const RING: u16 = P * S;
+const OVER: u16 = RING - WIN;
+
+var row: u16 = 0;                                    // this PE's page
+var t: u32 = 0;
+var um: u16 = 0;                                     // page and slot of position t
+var ud: u16 = 0;
+const NONE: u16 = 0xFFFF;
+var filled: u16 = 0;                                 // slots of this page that hold a position <= t (or an older one that is still there)
+var mine: u16 = NONE;                                // the slot of position t, if it is on this page
+var old: u16 = NONE;                                 // the slot that is filled but has left the window, if there is one
+
+fn look() void {
+  filled = if (t + 1 >= @as(u32, RING)) S else ud + (if (row <= um) @as(u16, 1) else 0);
+  mine = if (row == um) ud else NONE;
+  old = NONE;
+  if (t + 1 > @as(u32, WIN)) {
+    const ahead = if (row > um) row - um else row + P - um;          // this page's next entry after position t's
+    if (ahead <= OVER) {
+      const s = if (row > um) ud else (if (ud + 1 == S) @as(u16, 0) else ud + 1);
+      if (s < filled) { old = s; }
+    }
+  }
+}
+fn fwd() void {
+  t += 1; um += 1;
+  if (um == P) { um = 0; ud += 1; if (ud == S) { ud = 0; } }
+}
+fn back() void {
+  t -= 1;
+  if (um > 0) { um -= 1; return; }
+  um = P - 1;
+  ud = if (ud == 0) S - 1 else ud - 1;
+}
+fn to(p: u32) void {
+  if (p == t + 1) {
+    fwd();
+  } else if (p <= t and t - p <= @as(u32, P)) {
+    while (t > p) { back(); }
+  } else {
+    t = p;
+    var e = p;
+    while (e >= @as(u32, 16) * @as(u32, RING)) { e -= @as(u32, 16) * @as(u32, RING); }
+    while (e >= @as(u32, RING)) { e -= @as(u32, RING); }
+    ud = 0;
+    while (e >= @as(u32, P)) { e -= @as(u32, P); ud += 1; }
+    um = @as(u16, e);
+  }
+  look();
+}

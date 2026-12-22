@@ -1,0 +1,76 @@
+// feed.csl: test only (gen/qsa.py --front feed): row 0, makes the packets that a band PE would send into a trunk, from
+// a pseudo-random sequence that the test repeats (tests/test_qsa.py Feed).
+// Host symbol vin (u32) [8]: [seed | first position | every | back | lo | 1 / width | steps of the next f_run | -]:
+// step i is position first + i - back (i / every), so that every `every` steps the last `back` positions are taken back
+// (every = 0: never). f_init(1) starts the sequence, f_run() sends the packets of vin[6] steps as fast as they are
+// taken.
+param memcpy_params;
+param n: u16;                        // words of the packet: 202 index and KV packets, 27 norm packet, 0 nothing
+param colour: u16; param W: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const L: u16 = if (n > 0) n else 1;
+const t_out = @get_local_task_id(8);
+const oq = @get_output_queue(2);
+var vin = @zeros([8]u32); var vin_ptr: [*]u32 = &vin;
+var pk = @zeros([L]u32);
+var sd: u16 = 0;
+var i: u32 = 0;
+var left: i16 = 0;
+fn next() u16 { sd = sd * 25173 + 13849; return sd; }
+fn some() u16 { return (next() & 0x87FF) | 0x3800; }
+// (@map calls the function once more than there are elements: every array starts from a seed of its own)
+fn words(p: [*]u32, k: u16) void {
+  @map(some, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, p), .extent = 2 * k })); }
+fn send() void {
+  if (n == 0) { return; }
+  const t = vin[1] + i - (if (vin[2] > 0) vin[3] * (i / vin[2]) else 0);
+  sd = @as(u16, (vin[0] + i * 7919) & 0xFFFF); const s0 = sd;
+  i += 1;
+  const b = t >> 2; const tag = ((b % @as(u32, W)) << 16) | (b / @as(u32, W));
+  if (n > 100) {
+    words(&pk, 40);
+    pk[if (n > 41) 40 else 0] = t;
+    pk[if (n > 41) 41 else 0] = tag;
+    sd = s0 ^ 0x5A5A;
+    words(@ptrcast([*]u32, &pk[if (n > 42) 42 else 0]), 160);
+  } else {
+    for (@range(u16, L)) |k| { pk[k] = 0x3F000000 + (@as(u32, next()) << 8); }  // 0.5 .. 2;  the 16 r_q 0.125 .. 0.5
+    for (@range(u16, if (n == 27) 16 else 0)) |k| { pk[9 + k] -= 0x01000000; }
+    pk[0] = t;
+    pk[if (L > 1) 1 else 0] = tag;
+    pk[if (L > 3) 3 else 0] = vin[4];
+    pk[if (L > 4) 4 else 0] = vin[5];
+  }
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = L, .output_queue = oq }),
+      @get_dsd(mem1d_dsd, .{ .tensor_access = |k|{L} -> pk[k] }),
+      .{ .async = true, .ut_id = @get_ut_id(2), .activate = t_out });
+}
+
+task sent() void {
+  left -= 1;
+  if (left > 0) {
+    send();
+  } else {
+    sys_mod.unblock_cmd_stream();
+  }
+}
+
+fn f_init(op: i16) void { i = 0; sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  left = @as(i16, vin[6]);
+  if (n == 0) {
+    sys_mod.unblock_cmd_stream();
+  } else {
+    send();
+  }
+}
+
+comptime {
+  @bind_local_task(sent, t_out);
+  if (n > 0) {
+    @initialize_queue(oq, .{ .color = @get_color(colour) });
+  }
+  @export_symbol(vin_ptr, "vin");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

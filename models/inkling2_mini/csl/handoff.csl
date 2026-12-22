@@ -1,0 +1,93 @@
+// handoff.csl: the bundle of a visit (97 words) from the region before and to the next one (docs/design.md section 3). Module of csl/stream.csl and csl/root.csl.
+//
+// A bundle has two parts: EN words that are final when the last block's mixing is done, long before the visit ends, and the rest (the sum h). A region works ahead with the first part while the region before still makes the second.
+//   receive()        arms both receives into `bundle`, one after the other: `first` is called when the first part is here, `all` when everything is.
+//   early(leaves, tag) the first part is final: send a copy of it; false: the copy of the visit before has not left yet, `freed` is called when it has.
+//   late()           the rest is final: send a copy, so the PE can take the next bundle at once; false: early() has not succeeded yet.
+// Both parts of a bundle leave in order on one color. Nothing else paces the regions: back-pressure. A region with two ways out (the last one of the loop) sends a bundle that `leaves` the loop on .c_alt, to the region after it.
+// EN = 97: one part only (the root PE); late() then has nothing to send.
+param bundle: [*]u32;
+param EN: u16;
+param ho;                            // .recv .c_in;  .send .c_out;  .alt .c_alt
+param res;                           // .iq .ut_in .t_in;  .oq .oq_alt .ut_out .t_out
+param first: fn() void;
+param all: fn() void;
+param freed: fn() void;
+
+const N: u16 = 97;
+const LN: u16 = N - EN;
+const iq = @get_input_queue(if (ho.recv) res.iq else 2);
+const oq = @get_output_queue(if (ho.send) res.oq else 2);
+const oq_alt = @get_output_queue(if (ho.alt) res.oq_alt else 2);
+const t_in = @get_local_task_id(res.t_in); const t_out = @get_local_task_id(res.t_out);
+var copy: [if (ho.send) N else 1]u32 align(8) = @zeros([if (ho.send) N else 1]u32);
+var full: bool = false;                              // the copy is in use: from early() until everything has left
+var placed: bool = false;                            // early() has been done for the present visit, late() has not
+var sending: u16 = 0;                                // 1: the first part is leaving, 2: the second
+var more: bool = false;                              // the second part waits for the first one's end
+var away: bool = false;
+var here: bool = false;                              // the first part of the next visit is here
+
+fn receive() void {
+  if (ho.recv) {
+    here = false;
+    @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{EN} -> bundle[i] }), @get_dsd(fabin_dsd, .{ .extent = EN, .input_queue = iq }), .{ .async = true, .ut_id = @get_ut_id(res.ut_in), .activate = t_in });
+  }
+}
+task bundle_in() void {
+  if (LN > 0 and !here) {
+    here = true;
+    @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{if (LN > 0) LN else 1} -> bundle[if (LN > 0) i + 81 else i] }), @get_dsd(fabin_dsd, .{ .extent = if (LN > 0) LN else 1, .input_queue = iq }),
+           .{ .async = true, .ut_id = @get_ut_id(res.ut_in), .activate = t_in });
+    first();
+    return;
+  }
+  if (LN == 0) { first(); }
+  all();
+}
+fn out(p: mem1d_dsd, comptime n: u16) void {
+  if (ho.alt) { if (away) { @mov32(@get_dsd(fabout_dsd, .{ .extent = n, .output_queue = oq_alt }), p, .{ .async = true, .ut_id = @get_ut_id(res.ut_out), .activate = t_out }); return; } }
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = n, .output_queue = oq }), p, .{ .async = true, .ut_id = @get_ut_id(res.ut_out), .activate = t_out });
+}
+fn early(leaves: bool, tag: u32) bool {                // tag: what to add to the first word
+  if (ho.send) {
+    if (full) { return false; }
+    full = true; placed = true; away = leaves; sending = 1;
+    const c = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{EN} -> copy[i] });
+    @mov32(c, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{EN} -> bundle[i] }));
+    copy[0] += tag;
+    out(c, EN);
+  }
+  return true;
+}
+fn late() bool {
+  if (ho.send) {
+    if (!placed) { return false; }
+    placed = false;
+    if (LN > 0) {
+      @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{if (LN > 0) LN else 1} -> copy[if (LN > 0) i + 81 else i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{if (LN > 0) LN else 1} -> bundle[if (LN > 0) i + 81 else i] }));
+      more = true;
+      rest();
+    }
+  }
+  return true;
+}
+fn rest() void {
+  if (ho.send and LN > 0) {
+    if (!more or sending != 0) { return; }
+    more = false; sending = 2;
+    out(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{if (LN > 0) LN else 1} -> copy[if (LN > 0) i + 81 else i] }), LN);
+  }
+}
+task bundle_out() void {
+  const all_gone = sending == 2 or LN == 0;
+  sending = 0;
+  if (all_gone) { full = false; freed(); } else { rest(); }
+}
+
+comptime {
+  @comptime_assert(EN == 97 or EN == 81);
+  if (ho.recv) { @bind_local_task(bundle_in, t_in); @initialize_queue(iq, .{ .color = @get_color(ho.c_in) }); }
+  if (ho.send) { @bind_local_task(bundle_out, t_out); @initialize_queue(oq, .{ .color = @get_color(ho.c_out) }); }
+  if (ho.alt) { @initialize_queue(oq_alt, .{ .color = @get_color(ho.c_alt) }); }
+}

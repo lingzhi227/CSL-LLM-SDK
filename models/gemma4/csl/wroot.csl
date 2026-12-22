@@ -1,0 +1,72 @@
+// wroot.csl: role of the band PE of a KV head's softmax column in a window layer (docs/design.md section 6). Module of csl/band.csl.
+//
+// Per step: the slices' sums of squares (q0, q1, k, v over all 256 dims) come along the band row. Their norm factors 1 / sqrt(mean + EPS) go up the softmax column with the tag:
+//   [tag, fq0, fq1, fk, fv],  fq = factor w_q w_k log2(e): the softmax PEs turn a score into the exponent of two with one product
+// The sums of the weights l [2] come back from the pool; 1 / l goes to the slices' band PEs. The mid PE of this column gets zeros (its A sums are not used).
+param send_up; param finished;
+param p;                             // the generator's parameters:
+const CEXP = p.CEXP;                     // log2(e)
+const EPS = p.EPS;
+const n_rd = p.n_rd; const n_rd_res = p.n_rd_res;          // root of the sums of squares
+const c = p.c;                             // colors: .q .ret .l
+const res = p.res;
+const nrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = n_rd, .res = n_rd_res });
+const fm = @import_module("fmath.csl");
+
+var n4: [4]f32 align(8) = @zeros([4]f32);
+var fac = @zeros([5]u32);
+var l = @zeros([2]f32);
+var inv = @zeros([2]f32);
+var zero = @zeros([16]u32);
+var w: f32 = 0.0;                                    // w_q w_k of the layer
+var tag: u32 = 0;
+var have_tag: bool = false;
+var have_n: bool = false;
+var out: u16 = 0;
+
+fn words(p: [*]u32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn fin(comptime q: u16, comptime n: u16) fabin_dsd { return @get_dsd(fabin_dsd, .{ .extent = n, .input_queue = @get_input_queue(q) }); }
+fn fout(comptime q: u16, comptime n: u16) fabout_dsd { return @get_dsd(fabout_dsd, .{ .extent = n, .output_queue = @get_output_queue(q) }); }
+const t_ret = @get_local_task_id(res.t_ret);
+const t_q = @get_local_task_id(res.t_q);
+const t_l = @get_local_task_id(res.t_l);
+
+fn arm() void {
+  have_tag = false; have_n = false; out = 0;
+  @mov32(words(@ptrcast([*]u32, &l), 2), fin(res.iq_ret, 2), .{ .async = true, .ut_id = @get_ut_id(res.ut_ret), .activate = t_ret });
+  nrd.start(&n4);
+}
+fn go(inp: [*]u32, wqk: f32) void {
+  tag = inp[0]; w = wqk;
+  have_tag = true;
+  send_up(&zero, 16);
+  factors();
+}
+task norms_in() void { have_n = true; factors(); }
+fn norm(i: u16) f32 { const a = n4[i] * 0.00390625; return fm.rsqrt(a + EPS); }          // of the mean square over 256 dims
+fn factors() void {
+  if (!have_tag or !have_n) { return; }
+  fac[0] = tag;
+  const f0 = norm(0) * w; const f1 = norm(1) * w;
+  fac[1] = @bitcast(u32, f0 * CEXP); fac[2] = @bitcast(u32, f1 * CEXP); fac[3] = @bitcast(u32, norm(2)); fac[4] = @bitcast(u32, norm(3));
+  @mov32(fout(res.oq_q, 5), words(&fac, 5), .{ .async = true, .ut_id = @get_ut_id(res.ut_q), .activate = t_q });
+}
+task l_in() void {
+  inv[0] = fm.inverse(l[0]);
+  inv[1] = fm.inverse(l[1]);
+  @mov32(fout(res.oq_l, 2), words(@ptrcast([*]u32, &inv), 2), .{ .async = true, .ut_id = @get_ut_id(res.ut_l), .activate = t_l });
+}
+task q_sent() void { out += 1; done(); }
+task l_sent() void { out += 1; done(); }
+fn done() void { if (out == 2) { finished(); } }
+fn after(pos: u32) void {}
+
+comptime {
+  @bind_local_task(norms_in, @get_local_task_id(n_rd_res.done));
+  @bind_local_task(l_in, t_ret);
+  @bind_local_task(q_sent, t_q);
+  @bind_local_task(l_sent, t_l);
+  @initialize_queue(@get_input_queue(res.iq_ret), .{ .color = @get_color(c.ret) });
+  @initialize_queue(@get_output_queue(res.oq_q), .{ .color = @get_color(c.q) });
+  @initialize_queue(@get_output_queue(res.oq_l), .{ .color = @get_color(c.l) });
+}

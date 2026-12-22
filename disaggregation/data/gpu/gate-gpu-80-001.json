@@ -1,0 +1,92 @@
+{
+ "gpu_chat_lisbon": {
+  "tokens": 200,
+  "equal": 192,
+  "ties": 7,
+  "fails": 1,
+  "close_calls": 31,
+  "differences": [
+   {
+    "step": 73,
+    "wafer": 679,
+    "golden": 37168,
+    "below": 0.0404,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 114,
+    "wafer": 1130,
+    "golden": 2548,
+    "below": 0.0413,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 118,
+    "wafer": 2348,
+    "golden": 144873,
+    "below": 0.0636,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 121,
+    "wafer": 827,
+    "golden": 5229,
+    "below": 0.0493,
+    "runner_up": false,
+    "ok": false
+   },
+   {
+    "step": 135,
+    "wafer": 58295,
+    "golden": 184257,
+    "below": 0.0376,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 165,
+    "wafer": 2240,
+    "golden": 261,
+    "below": 0.0149,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 166,
+    "wafer": 11,
+    "golden": 402,
+    "below": 0.1002,
+    "runner_up": true,
+    "ok": true
+   },
+   {
+    "step": 198,
+    "wafer": 12578,
+    "golden": 57473,
+    "below": 0.1404,
+    "runner_up": true,
+    "ok": true
+   }
+  ]
+ },
+ "gpu_long_8000": {
+  "tokens": 200,
+  "equal": 199,
+  "ties": 0,
+  "fails": 1,
+  "close_calls": 13,
+  "differences": [
+   {
+    "step": 44,
+    "wafer": 220,
+    "golden": 4242,
+    "below": 0.8437,
+    "runner_up": true,
+    "ok": false
+   }
+  ]
+ }
+}

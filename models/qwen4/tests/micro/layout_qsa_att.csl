@@ -1,0 +1,17 @@
+param SF: u16 = 212;
+const memcpy = @import_module("<memcpy/get_params>", .{ .width = 1, .height = 1 });
+layout {
+  @set_rectangle(1, 1);
+  @set_tile_code(0, 0, "qsa_att_pe.csl", .{ .memcpy_params = memcpy.get_params(0), .SF = SF });
+  @export_name("p1", [*]f16, true);
+  @export_name("p2", [*]f16, true);
+  @export_name("raw", [*]f16, true);
+  @export_name("rq", [*]f16, true);
+  @export_name("blk", [*]u16, true);
+  @export_name("w", [*]i16, true);
+  @export_name("score", [*]f32, true);
+  @export_name("acc", [*]f32, true);
+  @export_name("ctl", [*]f32, true);
+  @export_name("tm", [*]u32, true);
+  @export_name("f_init", fn()void); @export_name("f_run", fn(i16, i16, i16)void);
+}

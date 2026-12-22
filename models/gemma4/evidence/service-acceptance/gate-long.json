@@ -1,0 +1,45 @@
+{
+ "total": {
+  "golden": {
+   "equal": 142,
+   "near_ties": 0,
+   "failures": 1
+  }
+ },
+ "texts": [
+  {
+   "text": "request08",
+   "prompt": 28540,
+   "tokens": 64,
+   "golden": {
+    "equal": 64,
+    "near_ties": 0,
+    "failures": 0,
+    "near_gaps": [],
+    "failed": [],
+    "seconds": 7240
+   }
+  },
+  {
+   "text": "request10",
+   "prompt": 28659,
+   "tokens": 79,
+   "golden": {
+    "equal": 78,
+    "near_ties": 0,
+    "failures": 1,
+    "near_gaps": [],
+    "failed": [
+     {
+      "at": 71,
+      "token": 12725,
+      "exact": 506,
+      "gap": 0.535,
+      "rank": 1
+     }
+    ],
+    "seconds": 5723
+   }
+  }
+ ]
+}

@@ -1,0 +1,46 @@
+// dhost.csl: in the place of the driver, in tests of the drafter alone (gen/draft.py Alone): f_run sends the command `cmds` [3 words] to the centre PE (once; none if it is 0). With a block (P > 0) the launch ends when the
+// 6 words of the answer are in `out`, unless the fourth word of cmds is 1: then it ends at once, like one without a block. out[6] counts the answers.
+param memcpy_params;
+param c_cmd: u16; param c_dr: u16;
+param res;                           // .oq .ut .t  .iq .ut_dr .t_dr
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+var cmds = @zeros([4]u32);
+var out = @zeros([7]u32);
+var cmds_ptr: [*]u32 = &cmds; var out_ptr: [*]u32 = &out;
+const t_cmd = @get_local_task_id(res.t);
+const t_dr = @get_local_task_id(res.t_dr);
+var waits: bool = false;             // the launch under way ends with the answer
+var answers: u16 = 0;                // still to come
+var armed: bool = false;
+
+fn receive() void {
+  armed = true;
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{6} -> out[i] }), @get_dsd(fabin_dsd, .{ .extent = 6, .input_queue = @get_input_queue(res.iq) }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_dr), .activate = t_dr });
+}
+task sent() void {
+  if ((cmds[0] >> 4) > 0) { answers += 1; waits = cmds[3] == 0; if (!armed) { receive(); } }
+  cmds[0] = 0;
+  if (!waits) { sys_mod.unblock_cmd_stream(); }
+}
+task answer() void {
+  out[6] += 1;
+  answers -= 1;
+  armed = false;
+  if (answers > 0) { receive(); }
+  if (waits) { waits = false; sys_mod.unblock_cmd_stream(); }
+}
+fn f_init(op: i16) void { sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  if (cmds[0] == 0) { sys_mod.unblock_cmd_stream(); return; }
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 3, .output_queue = @get_output_queue(res.oq) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3} -> cmds[i] }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut), .activate = t_cmd });
+}
+comptime {
+  @bind_local_task(sent, t_cmd);
+  @bind_local_task(answer, t_dr);
+  @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(c_cmd) });
+  @initialize_queue(@get_input_queue(res.iq), .{ .color = @get_color(c_dr) });
+  @export_symbol(cmds_ptr, "cmds"); @export_symbol(out_ptr, "out");
+  @export_symbol(f_init); @export_symbol(f_run);
+}

@@ -1,0 +1,84 @@
+// fweights.csl: scores of a chunk of slots -> softmax weights, for the 8 query heads of a full-attention page. No fabric, no tasks. Module of csl/fsoftmax.csl; tests/micro/fweights_pe.csl runs it on
+// one PE. The computation is that of csl/wweights.csl, in the other order [slot j][head h], with one factor per slot (k and v of a full layer are one projection and have one norm):
+//
+//   y[j][h] = (T[j][h] fq[h]) FK[j], at least -(KB - PS);  e = 2^y;  l[h] = sum over the chunk's j of e, by halving;  k[h] = its exponent;  l leaves times 2^KB
+//   w[j][h] = e FK[j] 2^(PS - k[h]) as f16;  k' = k - PS + KB, shifted to the exponent field
+// FK is never 0.
+param CM: u16;                       // slots of a chunk at most
+param PS: u16;
+param KB: u16;
+param poly;                          // coefficients of 2^f, |f| <= 1/2
+
+const NH: u16 = 8;
+const N: u16 = NH * CM;
+var e: [N]f32 align(16) = @zeros([N]f32);            // (the scores are 4 words off this alignment, csl/fsoftmax.csl)
+var w: [N]f32 align(16) = @zeros([N]f32);            // the fold
+var n16: [N]i16 align(16) = @zeros([N]i16);
+var fq: [NH]f32 align(16) = @zeros([NH]f32);
+var l: [NH]f32 align(8) = @zeros([NH]f32);           // of the last chunk
+var kk = @zeros([NH]u16);
+fn f32_at(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn hi_at(p: [*]f32, n: u16) mem1d_dsd { return @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, p), .extent = n, .stride = 2 }), 1, u16); }
+
+const r_d = @get_dsr(dsr_dest, 4); const r_a = @get_dsr(dsr_src0, 4); const r_b = @get_dsr(dsr_src1, 4);
+const r_xb = @get_xdsr(9); const r_s0 = @get_sr(15);
+const eight = @get_dsd(mem1d_dsd, .{ .tensor_access = |h|{NH} -> l[h] });
+
+// T [m slots][8], in place; fk: factors of the slots; packet: [k' 8 x u16 | w f16]
+noinline fn make(T: [*]f32, m: u16, fk: [*]f32, packet: [*]u32) void {
+  const n = NH * m;
+  const y = f32_at(T, n);
+  const ev = f32_at(&e, n);
+  const nv = @get_dsd(mem1d_dsd, .{ .base_address = &n16, .extent = n });
+  @load_to_dsr(r_d, y); @load_to_dsr(r_a, y);
+  @load_to_dsr_xdsr_sr(r_b, r_xb, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |j, h|{CM, NH} -> fq[h] }));
+  @fmuls(r_d, r_a, r_b);
+  @load_to_dsr(r_d, y); @load_to_dsr(r_a, y);
+  @load_to_dsr_xdsr_sr(r_b, r_xb, .{r_s0}, @get_dsd(mem4d_dsd, .{ .tensor_access = |j, h|{CM, NH} -> w[j] }));
+  @set_dsr_base_addr(r_b, fk);
+  @fmuls(r_d, r_a, r_b);
+  @fmaxs(y, y, -@as(f32, KB - PS));
+  @fs2xp16(nv, y);
+  @xp162fs(ev, nv);
+  @fsubs(y, y, ev);                                  // |y| <= 1/2 from here on
+  @fmuls(ev, y, poly.c3);
+  @fadds(ev, ev, poly.c2); @fmuls(ev, ev, y);
+  @fadds(ev, ev, poly.c1); @fmuls(ev, ev, y);
+  @fadds(ev, ev, poly.c0);
+  @sll16(nv, nv, @as(u16, 7));
+  const eh = hi_at(&e, n);
+  @add16(eh, eh, nv);
+  // l
+  var q = m;
+  if (q > 1) {                                       // (the first halving reads e itself)
+    const h = q / 2; const r = q - h;
+    @fadds(f32_at(&w, NH * h), f32_at(&e, NH * h), f32_at(@ptrcast([*]f32, &e[NH * r]), NH * h));
+    if (r > h) { @fmovs(f32_at(@ptrcast([*]f32, &w[NH * h]), NH), f32_at(@ptrcast([*]f32, &e[NH * h]), NH)); }
+    q = r;
+  } else { @fmovs(f32_at(&w, NH), f32_at(&e, NH)); }
+  while (q > 1) {
+    const h = q / 2; const r = q - h;
+    const a = f32_at(&w, NH * h);
+    @fadds(a, a, f32_at(@ptrcast([*]f32, &w[NH * r]), NH * h));
+    q = r;
+  }
+  @fmovs(eight, f32_at(&w, NH));
+  // w = e FK 2^(PS - k), and the exponents
+  @load_to_dsr(r_d, y); @load_to_dsr(r_a, ev);
+  @load_to_dsr_xdsr_sr(r_b, r_xb, .{r_s0}, @get_dsd(mem4d_dsd, .{ .tensor_access = |j, h|{CM, NH} -> w[j] }));
+  @set_dsr_base_addr(r_b, fk);
+  @fmuls(r_d, r_a, r_b);
+  const kv = @get_dsd(mem1d_dsd, .{ .tensor_access = |h|{NH} -> kk[h] });
+  const lh = hi_at(&l, NH);
+  @and16(kv, lh, @as(u16, 0x7F80));                  // (k + 127) << 7
+  @add16(lh, lh, KB << 7);
+  @sub16(kv, kv, (127 + PS) << 7);                   // (k - PS) << 7
+  const yh = hi_at(T, n);
+  @load_to_dsr(r_d, yh); @load_to_dsr(r_a, yh);
+  @load_to_dsr_xdsr_sr(r_b, r_xb, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |j, h|{CM, NH} -> kk[h] }));
+  @sub16(r_d, r_a, r_b);
+  const pk = @ptrcast([*]u16, packet);
+  @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &packet[NH / 2]), .extent = n }), y);
+  @add16(kv, kv, KB << 7);
+  @mov16(@get_dsd(mem1d_dsd, .{ .base_address = pk, .extent = NH }), kv);
+}

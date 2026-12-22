@@ -1,0 +1,30 @@
+// stub.csl: stands in for a band PE in the region's tests: takes [tag, rq, rk, rv | 32 sums] from the mid PE and answers with 12 f16: f16(rq sums[i] + rk sums[24 + i / 4] + rv sums[28 + i / 4])
+param memcpy_params;
+param down: u16; param up: u16;      // link colors
+param res;                           // .iq .oq .ut_in .ut_out .t_in .t_out
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+var inp: [36]f32 align(8) = @zeros([36]f32);
+var out = @zeros([6]u32);
+var dbg_ptr: [*]f32 = &inp;
+const t_in = @get_local_task_id(res.t_in); const t_out = @get_local_task_id(res.t_out);
+fn arm() void { @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{36} -> inp[i] }), @get_dsd(fabin_dsd, .{ .extent = 36, .input_queue = @get_input_queue(res.iq) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_in), .activate = t_in }); }
+task got() void {
+  const f = @ptrcast([*]f32, &inp);
+  const o = @ptrcast([*]f16, &out);
+  for (@range(u16, 12)) |i| {
+    const a = f[4 + i] * f[1]; const b = f[28 + (i >> 2)] * f[2]; const c = f[32 + (i >> 2)] * f[3];
+    const s = a + b;
+    o[i] = @as(f16, s + c);
+  }
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 6, .output_queue = @get_output_queue(res.oq) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{6} -> out[i] }), .{ .async = true, .ut_id = @get_ut_id(res.ut_out), .activate = t_out });
+}
+task sent() void { arm(); }
+var armed: bool = false;
+fn f_init(op: i16) void { if (!armed) { armed = true; arm(); } sys_mod.unblock_cmd_stream(); }
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(got, t_in); @bind_local_task(sent, t_out);
+  @initialize_queue(@get_input_queue(res.iq), .{ .color = @get_color(down) });
+  @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(up) });
+  @export_symbol(dbg_ptr, "dbg"); @export_symbol(f_init); @export_symbol(f_run);
+}

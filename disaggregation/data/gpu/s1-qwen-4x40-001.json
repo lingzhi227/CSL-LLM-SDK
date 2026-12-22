@@ -1,0 +1,151 @@
+{
+ "what": "a GPU server for several long conversations, vLLM stepped by hand",
+ "vllm": "0.19.0",
+ "torch": "2.10.0+cu129",
+ "host": "node-1",
+ "job": "62601244",
+ "gpu": "NVIDIA A100-SXM4-40GB",
+ "gpus": 4,
+ "memory_bytes": 42404806656,
+ "model": "qwen38-27b",
+ "start_s": 249.3,
+ "prefix_cache": true,
+ "write": [
+  {
+   "context": 8192,
+   "conversations": 1,
+   "ms_per_step": 14.098,
+   "tokens_per_s": 70.9,
+   "steps": 200,
+   "read_all_s": 1.48
+  },
+  {
+   "context": 8192,
+   "conversations": 2,
+   "ms_per_step": 14.82,
+   "tokens_per_s": 135.0,
+   "steps": 200,
+   "read_all_s": 2.01
+  },
+  {
+   "context": 8192,
+   "conversations": 4,
+   "ms_per_step": 15.138,
+   "tokens_per_s": 264.2,
+   "steps": 200,
+   "read_all_s": 2.8
+  },
+  {
+   "context": 8192,
+   "conversations": 8,
+   "ms_per_step": 16.159,
+   "tokens_per_s": 495.1,
+   "steps": 200,
+   "read_all_s": 5.26
+  },
+  {
+   "context": 8192,
+   "conversations": 16,
+   "ms_per_step": 17.908,
+   "tokens_per_s": 893.4,
+   "steps": 200,
+   "read_all_s": 10.31
+  },
+  {
+   "context": 65536,
+   "conversations": 1,
+   "ms_per_step": 14.846,
+   "tokens_per_s": 67.4,
+   "steps": 200,
+   "read_all_s": 5.99
+  },
+  {
+   "context": 65536,
+   "conversations": 2,
+   "ms_per_step": 16.55,
+   "tokens_per_s": 120.8,
+   "steps": 200,
+   "read_all_s": 11.65
+  },
+  {
+   "context": 65536,
+   "conversations": 4,
+   "ms_per_step": 18.023,
+   "tokens_per_s": 221.9,
+   "steps": 200,
+   "read_all_s": 23.21
+  },
+  {
+   "context": 65536,
+   "conversations": 8,
+   "ms_per_step": 21.746,
+   "tokens_per_s": 367.9,
+   "steps": 200,
+   "read_all_s": 51.44
+  },
+  {
+   "context": 65536,
+   "conversations": 16,
+   "ms_per_step": 29.182,
+   "tokens_per_s": 548.3,
+   "steps": 200,
+   "read_all_s": 105.91
+  }
+ ],
+ "read": [
+  {
+   "old": 0,
+   "new": 1024,
+   "from_empty_s": 0.1773,
+   "old_alone_s": 0,
+   "difference_s": 0.1773,
+   "with_prefix_cache_s": null,
+   "cached": 0
+  },
+  {
+   "old": 0,
+   "new": 9728,
+   "from_empty_s": 0.4037,
+   "old_alone_s": 0,
+   "difference_s": 0.4037,
+   "with_prefix_cache_s": null,
+   "cached": 5488
+  },
+  {
+   "old": 32768,
+   "new": 1024,
+   "from_empty_s": 0.3516,
+   "old_alone_s": 0.6114,
+   "difference_s": -0.2597,
+   "with_prefix_cache_s": 0.2785,
+   "cached": 32144
+  },
+  {
+   "old": 32768,
+   "new": 9728,
+   "from_empty_s": 3.8221,
+   "old_alone_s": 0.3451,
+   "difference_s": 3.477,
+   "with_prefix_cache_s": 0.5909,
+   "cached": 37632
+  },
+  {
+   "old": 58112,
+   "new": 1024,
+   "from_empty_s": 5.6088,
+   "old_alone_s": 5.5075,
+   "difference_s": 0.1013,
+   "with_prefix_cache_s": 0.2278,
+   "cached": 58016
+  },
+  {
+   "old": 58112,
+   "new": 9728,
+   "from_empty_s": 6.6407,
+   "old_alone_s": 5.5091,
+   "difference_s": 1.1316,
+   "with_prefix_cache_s": 1.2583,
+   "cached": 58016
+  }
+ ]
+}

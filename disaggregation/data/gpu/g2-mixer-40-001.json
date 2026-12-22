@@ -1,0 +1,261 @@
+{
+ "what": "attention layers without the KV scan, B users, microseconds per layer, BF16, CUDA graphs",
+ "host": "node-1",
+ "job": "62609186",
+ "torch": "2.13.0+cu130",
+ "device": "NVIDIA A100-SXM4-40GB",
+ "rows": [
+  {
+   "kind": "qwen38_27b full attention",
+   "layers_in_model": 16,
+   "users": 1,
+   "weight_bytes": 209715200,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 168.55,
+   "handshake_us": 177.49
+  },
+  {
+   "kind": "qwen38_27b full attention",
+   "layers_in_model": 16,
+   "users": 2,
+   "weight_bytes": 209715200,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 165.4,
+   "handshake_us": 173.55
+  },
+  {
+   "kind": "qwen38_27b full attention",
+   "layers_in_model": 16,
+   "users": 4,
+   "weight_bytes": 209715200,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 165.82,
+   "handshake_us": 173.9
+  },
+  {
+   "kind": "qwen38_27b full attention",
+   "layers_in_model": 16,
+   "users": 8,
+   "weight_bytes": 209715200,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 166.66,
+   "handshake_us": 174.59
+  },
+  {
+   "kind": "qwen38_27b full attention",
+   "layers_in_model": 16,
+   "users": 16,
+   "weight_bytes": 209715200,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 168.36,
+   "handshake_us": 176.18
+  },
+  {
+   "kind": "qwen38_27b full attention",
+   "layers_in_model": 16,
+   "users": 32,
+   "weight_bytes": 209715200,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 189.49,
+   "handshake_us": 197.73
+  },
+  {
+   "kind": "qwen38_27b full attention",
+   "layers_in_model": 16,
+   "users": 64,
+   "weight_bytes": 209715200,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 174.09,
+   "handshake_us": 181.77
+  },
+  {
+   "kind": "qwen38_27b gated delta net",
+   "layers_in_model": 48,
+   "users": 1,
+   "weight_bytes": 231669760,
+   "state_bytes_per_user": 3145728,
+   "pipelined_us": 226.27,
+   "handshake_us": 233.96
+  },
+  {
+   "kind": "qwen38_27b gated delta net",
+   "layers_in_model": 48,
+   "users": 2,
+   "weight_bytes": 231669760,
+   "state_bytes_per_user": 3145728,
+   "pipelined_us": 238.25,
+   "handshake_us": 246.04
+  },
+  {
+   "kind": "qwen38_27b gated delta net",
+   "layers_in_model": 48,
+   "users": 4,
+   "weight_bytes": 231669760,
+   "state_bytes_per_user": 3145728,
+   "pipelined_us": 264.57,
+   "handshake_us": 272.43
+  },
+  {
+   "kind": "qwen38_27b gated delta net",
+   "layers_in_model": 48,
+   "users": 8,
+   "weight_bytes": 231669760,
+   "state_bytes_per_user": 3145728,
+   "pipelined_us": 341.3,
+   "handshake_us": 349.2
+  },
+  {
+   "kind": "qwen38_27b gated delta net",
+   "layers_in_model": 48,
+   "users": 16,
+   "weight_bytes": 231669760,
+   "state_bytes_per_user": 3145728,
+   "pipelined_us": 503.33,
+   "handshake_us": 511.04
+  },
+  {
+   "kind": "qwen38_27b gated delta net",
+   "layers_in_model": 48,
+   "users": 32,
+   "weight_bytes": 231669760,
+   "state_bytes_per_user": 3145728,
+   "pipelined_us": 814.18,
+   "handshake_us": 822.23
+  },
+  {
+   "kind": "qwen38_27b gated delta net",
+   "layers_in_model": 48,
+   "users": 64,
+   "weight_bytes": 231669760,
+   "state_bytes_per_user": 3145728,
+   "pipelined_us": 1413.65,
+   "handshake_us": 1421.29
+  },
+  {
+   "kind": "gptoss20b attention",
+   "layers_in_model": 24,
+   "users": 1,
+   "weight_bytes": 53084160,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 53.25,
+   "handshake_us": 61.17
+  },
+  {
+   "kind": "gptoss20b attention",
+   "layers_in_model": 24,
+   "users": 2,
+   "weight_bytes": 53084160,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 53.68,
+   "handshake_us": 57.71
+  },
+  {
+   "kind": "gptoss20b attention",
+   "layers_in_model": 24,
+   "users": 4,
+   "weight_bytes": 53084160,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 51.65,
+   "handshake_us": 58.96
+  },
+  {
+   "kind": "gptoss20b attention",
+   "layers_in_model": 24,
+   "users": 8,
+   "weight_bytes": 53084160,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 51.13,
+   "handshake_us": 58.42
+  },
+  {
+   "kind": "gptoss20b attention",
+   "layers_in_model": 24,
+   "users": 16,
+   "weight_bytes": 53084160,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 51.71,
+   "handshake_us": 59.03
+  },
+  {
+   "kind": "gptoss20b attention",
+   "layers_in_model": 24,
+   "users": 32,
+   "weight_bytes": 53084160,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 49.31,
+   "handshake_us": 56.94
+  },
+  {
+   "kind": "gptoss20b attention",
+   "layers_in_model": 24,
+   "users": 64,
+   "weight_bytes": 53084160,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 54.9,
+   "handshake_us": 62.4
+  },
+  {
+   "kind": "deepseek_v2_lite attention",
+   "layers_in_model": 27,
+   "users": 1,
+   "weight_bytes": 27525120,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 34.31,
+   "handshake_us": 42.11
+  },
+  {
+   "kind": "deepseek_v2_lite attention",
+   "layers_in_model": 27,
+   "users": 2,
+   "weight_bytes": 27525120,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 34.51,
+   "handshake_us": 42.37
+  },
+  {
+   "kind": "deepseek_v2_lite attention",
+   "layers_in_model": 27,
+   "users": 4,
+   "weight_bytes": 27525120,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 34.62,
+   "handshake_us": 42.47
+  },
+  {
+   "kind": "deepseek_v2_lite attention",
+   "layers_in_model": 27,
+   "users": 8,
+   "weight_bytes": 27525120,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 42.4,
+   "handshake_us": 50.3
+  },
+  {
+   "kind": "deepseek_v2_lite attention",
+   "layers_in_model": 27,
+   "users": 16,
+   "weight_bytes": 27525120,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 42.87,
+   "handshake_us": 50.86
+  },
+  {
+   "kind": "deepseek_v2_lite attention",
+   "layers_in_model": 27,
+   "users": 32,
+   "weight_bytes": 27525120,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 33.92,
+   "handshake_us": 41.68
+  },
+  {
+   "kind": "deepseek_v2_lite attention",
+   "layers_in_model": 27,
+   "users": 64,
+   "weight_bytes": 27525120,
+   "state_bytes_per_user": 0,
+   "pipelined_us": 34.72,
+   "handshake_us": 42.52
+  }
+ ]
+}

@@ -1,0 +1,49 @@
+// the cell's kernels (csl/slices.csl) on data from the host; cycles of every step. Every PE of the rectangle does the same.
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const EX: u16 = 16;
+const AT_A: u16 = 3 * 40;
+const AT_B: u16 = (EX + 3) * 40 + 3 * 24;
+var w: [(EX + 3) * 64]u16 align(4) = @zeros([(EX + 3) * 64]u16);
+var ids = @zeros([2]u32);
+const k = @import_module("../../csl/slices.csl", .{ .EX = EX, .ids = &ids, .w = &w });
+var xs = @zeros([16]f16); var ps = @zeros([32]f16);
+var acc: [64]f32 align(16) = @zeros([64]f32); var out: [8]f32 align(8) = @zeros([8]f32);
+var tm = @zeros([12]u32);
+var w_ptr: [*]u16 = &w; var ids_ptr: [*]u32 = &ids; var xs_ptr: [*]f16 = &xs; var ps_ptr: [*]f16 = &ps; var acc_ptr: [*]f32 = &acc; var out_ptr: [*]f32 = &out; var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  const tile = @ptrcast([*]u16, &k.tile);
+  tm[0] = now();
+  @fmovs(k.f32_at(&acc, 32), k.offset_of(&xs));
+  @fmovs(k.f32_at(&out, 8), 0.0);
+  tm[1] = now();
+  k.copy(0, AT_A, 40, k.A_COPY);
+  tm[2] = now();
+  k.expand_a(0, k.pw(tile, k.A_COPY));
+  tm[3] = now();
+  k.products(&acc, 32, tile, &xs, 16);
+  tm[4] = now();
+  k.scale_a(&acc, k.pw(tile, k.A_COPY));
+  tm[5] = now();
+  k.copy(4, AT_B, 24, k.B_COPY);
+  tm[6] = now();
+  k.expand_b(0, k.pw(tile, k.B_COPY));
+  tm[7] = now();
+  k.products(&out, 8, tile, &ps, 32);
+  tm[8] = now();
+  k.expand_a(0, k.pw(&w, AT_A));                     // the first 4 slices without the offset, as the dense MLP and attention use them
+  k.unbias(0);
+  tm[9] = now();
+  @fmovs(k.f32_at(@ptrcast([*]f32, &acc[32]), 32), 0.0);
+  k.products(@ptrcast([*]f32, &acc[32]), 32, tile, &xs, 16);
+  k.scale_a(@ptrcast([*]f32, &acc[32]), k.pw(&w, AT_A));
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(w_ptr, "w"); @export_symbol(ids_ptr, "ids"); @export_symbol(xs_ptr, "xs"); @export_symbol(ps_ptr, "ps"); @export_symbol(acc_ptr, "acc"); @export_symbol(out_ptr, "out");
+  @export_symbol(tm_ptr, "tm"); @export_symbol(f_init); @export_symbol(f_run);
+}

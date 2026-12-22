@@ -1,0 +1,57 @@
+// reduce_push.csl: PE side of the two-level tree reduce of framework/csl/lib/collectives.csl for a PE whose own part is made piece by piece: one operation (two in a leader, three in a root) runs over all words of the
+// line, started before the part exists, and the kernel pushes what it has ready into a FIFO. No task between the pieces, none between the streams of a leader. Same cfg, same routes, same order of additions
+// (own + segment + chain), so the same bits; PEs of one line may use any version.
+//
+//   const rr = @import_module("reduce_push.csl", .{ .cfg = .., .res = .., .OWN = words, .up = .., .up_res = .. });
+//   rr.start(len, more);                     len words; `done` runs when they have left
+//   @fmovs(rr.own, part) ..                  (after rr.push(n)) in order, len words in all.  OWN: at least as many as are pushed before the line must have taken them: a push into a full FIFO would be lost
+// cfg: a reduce of gen/collectives.py (.acc .c_acc .fwd .c_fwd .out .c_out).   res: .iq_acc .iq_fwd .oq .ut .ut2 .done; ut2: a second microthread for PEs with two streams.
+// up: .on = true at a root whose sum goes on:  own + first arm + second arm (+ what comes in on c_in, if `more`) -> c_out; up_res: .iq .oq .ut .done
+param cfg;
+param res;
+param OWN: u16;
+param up;
+param up_res;
+const has_acc: bool = cfg.acc; const has_fwd: bool = cfg.fwd; const has_out: bool = cfg.out;
+const A: bool = has_acc;                             // own + first stream -> FIFO a
+const B: bool = up.on and has_fwd;                   // root: + second stream -> FIFO b
+const F = "lib/fifo32.csl"; const NONE = "lib/no_fifo.csl";           // (a path that depends on a parameter is looked up from the program's directory, here models/X/csl)
+const own_m = @import_module(F, .{ .n = OWN, .id = 0 });
+const a_m = @import_module(if (A) F else NONE, .{ .n = 16, .id = 1 });
+const b_m = @import_module(if (B) F else NONE, .{ .n = 16, .id = 2 });
+const own = own_m.fifo;
+
+fn in(comptime q: u16, len: u16) fabin_dsd { return @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(q) }), len); }
+fn out(comptime q: u16, len: u16) fabout_dsd { return @set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(q) }), len); }
+const a = if (A) a_m.fifo else own;                  // what the stream after the first one reads
+const b = if (B) b_m.fifo else a;                    // and the one after the second
+
+fn push(n: u16) void { @set_fifo_write_length(own, n); }
+fn start(len: u16, more: bool) void {
+  @set_fifo_read_length(own, len);
+  if (A) {
+    @set_fifo_write_length(a, len); @set_fifo_read_length(a, len);
+    @fadds(a, in(res.iq_acc, len), own, .{ .async = true, .ut_id = @get_ut_id(res.ut2) });
+  }
+  if (B) {
+    @set_fifo_write_length(b, len); @set_fifo_read_length(b, len);
+    @fadds(b, in(res.iq_fwd, len), a, .{ .async = true, .ut_id = @get_ut_id(res.ut) });
+  }
+  if (up.on) {
+    const o = .{ .async = true, .ut_id = @get_ut_id(up_res.ut), .activate = @get_local_task_id(up_res.done) };
+    if (more) { @fadds(out(up_res.oq, len), in(up_res.iq, len), b, o); } else { @fmovs(out(up_res.oq, len), b, o); }
+  } else {
+    const o = .{ .async = true, .ut_id = @get_ut_id(res.ut), .activate = @get_local_task_id(res.done) };
+    if (has_fwd) { @fadds(out(res.oq, len), in(res.iq_fwd, len), a, o); } else { @fmovs(out(res.oq, len), a, o); }
+  }
+}
+
+comptime {
+  if (has_acc) { @initialize_queue(@get_input_queue(res.iq_acc), .{ .color = @get_color(cfg.c_acc) }); }
+  if (has_fwd) { @initialize_queue(@get_input_queue(res.iq_fwd), .{ .color = @get_color(cfg.c_fwd) }); }
+  if (has_out) { @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(cfg.c_out) }); }
+  if (up.on) {
+    @initialize_queue(@get_input_queue(up_res.iq), .{ .color = @get_color(up.c_in) });
+    @initialize_queue(@get_output_queue(up_res.oq), .{ .color = @get_color(up.c_out) });
+  }
+}

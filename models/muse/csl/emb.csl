@@ -1,0 +1,61 @@
+// emb.csl: embedding PE (docs/design.md section 8): 32 hidden values of the NT tokens of its column.
+//
+// [token, tag] comes down or up the column (from csl/relay.csl); the column that holds the token answers with its 32 values, every other one with zeros: the row reduce brings the sum to the root PE
+// at the strip's west edge (csl/emb_root.csl). The values are those of the token's embedding already divided by its RMS (official: a norm without weights behind the table), made by the packer.
+//
+// Host symbols: w (u16): per token [codes 8 words | step f16 | min f16]: element 8 k + i is nibble k of word i (from the top), 4-bit two's complement; value = f32(f16(c 2^12)) s + m, s = f32(step) 2^-8,
+//   m = f32(min); ctl (u32): [first token of the column].
+param memcpy_params;
+param NT: u16;                        // tokens of a column
+param vc; param vc_res;               // receiver of [token, tag]
+param ve; param ve_res;               // the row reduce
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const cid = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = vc, .res = vc_res });
+const brd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = ve, .res = ve_res });
+
+const TW: u16 = 10;                   // words of a token
+var w: [NT * TW]u16 align(4) = @zeros([NT * TW]u16);
+var w_ptr: [*]u16 = &w;
+var ctl = @zeros([2]u32);
+var ctl_ptr: [*]u32 = &ctl;
+var id = @zeros([2]u32);
+var t: [32]u16 align(8) = @zeros([32]u16);
+var y: [32]f32 align(8) = @zeros([32]f32);
+
+fn values(d: u16) void {
+  const at = @ptrcast([*]u16, &w[d * TW]);
+  const s = @get_dsd(mem1d_dsd, .{ .base_address = at, .extent = 8 });
+  const t0 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> t[i] });
+  @mov16(t0, s);
+  @sll16(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> t[8 + i] }), s, @as(u16, 4));
+  @sll16(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> t[16 + i] }), s, @as(u16, 8));
+  @sll16(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> t[24 + i] }), s, @as(u16, 12));
+  const all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> t[i] });
+  @and16(all, all, @as(u16, 0xF000));
+  const ti = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]i16, &t), .extent = 32 });
+  const tf = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &t), .extent = 32 });
+  @xp162fh(tf, ti);
+  const sm = @ptrcast([*]f16, &at[8]);
+  const yd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> y[i] });
+  @fh2s(yd, tf);
+  @fmuls(yd, yd, @as(f32, sm[0]) * 0.00390625);
+  @fadds(yd, yd, @as(f32, sm[1]));
+}
+task id_in() void {
+  const d = id[0] - ctl[0];                          // (u32: an id below lo wraps to a large value)
+  if (d < @as(u32, NT)) { values(@as(u16, d)); } else { @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> y[i] }), 0.0); }
+  brd.start(&y);
+}
+task gone() void { cid.arm(&id); }                   // the next token may come: one at a time, the rest is back-pressure
+
+var armed: bool = false;
+fn f_init(op: i16) void { if (!armed) { armed = true; cid.arm(&id); } sys_mod.unblock_cmd_stream(); }
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(id_in, @get_local_task_id(vc_res.done));
+  @bind_local_task(gone, @get_local_task_id(ve_res.done));
+  @export_symbol(w_ptr, "w");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

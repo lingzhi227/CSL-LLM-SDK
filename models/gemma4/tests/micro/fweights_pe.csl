@@ -1,0 +1,25 @@
+// csl/fweights.csl on one PE
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const CM: u16 = 32;                                  // as in production
+const k = @import_module("../../csl/fweights.csl", .{ .CM = CM, .PS = 10, .KB = 60, .poly = .{ .c0 = 0.9999280571937561, .c1 = 0.6932609677314758, .c2 = 0.2426111251115799, .c3 = 0.0551716610789299 } });
+var T: [2 + 8 * CM]f32 align(16) = @zeros([2 + 8 * CM]f32);
+var fk: [CM]f32 align(16) = @zeros([CM]f32);
+var c = @zeros([1]u32);
+var pk = @zeros([4 + 4 * CM]u32);
+var tm = @zeros([2]u32);
+var T_ptr: [*]f32 = &T; var q_ptr: [*]f32 = &k.fq; var f_ptr: [*]f32 = &fk; var c_ptr: [*]u32 = &c; var p_ptr: [*]u32 = &pk; var l_ptr: [*]f32 = &k.l; var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  tm[0] = now();
+  k.make(@ptrcast([*]f32, &T[2]), @as(u16, c[0]), &fk, &pk);
+  tm[1] = now();
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(T_ptr, "T"); @export_symbol(q_ptr, "q"); @export_symbol(f_ptr, "f"); @export_symbol(c_ptr, "c"); @export_symbol(p_ptr, "p"); @export_symbol(l_ptr, "l"); @export_symbol(tm_ptr, "tm");
+  @export_symbol(f_init); @export_symbol(f_run);
+}

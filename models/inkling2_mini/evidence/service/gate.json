@@ -1,0 +1,41 @@
+{
+ "all": {
+  "tokens": 482,
+  "first_choice": 474,
+  "within_half": 7,
+  "failed": 1
+ },
+ "texts": {
+  "turns/turn1": {
+   "prompt": 25,
+   "tokens": 174,
+   "first_choice": 174,
+   "within_half": 0,
+   "failed": 0,
+   "failures": []
+  },
+  "turns/turn2": {
+   "prompt": 83,
+   "tokens": 85,
+   "first_choice": 84,
+   "within_half": 1,
+   "failed": 0,
+   "failures": []
+  },
+  "turns/turn3": {
+   "prompt": 137,
+   "tokens": 223,
+   "first_choice": 216,
+   "within_half": 6,
+   "failed": 1,
+   "failures": [
+    {
+     "position": 199,
+     "token": 150008,
+     "reference": 159486,
+     "below": 0.708
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,374 @@
+{
+ "wafer-hw-001": {
+  "chat_lisbon": {
+   "n_prompt": 85,
+   "n_generated": 856,
+   "cycles_per_token": {
+    "median": 363319.0,
+    "first": 358429,
+    "last": 366665
+   },
+   "tokens_per_s": 2063.0
+  },
+  "chinese_history": {
+   "n_prompt": 89,
+   "n_generated": 354,
+   "cycles_per_token": {
+    "median": 360564.0,
+    "first": 358433,
+    "last": 361919
+   },
+   "tokens_per_s": 2077.0
+  },
+  "code_lru": {
+   "n_prompt": 91,
+   "n_generated": 1200,
+   "cycles_per_token": {
+    "median": 364872.0,
+    "first": 360133,
+    "last": 368295
+   },
+   "tokens_per_s": 2054.6
+  },
+  "json_tool": {
+   "n_prompt": 96,
+   "n_generated": 444,
+   "cycles_per_token": {
+    "median": 361102.0,
+    "first": 359865,
+    "last": 363331
+   },
+   "tokens_per_s": 2073.7
+  },
+  "math_trains": {
+   "n_prompt": 131,
+   "n_generated": 1200,
+   "cycles_per_token": {
+    "median": 365229.0,
+    "first": 359268,
+    "last": 368441
+   },
+   "tokens_per_s": 2052.8
+  }
+ },
+ "wafer-hw-002": {
+  "long_130000": {
+   "n_prompt": 130000,
+   "n_generated": 419,
+   "cycles_per_token": {
+    "median": 672108.5,
+    "first": 671083,
+    "last": 674673,
+    "largest": 675132
+   },
+   "tokens_per_s": 1114.3
+  },
+  "long_32000": {
+   "n_prompt": 32000,
+   "n_generated": 259,
+   "cycles_per_token": {
+    "median": 445487.5,
+    "first": 445864,
+    "last": 445490,
+    "largest": 446073
+   },
+   "tokens_per_s": 1681.6
+  },
+  "long_64000": {
+   "n_prompt": 64000,
+   "n_generated": 382,
+   "cycles_per_token": {
+    "median": 518997.0,
+    "first": 519353,
+    "last": 518988,
+    "largest": 519605
+   },
+   "tokens_per_s": 1443.3
+  },
+  "long_8000": {
+   "n_prompt": 8000,
+   "n_generated": 257,
+   "cycles_per_token": {
+    "median": 389876.0,
+    "first": 389826,
+    "last": 389882,
+    "largest": 390459
+   },
+   "tokens_per_s": 1921.5
+  }
+ },
+ "wafer-hw-003": {
+  "chat_lisbon": {
+   "n_prompt": 85,
+   "n_generated": 811,
+   "cycles_per_token": {
+    "median": 374748.0,
+    "first": 367876,
+    "last": 393082,
+    "largest": 394620
+   },
+   "tokens_per_s": 2165.1,
+   "guesses": {
+    "fed": 1190,
+    "right": 101
+   }
+  },
+  "chinese_history": {
+   "n_prompt": 89,
+   "n_generated": 356,
+   "cycles_per_token": {
+    "median": 370332.0,
+    "first": 367894,
+    "last": 371476,
+    "largest": 389740
+   },
+   "tokens_per_s": 2220.3,
+   "guesses": {
+    "fed": 398,
+    "right": 50
+   }
+  },
+  "code_lru": {
+   "n_prompt": 91,
+   "n_generated": 1200,
+   "cycles_per_token": {
+    "median": 377396.0,
+    "first": 369527,
+    "last": 396089,
+    "largest": 396481
+   },
+   "tokens_per_s": 2405.5,
+   "guesses": {
+    "fed": 1988,
+    "right": 308
+   }
+  },
+  "json_tool": {
+   "n_prompt": 96,
+   "n_generated": 444,
+   "cycles_per_token": {
+    "median": 97804.0,
+    "first": 369342,
+    "last": 391159,
+    "largest": 391558
+   },
+   "tokens_per_s": 3269.0,
+   "guesses": {
+    "fed": 597,
+    "right": 237
+   }
+  },
+  "long_130000": {
+   "n_prompt": 130000,
+   "n_generated": 429,
+   "cycles_per_token": {
+    "median": 606209.5,
+    "first": 589597,
+    "last": 607073,
+    "largest": 608298
+   },
+   "tokens_per_s": 1663.3,
+   "guesses": {
+    "fed": 917,
+    "right": 146
+   }
+  },
+  "long_32000": {
+   "n_prompt": 32000,
+   "n_generated": 260,
+   "cycles_per_token": {
+    "median": 462650.0,
+    "first": 445618,
+    "last": 463236,
+    "largest": 463762
+   },
+   "tokens_per_s": 1956.7,
+   "guesses": {
+    "fed": 562,
+    "right": 58
+   }
+  },
+  "long_64000": {
+   "n_prompt": 64000,
+   "n_generated": 377,
+   "cycles_per_token": {
+    "median": 516325.5,
+    "first": 499517,
+    "last": 516713,
+    "largest": 517381
+   },
+   "tokens_per_s": 1938.4,
+   "guesses": {
+    "fed": 788,
+    "right": 125
+   }
+  },
+  "long_8000": {
+   "n_prompt": 8000,
+   "n_generated": 257,
+   "cycles_per_token": {
+    "median": 416256.5,
+    "first": 398598,
+    "last": 416737,
+    "largest": 417170
+   },
+   "tokens_per_s": 2180.8,
+   "guesses": {
+    "fed": 501,
+    "right": 57
+   }
+  },
+  "math_trains": {
+   "n_prompt": 131,
+   "n_generated": 1200,
+   "cycles_per_token": {
+    "median": 374390.0,
+    "first": 368649,
+    "last": 98930,
+    "largest": 397075
+   },
+   "tokens_per_s": 2804.7,
+   "guesses": {
+    "fed": 2151,
+    "right": 501
+   }
+  }
+ },
+ "wafer-hw-005": {
+  "chat_lisbon": {
+   "n_prompt": 85,
+   "n_generated": 811,
+   "cycles_per_token": {
+    "median": 365364.0,
+    "first": 361126,
+    "last": 369710,
+    "largest": 466999
+   },
+   "tokens_per_s": 2199.3,
+   "guesses": {
+    "fed": 896,
+    "right": 101
+   }
+  },
+  "chinese_history": {
+   "n_prompt": 89,
+   "n_generated": 356,
+   "cycles_per_token": {
+    "median": 363668.0,
+    "first": 361128,
+    "last": 365123,
+    "largest": 461843
+   },
+   "tokens_per_s": 2247.3,
+   "guesses": {
+    "fed": 309,
+    "right": 50
+   }
+  },
+  "code_lru": {
+   "n_prompt": 91,
+   "n_generated": 1200,
+   "cycles_per_token": {
+    "median": 366571.0,
+    "first": 362640,
+    "last": 390840,
+    "largest": 469375
+   },
+   "tokens_per_s": 2423.8,
+   "guesses": {
+    "fed": 1564,
+    "right": 308
+   }
+  },
+  "json_tool": {
+   "n_prompt": 96,
+   "n_generated": 444,
+   "cycles_per_token": {
+    "median": 172936.0,
+    "first": 362355,
+    "last": 385744,
+    "largest": 463306
+   },
+   "tokens_per_s": 3192.5,
+   "guesses": {
+    "fed": 542,
+    "right": 237
+   }
+  },
+  "long_130000": {
+   "n_prompt": 130000,
+   "n_generated": 421,
+   "cycles_per_token": {
+    "median": 589603.5,
+    "first": 589004,
+    "last": 590792,
+    "largest": 743229
+   },
+   "tokens_per_s": 1632.5,
+   "guesses": {
+    "fed": 699,
+    "right": 145
+   }
+  },
+  "long_32000": {
+   "n_prompt": 32000,
+   "n_generated": 260,
+   "cycles_per_token": {
+    "median": 440852.0,
+    "first": 440445,
+    "last": 441021,
+    "largest": 556199
+   },
+   "tokens_per_s": 1961.3,
+   "guesses": {
+    "fed": 426,
+    "right": 58
+   }
+  },
+  "long_64000": {
+   "n_prompt": 64000,
+   "n_generated": 366,
+   "cycles_per_token": {
+    "median": 493870.0,
+    "first": 493681,
+    "last": 493777,
+    "largest": 622603
+   },
+   "tokens_per_s": 1902.4,
+   "guesses": {
+    "fed": 600,
+    "right": 117
+   }
+  },
+  "long_8000": {
+   "n_prompt": 8000,
+   "n_generated": 257,
+   "cycles_per_token": {
+    "median": 392629.5,
+    "first": 391755,
+    "last": 392602,
+    "largest": 495778
+   },
+   "tokens_per_s": 2195.3,
+   "guesses": {
+    "fed": 386,
+    "right": 57
+   }
+  },
+  "math_trains": {
+   "n_prompt": 131,
+   "n_generated": 1200,
+   "cycles_per_token": {
+    "median": 364608.0,
+    "first": 361858,
+    "last": 371702,
+    "largest": 469539
+   },
+   "tokens_per_s": 2787.8,
+   "guesses": {
+    "fed": 1788,
+    "right": 507
+   }
+  }
+ }
+}

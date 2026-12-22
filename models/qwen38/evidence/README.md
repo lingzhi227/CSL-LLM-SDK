@@ -8,7 +8,9 @@ tokens of its answer to a 40,417-token prompt. `tests/accept_service.py` compare
 
 **This repository's layout, checked on a CS-3 (2026-12-03):** `sdk-check/accept.json` is that comparison for a release
 assembled from this repository after the move into `models/qwen38/` and `framework/`, served by the released program:
-all nine answers, 3,055 tokens, are the recorded ones, at the released speeds.
+all nine answers, 3,055 tokens, are the recorded ones, at the released speeds. This repository's own compile finished
+after that run; `framework/tools/compare_artifacts.py` finds it equal to the released program: 16,057 PE programs, all
+with the same loaded bytes.
 
 The records below are rc1's and rc2's.
 

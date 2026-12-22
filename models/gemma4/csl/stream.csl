@@ -1,0 +1,309 @@
+// stream.csl: stream PE, owner of 16 values of the hidden vector h (docs/design.md section 5).
+//
+// Attention block
+//   x = f16(h w_in) along the row. The norm factor of h is not needed: q, k and v are normalized afterwards, whatever their scale.
+//   16 totals o come back (row reduce, this PE is the root);  a = o w_pa, still without the norm factor of o.
+// Feed-forward block: two round trips to the router PE at the middle of the stream column, instead of five norms one after the other
+//   1. partial sums [o^2, h^2, h a, a^2] to the router PE, and [f16(h) | f16(a)] along the row: the router's products need neither factor, only r_pa at the end
+//   2. r_pa = 1 / sqrt(mean o^2 + eps) comes back:  h += r_pa a;  x dense = f16(h w1), x experts = f16(h w2) along the row
+//   3. the ids of the 8 experts come back, four at a time, and are passed on along the row
+//   4. totals d (dense) and m (experts);  u = v1 d, v = v2 m;  partial sums [d^2, m^2, u^2, u v, v^2] to the router PE
+//   5. (cu, cv) come back: the factors of both post norms and of the norm of their sum in one:  h = h s + cu (u wp s) + cv (v wp s), the products with wp and s made while the factors are under way
+// A pass starts on f_run (first region of a program without a token loop), or when the previous region's h arrives (ho.recv: 16 f32 on their own color and queue). At its end h goes on
+// to the next region from a copy (ho.send), so the next pass can start at once; if the previous copy has not left yet, this pass ends when it has. Nothing else paces the regions:
+// back-pressure. The last region's stream PEs send f16(h w_n) to the vocabulary head instead (HEAD; w_n: the model's last norm; its factor does not change which logit is the largest).
+// The pass's tag (csl/router.csl) travels with the hidden vector, as a 17th word of the stream PE beside the router PE (TAG). It hands the tag to the router PE when the pass starts.
+//
+// Host symbols: h (16 f32, read and written; TAG: the 17th word is the tag. Without a region before it, it counts up by itself); c32 (f32): per attention block [w_in 16 | w_pa 16], then per feed-forward block [w1 16 | w2 16 | v1 16 | v2 16 | wp 16 | s];
+//   tab (u32, HEAD): w_n 16, f32 bits; dbg (f32): the last feed-forward block's totals [d 16 | m 16]; stats.
+// Numerics: f32, round to nearest even, except what goes along the row (f16). A multiply-add by a scalar rounds once. Sums of 16 by halving: s[0:8] += s[8:16], .., s[0] += s[1].
+param memcpy_params;
+param NB: u16;
+param MOE: u16;
+param LM: u16;
+param LOOP: bool;
+param a_mc; param a_mc_res;          // root of the row multicast
+param b_rd; param b_rd_res;          // root of the row reduce
+param n_rd; param n_rd_res;          // column reduce to the router PE
+param r_mc; param r_mc_res;          // the router's records on the column
+param ho;                            // hand-off: .recv .c_in .send .c_out
+param ho_res;                        // .iq .oq .ut_in .ut_out .t_in .t_out
+param HEAD: bool;                    // the hidden vector goes to the vocabulary head
+param TAG: bool;                     // this PE carries the pass's tag
+param tg; param tg_res;              // to the router PE: .c; .oq
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const amc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = a_mc, .res = a_mc_res });
+const brd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = b_rd, .res = b_rd_res });
+const nrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = n_rd, .res = n_rd_res });
+const rmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = r_mc, .res = r_mc_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+
+const X: u16 = 16;
+const LA: u16 = NB - LM;
+const CA: u16 = 2 * X;                                // c32 words per attention block
+const CM: u16 = 5 * X + 2;                            // and per feed-forward block (s and a filler)
+const NP: u16 = 5;                                    // sums of 16 products made at once
+
+var h: [X + 1]f32 align(8) = @zeros([X + 1]f32);      // TAG: and the tag
+var c32: [LA * CA + LM * CM]f32 align(8) = @zeros([LA * CA + LM * CM]f32);
+var dbg = @zeros([2 * X]f32);
+var stats = @zeros([8 + NB]u32);                      // 0 pass start, 8 + b: end of block b; last feed-forward block: 1 r_pa in, 2 first ids in, 3 totals in, 4 (cu, cv) in; last attention block: 5 totals in
+var h_ptr: [*]f32 = &h; var c32_ptr: [*]f32 = &c32; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
+
+var a: [X]f32 align(8) = @zeros([X]f32);              // the attention block's output o (the totals) times w_pa
+var hh: f32 = 0.0;                                    // the sum of squares of h
+var t: [X]f32 align(8) = @zeros([X]f32);
+var uv: [2 * X]f32 align(8) = @zeros([2 * X]f32);     // u, v
+var prod: [NP * X]f32 align(8) = @zeros([NP * X]f32);
+var part: [NP]f32 align(8) = @zeros([NP]f32);
+var total: [2 * X]f32 align(8) = @zeros([2 * X]f32);
+var x16: [2 * X]f16 align(8) = @zeros([2 * X]f16);    // [h | a], or x
+var y16: [2 * X]f16 align(8) = @zeros([2 * X]f16);    // [x dense | x experts]
+var rec = @zeros([2]u32);
+var ids = @zeros([2]u32);
+
+var b: u16 = 0;
+var at_a: u16 = 0;                                    // constants of the current / next attention and feed-forward block
+var at_m: u16 = 0;
+var moe: bool = false;
+var recs: u16 = 0;                                    // records of the block so far
+var rows: u16 = 0;                                    // packets for the row: ready, started
+var rows_out: u16 = 0;
+var row_busy: bool = false;
+var sums_busy: bool = false;                          // a norm reduce is under way; another one waits for it
+var sums_held: bool = false;
+var ended: bool = false;                              // the block's work is done, a send has not been reported yet
+
+var t_words = @zeros([2]u32);
+noinline fn now() u32 {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+  return t_words[0];
+}
+fn stamp(comptime k: u16) void { if (!LOOP) { stats[k] = now(); } }          // (20 cycles: in the closed loop only the starts and ends of blocks)
+fn f32x(p: [*]f32) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = X }); }
+fn con(at: u16) [*]f32 { return @ptrcast([*]f32, &c32[at]); }
+fn row16(p: [*]f16, at: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &p[at]), .extent = X }); }
+
+// prod[i][16] -> part[i] for i < rows, by halving
+const f_d = @get_dsr(dsr_dest, 4); const f_a = @get_dsr(dsr_src0, 4); const f_b = @get_dsr(dsr_src1, 4);
+const f_xd = @get_xdsr(10); const f_xa = @get_xdsr(11); const f_xb = @get_xdsr(9);
+fn half(comptime rows_: u16, comptime n: u16) void {
+  const lo = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{rows_, n} -> prod[16 * i + j] });
+  const nn = @as(i16, n);
+  @load_to_dsr_xdsr_sr(f_d, f_xd, .{}, lo);
+  @load_to_dsr_xdsr_sr(f_a, f_xa, .{}, lo);
+  @load_to_dsr_xdsr_sr(f_b, f_xb, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{rows_, n} -> prod[16 * i + j + nn] }));
+  @fadds(f_d, f_a, f_b);
+}
+fn fold(comptime rows_: u16) void {
+  half(rows_, 8); half(rows_, 4); half(rows_, 2);
+  for (@range(u16, rows_)) |i| { part[i] = prod[16 * i] + prod[16 * i + 1]; }
+}
+fn square() void {                                    // hh, as the rows of fold
+  times(0, &h, &h);
+  for ([3]u16{ 8, 4, 2 }) |n| { @fadds(@get_dsd(mem1d_dsd, .{ .base_address = &prod, .extent = n }), @get_dsd(mem1d_dsd, .{ .base_address = &prod, .extent = n }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &prod[n]), .extent = n })); }
+  hh = prod[0] + prod[1];
+}
+fn times(i: u16, p: [*]f32, q: [*]f32) void { @fmuls(f32x(@ptrcast([*]f32, &prod[16 * i])), f32x(p), f32x(q)); }
+
+// ---- sends and reduces, one at a time each ----
+fn sums_out(n: u16) void { sums_busy = true; nrd.start_n(&part, n); }
+task partial_out() void {                             // this PE's part of a norm reduce is forwarded
+  sums_busy = false;
+  if (sums_held) { sums_held = false; sums_out(5); return; }
+  prepare();
+  block_end();
+}
+noinline fn pump() void {                             // the next packet of the block, if it is ready and the row is free
+  if (row_busy or rows_out >= rows) { return; }
+  row_busy = true;
+  rows_out += 1;
+  if (rows_out == 1) { amc.send_n(@ptrcast([*]u32, &x16), if (moe) X else X / 2); return; }
+  if (rows_out == 2) { amc.send_n(@ptrcast([*]u32, &y16), X); return; }
+  amc.send_n(@ptrcast([*]u32, &ids[rows_out - 3]), 1);
+}
+task x_sent() void { row_busy = false; pump(); block_end(); }
+
+// ---- the blocks ----
+fn start_block() void {
+  moe = ((MOE >> b) & 1) == 1;
+  recs = 0; rows = 1; rows_out = 0; ended = false;
+  if (!moe) {
+    @fmuls(f32x(&t), f32x(&h), f32x(con(at_a)));
+    @fs2h(row16(&x16, 0), f32x(&t));
+    pump();
+    brd.start_n(&total, X);                           // (root: both arms of the row reduce)
+    square();                                         // the next block needs it; now there is time
+    return;
+  }
+  @fs2h(row16(&x16, 0), f32x(&h));
+  @fs2h(row16(&x16, X), f32x(&a));
+  pump();
+  if (LA == 0) { square(); }                          // (tests: a region without attention; the totals are zero then)
+  times(0, &total, &total);
+  times(1, &h, &a);
+  times(2, &a, &a);
+  fold(3);
+  part[3] = part[2]; part[2] = part[1]; part[1] = hh;
+  sums_out(4);
+  rmc.arm_n(&rec, 1);
+  brd.start_n(&total, 2 * X);
+}
+
+task record_in() void {
+  recs += 1;
+  if (recs == 1) {                                    // r_pa: the attention block's output, normalized, is added
+    stamp(1);
+    rmc.arm_n(&ids, 1);
+    @fmacs(f32x(&h), f32x(&h), f32x(&a), @bitcast(f32, rec[0]));
+    @fmuls(f32x(&t), f32x(&h), f32x(con(at_m)));
+    @fs2h(row16(&y16, 0), f32x(&t));
+    @fmuls(f32x(&t), f32x(&h), f32x(con(at_m + X)));
+    @fs2h(row16(&y16, X), f32x(&t));
+    rows = 2;
+    pump();
+  } else if (recs < 4) {
+    if (recs == 2) { stamp(2); rmc.arm_n(@ptrcast([*]u32, &ids[1]), 1); } else { rmc.arm_n(&rec, 2); }
+    rows = recs + 1;
+    pump();
+  } else {                                            // (cu, cv)
+    stamp(4);
+    prepare();
+    @fmacs(f32x(&h), f32x(&h), f32x(&uv), @bitcast(f32, rec[0]));
+    @fmacs(f32x(&h), f32x(&h), f32x(@ptrcast([*]f32, &uv[X])), @bitcast(f32, rec[1]));
+    if (LA == 0) { @fmovs(f32x(&a), 0.0); @fmovs(f32x(&total), 0.0); }
+    ended = true;
+    block_end();
+  }
+}
+
+// What can be done of the last step before its factors are here. It waits until this PE's part of the sums has left: a PE that leads a segment of the reduce has a task to run for it.
+var prepared: bool = true;
+fn prepare() void {
+  if (prepared) { return; }
+  prepared = true;
+  const both = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * X} -> uv[i] });
+  const v = @ptrcast([*]f32, &uv[X]);
+  const wp = f32x(con(at_m + 4 * X));
+  const sc = c32[at_m + 5 * X];
+  @fmuls(f32x(&uv), f32x(&uv), wp); @fmuls(f32x(v), f32x(v), wp);
+  @fmuls(both, both, sc);
+  @fmuls(f32x(&h), f32x(&h), sc);
+  if (!LOOP) { @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * X} -> dbg[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * X} -> total[i] })); }
+}
+
+task total_in() void {
+  if (!moe) {                                         // o
+    stamp(5);
+    @fmuls(f32x(&a), f32x(&total), f32x(con(at_a + X)));
+    ended = true;
+    block_end();
+    return;
+  }
+  stamp(3);
+  const d = @ptrcast([*]f32, &total);
+  const both = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * X} -> uv[i] });
+  const all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * X} -> total[i] });
+  @fmuls(both, all, @get_dsd(mem1d_dsd, .{ .base_address = con(at_m + 2 * X), .extent = 2 * X }));
+  @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * X} -> prod[i] }), all, all);
+  const v = @ptrcast([*]f32, &uv[X]);
+  times(2, &uv, &uv);
+  times(3, &uv, v);
+  times(4, v, v);
+  fold(5);
+  if (sums_busy) { sums_held = true; } else { sums_out(5); }
+  prepared = false;
+}
+
+fn block_end() void {                                 // the work is done and every send has been reported: nothing of this block comes later
+  if (!ended or row_busy or rows_out < rows or sums_busy) { return; }
+  ended = false;
+  stats[8 + b] = now();
+  if (moe) { at_m += CM; } else { at_a += CA; }
+  b += 1;
+  if (b < NB) { start_block(); } else { finish(); }
+}
+
+// ---- hand-off ----
+const iq_ho = @get_input_queue(if (ho.recv) ho_res.iq else 2);
+const oq_ho = @get_output_queue(if (ho.send) ho_res.oq else 2);
+const t_ho_in = @get_local_task_id(if (ho.recv) ho_res.t_in else a_mc_res.start);
+const t_ho_out = @get_local_task_id(if (ho.send) ho_res.t_out else a_mc_res.start);
+const XH: u16 = if (TAG) X + 1 else X;                // words in
+const XO: u16 = if (HEAD) X / 2 else XH;              // and out
+var wn: [if (HEAD) X else 1]u32 align(8) = @zeros([if (HEAD) X else 1]u32);
+var wn_ptr: [*]u32 = &wn;
+var hout: [X + 1]f32 = @zeros([X + 1]f32);
+var out_busy: bool = false;
+var out_wait: bool = false;                           // a finished pass waits for hout
+fn receive_h() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &h), .extent = XH }), @get_dsd(fabin_dsd, .{ .extent = XH, .input_queue = iq_ho }),
+         .{ .async = true, .ut_id = @get_ut_id(if (ho.recv) ho_res.ut_in else 2), .activate = t_ho_in });
+}
+task h_in() void { begin(); }
+fn send_h() void {
+  out_busy = true;
+  if (HEAD) {
+    @fmuls(f32x(&t), f32x(&h), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &wn), .extent = X }));
+    @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &hout), .extent = X }), f32x(&t));
+  } else { @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X + 1} -> hout[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X + 1} -> h[i] })); }
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = XO, .output_queue = oq_ho }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &hout), .extent = XO }),
+         .{ .async = true, .ut_id = @get_ut_id(if (ho.send) ho_res.ut_out else 2), .activate = t_ho_out });
+}
+task h_out() void {
+  out_busy = false;
+  if (out_wait) { out_wait = false; finish(); }
+}
+
+fn finish() void {                                    // end of a pass
+  if (ho.send) {
+    if (out_busy) { out_wait = true; return; }
+    send_h();
+  }
+  rewind();
+  if (ho.recv) { receive_h(); } else if (TAG) { h[X] = @bitcast(f32, @bitcast(u32, h[X]) + 1); }
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+fn begin() void {
+  stats[0] = now();
+  if (TAG) {                                          // one word into an empty queue: it does not wait
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(tg_res.oq) }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &h[X]), .extent = 1 }));
+  }
+  start_block();
+}
+fn rewind() void { b = 0; at_a = 0; at_m = LA * CA; }
+
+const t_start = @get_local_task_id(a_mc_res.start);
+task start() void { begin(); }
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) { rewind(); if (ho.recv) { receive_h(); } }
+  armed = true;
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void {
+  if (LOOP) { sys_mod.unblock_cmd_stream(); return; }
+  if (!ho.recv) { @activate(t_start); }
+  if (rc.run()) { sys_mod.unblock_cmd_stream(); }
+}
+
+comptime {
+  @bind_local_task(start, t_start);
+  if (TAG) { @initialize_queue(@get_output_queue(tg_res.oq), .{ .color = @get_color(tg.c) }); }
+  if (ho.recv) { @bind_local_task(h_in, t_ho_in); @initialize_queue(iq_ho, .{ .color = @get_color(ho.c_in) }); }
+  if (ho.send) { @bind_local_task(h_out, t_ho_out); @initialize_queue(oq_ho, .{ .color = @get_color(ho.c_out) }); }
+  @bind_local_task(x_sent, @get_local_task_id(a_mc_res.done));
+  @bind_local_task(total_in, @get_local_task_id(b_rd_res.done));
+  @bind_local_task(partial_out, @get_local_task_id(n_rd_res.done));
+  @bind_local_task(record_in, @get_local_task_id(r_mc_res.done));
+  @export_symbol(h_ptr, "h");
+  @export_symbol(c32_ptr, "c32");
+  if (HEAD) { @export_symbol(wn_ptr, "tab"); }
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

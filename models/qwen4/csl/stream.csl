@@ -1,0 +1,751 @@
+// stream.csl: stream PE of row r of a GDN region, owner of the hidden values 16 r .. 16 r + 15 of the four residual
+// streams (docs/design.md section 2).
+//
+// A pass: mix A -> x -> GDN -> h += inj y;  mix B -> x -> experts -> h += inj y.
+// Mix (m = 0 A, 1 B)
+//   h' = f16(h g), g = (1 + w) 2^e, goes along the row; the sums of squares of h (4 streams) and, from row 0, the
+//   position go to the router PE, then the 16 sums of the injection gates' products the router PE answers with the norm
+//   factors r_s (they contain the 2^-e), then with the injection weights of the four streams the 64 sums u = U g come
+//   back along the row: gate = sigma(u), x_d = sum over the streams of (r_s cx) (gate h')_sd, in f16 but for the last
+//   sum
+// GDN: x and the position go along the row; [q 16 | k 16] of this row's k dim come back from the diagonal cell and go
+// along the row again (the transposition); then the 16 sums y The n-gram block (NGRAM; ref/model.py, ple) comes before
+// mix A: the row's first sums are [k 4 streams x 16 | v 16]; with h they give 13 sums for the router PE, which answers
+// with a_s, c_s:
+//   y_s = c_s v goes into a ring of 16 positions;  u = sum over i = 0 .. 3 of W_i y(t - 9 + 3 i);  h_s += a_s v, h_s +=
+//     silu(u_s).   Going back is an older tag, as everywhere; position 0 clears the ring.
+// The final mixer (FIN, the last layer and the drafting layer): a third mix behind the experts, without injection; its
+//   x (16 f16 = 8 words) goes on the head lane (ho.c_head) and h is not changed. The 8 words use the row packets'
+//   microthread, which is idle by then; the pass ends when they have left.
+// The embedding lane (ho.emb, layer 0): 17 words [16 f32 | tag] instead of the hand-off; all four streams take the 16
+// values, the position is bits 19 .. 0 of the tag; a message with bit 31 set is for the drafting layer and dropped.
+// The drafting layer (DRAFT, with SP and FIN; docs/design.md section 6): the hand-offs of layer 39 arrive at any time
+//   on a lane of their own into a ring of 8 (by position mod 8). A pass starts with a message of the embedding lane
+//   whose tag has bit 31: p = bits 19 .. 0, its streams h = ring[p mod 8] (bit 30: the streams kept by the last pass
+//   with an answer). Sums [e^2 | h^2 over all four streams] go to the router PE (a plain chain: this program has no
+//   input queue left for a tree), [r_e | r_h] come back; e' = f16(e r_e (1 + w_e)), h' = f16(h r_h (1 + w_h)) go along
+//   the row (40 words), the row's 64 values of x0 = Fe e' + Fh h' come back, h = x0, and the pass goes on as a sparse
+//   layer's. Bit 29: an answer is wanted: the final mixer runs and h is kept; without it the pass ends behind the
+//   experts. The position the pass hands on is p | answer << 20.
+// Sparse attention (SP) instead of a GDN: no transposition, the 16 sums y follow x.
+// Experts: x goes along the row; the shared expert's gate sum goes to the router PE; the numbers of the chosen experts
+//   come from it and go along the row; then the 16 sums y
+//
+// Order on the lines: amc MA 32, GX 9, KQ 16, MB 32, EX 8, ID 2 words;  brd 64, 32, 16, 64, 16 f32;  nrd [squares 4 |
+// position] 5, injection 16, 5, 16, shared gate 1;  rmc r 4, inj 4, r 4, inj 4, ids 2 Hand-off: h (64 f32) and the
+// position (u32) come from the region before and go to the next one (ho); a region without one before it starts on
+// f_run (tests: the host writes h).
+//
+// Host symbols: h (f32) [stream 4][hidden 16], then the position (u32 bits) and a filler;  c32 (f32): g A 64, g B 64,
+// [cu, cx] of A, of B (cu: 2^-k of the up tiles; cx: 1/4 and 2^k of the next block's x);
+//   NGRAM: cn (f32): (1 + w_k)(1 + w_q) 64, W [tap 4][stream 4][hidden 16], tap 3 the newest, (1 + w_conv) in them;
+//   wm (u16, f16 bits): injection [mix][to stream q 4][from stream s 4][hidden 16], shared expert's gate 16;  hd (u32):
+//     1 in row 0;  dbg (f32): x A 16, y A 16, x B 16, y B 16;  stats.
+param memcpy_params;
+param DRAFT: bool = false;                 // the drafting layer
+param FIN: bool;                     // the final mixer behind the experts
+param SP: bool;                      // sparse attention made by a pool instead of a GDN
+param NGRAM: bool;                      // the n-gram block is before this layer
+param LOOP: bool;
+param a_mc; param a_mc_res;          // root of the row multicast
+param b_rd; param b_rd_res;          // root of the row reduce
+param n_rd; param n_rd_res;          // column reduce to the router PE
+param r_mc; param r_mc_res;          // the router's records on the column
+// hand-off: .recv .c_in .send .c_out; .c_embed instead of .c_in: the embedding lane comes in (layer 0, DRAFT); .c_head:
+// the head lane (FIN); .c_ring: layer 39's hand-off (DRAFT)
+param ho;
+param ho_res;  // .iq .oq .ut_in .ut_out .t_in .t_out .oq_head .t_head; DRAFT: .iq_ring .ut_ring .t_ring (ho.c_ring)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const amc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = a_mc, .res = a_mc_res });
+const brd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = b_rd, .res = b_rd_res });
+const nrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = n_rd, .res = n_rd_res });
+const rmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = r_mc, .res = r_mc_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+
+const HW: u16 = 66;
+var h: [HW]f32 align(16) = @zeros([HW]f32);
+const NC32: u16 = if (DRAFT) 278 else if (FIN) 198 else 132;
+// FIN: g C at 132, [cu, cx] of C at 196; DRAFT: 1 + w_e 16 at 198, 1 + w_h [stream 4][16] at 214
+var c32: [NC32]f32 align(16) = @zeros([NC32]f32);
+var wm: [528]u16 align(16) = @zeros([528]u16);
+var hd = @zeros([2]u32);
+var dbg = @zeros([if (LOOP) 2 else if (FIN) 80 else 64]f32);
+var free: bool = false;                              // tests: launches do not wait for the passes (f_init(1))
+// 0 start, 1 up sums A in, 2 x A out, 3 KQ in, 4 y A in, 5 up sums B in, 6 x B out, 7 ids in, 8 y B in, 9 end
+var stats = @zeros([16]u32);
+var h_ptr: [*]f32 = &h;
+var c32_ptr: [*]f32 = &c32;
+var wm_ptr: [*]u16 = &wm;
+var hd_ptr: [*]u32 = &hd;
+var dbg_ptr: [*]f32 = &dbg;
+var stats_ptr: [*]u32 = &stats;
+
+var xq: [64]f16 align(16) = @zeros([64]f16);         // h'
+var t64: [66]f32 align(16) = @zeros([66]f32);        // scratch, used from [2]: 4 words off
+// from [4]: 4 words off h's alignment (two f32 sources at the same offset run at half speed)
+var total: [68]f32 align(16) = @zeros([68]f32);
+var um: [68]f16 align(16) = @zeros([68]f16);
+var gate: [68]f16 align(16) = @zeros([68]f16);
+var x32: [18]f32 align(16) = @zeros([18]f32);
+var xh: [20]f16 align(16) = @zeros([20]f16);         // x 16 f16 | position (a word)
+var kqh: [32]f16 align(16) = @zeros([32]f16);
+var idw = @zeros([2]u32);
+var p1 = @zeros([6]f32);
+var p2 = @zeros([16]f32);
+var p3 = @zeros([2]f32);
+var r = @zeros([4]f32); var inj = @zeros([4]f32);
+const sg = @import_module("sig16.csl", .{ .N = 64, .x = &um, .out = &gate });
+
+var mix: u16 = 0;
+var recs: u16 = 0; var tots: u16 = 0;                // records and totals of the pass so far
+var have_r: bool = false;
+var have_u: bool = false;
+var have_inj: bool = false;
+var have_y: bool = false;
+var want_inj: bool = false; var want_gate: bool = false;          // sums for the router PE that wait for the line
+var n_busy: bool = false; var a_busy: bool = false;
+var a_len: u16 = 0; var a_ptr: [*]u32 = &idw;        // a packet for the row that waits for the one before
+var ended: bool = false;
+
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn stamp(comptime k: u16) void { if (!LOOP) { stats[k] = now(); } }
+fn f32_at(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn f16_at(p: [*]f16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn at(p: [*]f32, i: u16) [*]f32 { return @ptrcast([*]f32, &p[i]); }
+fn v(comptime a: [*]f32, comptime from: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, from);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[o + i] });
+}
+
+fn vh(comptime a: [*]f16, comptime from: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, from);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[o + i] });
+}
+
+// ---------------------------------------------------------------- sends, one at a time on each line
+noinline fn a_send(p: [*]u32, n: u16) void {
+  if (a_busy) {
+    a_ptr = p;
+    a_len = n;
+    return;
+  }
+  a_busy = true; amc.send_n(p, n);
+}
+
+task a_sent() void {
+  a_busy = false;
+  if (!LOOP) { stats[12] += 1; }
+  if (a_len != 0) {
+    const n = a_len;
+    a_len = 0;
+    a_send(a_ptr, n);
+  }
+  if (FIN) { head_send(); }
+  end_check();
+}
+
+fn n_start(p: [*]f32, n: u16) void { n_busy = true; nrd.start_n(p, n); }
+task n_sent() void {                                 // this PE's part of a column reduce is forwarded
+  n_busy = false;
+  if (!LOOP) { stats[13] += 1; }
+  if (NGRAM) { if (ng_sum) { ng_sum = false; return; } }
+  if (DRAFT) { if (mst[2] != 0) { mst[2] = 0; return; } }
+  if (want_inj) {
+    want_inj = false;
+    injection();
+    n_start(&p2, 16);
+    return;
+  }
+  if (want_gate) {
+    want_gate = false;
+    n_start(&p3, 1);
+    return;
+  }
+  end_check();
+}
+
+// Fixed operands, <array>_<from>_<length>: constants of the module, loaded by one instruction (csl/mid.csl)
+const dbg_0_16 = v(&dbg, 0, 16);
+const dbg_32_16 = v(&dbg, 32, 16);
+const gate_0_64 = vh(&gate, 0, 64);
+const h_0_16 = v(&h, 0, 16);
+const h_0_64 = v(&h, 0, 64);
+const h_0_HW = v(&h, 0, HW);
+const h_16_16 = v(&h, 16, 16);
+const h_32_16 = v(&h, 32, 16);
+const h_48_16 = v(&h, 48, 16);
+const hout_0_HW = v(&hout, 0, HW);
+const kqh_0_32 = vh(&kqh, 0, 32);
+const pf_0_16 = v(&pf, 0, 16);
+const pf_0_256 = v(&pf, 0, 256);
+const pf_0_64 = v(&pf, 0, 64);
+const ph_0_16 = vh(&ph, 0, 16);
+const ph_0_256 = vh(&ph, 0, 256);
+const t64_18_16 = v(&t64, 18, 16);
+const t64_2_16 = v(&t64, 2, 16);
+const t64_2_64 = v(&t64, 2, 64);
+const t64_34_16 = v(&t64, 34, 16);
+const t64_50_16 = v(&t64, 50, 16);
+const total_0_16 = v(&total, 4, 16);
+const total_0_32 = v(&total, 4, 32);
+const total_0_64 = v(&total, 4, 64);
+const um_0_64 = vh(&um, 0, 64);
+const x32_0_16 = v(&x32, 0, 16);
+const xh_0_16 = vh(&xh, 0, 16);
+const xq_0_64 = vh(&xq, 0, 64);
+
+// ---------------------------------------------------------------- sums over the 16 hidden values of a row, by halving
+var pf: [256]f32 align(16) = @zeros([256]f32);
+var ph: [260]f16 align(16) = @zeros([260]f16);
+const f_d = @get_dsr(dsr_dest, 4);
+const f_a = @get_dsr(dsr_src0, 4);
+const f_b = @get_dsr(dsr_src1, 4);
+const f_xd = @get_xdsr(10);
+const f_xa = @get_xdsr(11);
+const f_xb = @get_xdsr(9);
+fn half(comptime rows: u16, comptime n: u16) void {  // pf[i < rows][j < n] += pf[i][n + j]
+  const nn = @as(i16, n);
+  const lo = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{rows, n} -> pf[16 * i + j] });
+  @load_to_dsr_xdsr_sr(f_d, f_xd, .{}, lo);
+  @load_to_dsr_xdsr_sr(f_a, f_xa, .{}, lo);
+  @load_to_dsr_xdsr_sr(f_b, f_xb, .{}, @get_dsd(mem4d_dsd,
+      .{ .tensor_access = |i, j|{rows, n} -> pf[16 * i + j + nn] }));
+  @fadds(f_d, f_a, f_b);
+}
+
+noinline fn injection() void {                       // p2[q][s] = sum over the hidden values of B[q][s] h'[s]
+  const bj = @ptrcast([*]f16, &wm[256 * mix]);
+  for (@range(u16, 4)) |q| {
+    @fmulh(f16_at(@ptrcast([*]f16, &ph[64 * q]), 64), f16_at(@ptrcast([*]f16, &bj[64 * q]), 64), xq_0_64);
+  }
+  @fh2s(pf_0_256, ph_0_256);
+  half(16, 8);
+  half(16, 4);
+  half(16, 2);
+  for (@range(u16, 16)) |i| { p2[i] = pf[16 * i] + pf[16 * i + 1]; }
+}
+
+noinline fn squares() void {                         // p1[s] = sum of h[s]^2
+  // (a square: a copy 2 words off first, so the two sources do not share a bank)
+  @fmovs(t64_2_64, h_0_64); @fmuls(pf_0_64, t64_2_64, h_0_64);
+  half(4, 8);
+  half(4, 4);
+  half(4, 2);
+  for (@range(u16, 4)) |i| { p1[i] = pf[16 * i] + pf[16 * i + 1]; }
+}
+
+// ---------------------------------------------------------------- the n-gram block
+const NW: u16 = if (NGRAM) 320 else 2; const NR: u16 = if (NGRAM) 1024 else 2;
+var cn: [NW]f32 align(16) = @zeros([NW]f32); var cn_ptr: [*]f32 = &cn;
+var kv: [80]f32 align(16) = @zeros([80]f32);         // k 64, v 16
+var yr: [NR]f32 align(16) = @zeros([NR]f32);         // y [position mod 16][stream 4][16]
+var ac: [8]f32 = @zeros([8]f32); var s13 = @zeros([14]f32);
+var conv: [66]f32 align(16) = @zeros([66]f32);       // from [2]
+var have_kv: bool = false;
+var have_h: bool = false;
+var kv_open: bool = NGRAM;
+var ng_rec: bool = NGRAM;
+var ng_sum: bool = false;
+const kv_0_64 = v(&kv, 0, 64);
+const kv_64_16 = v(&kv, 64, 16);
+const conv_2_64 = v(&conv, 2, 64);
+const cn_0_64 = v(&cn, 0, 64);
+const pf_64_16 = v(&pf, 64, 16);
+const cn_tap_0 = v(&cn, 64, 64);
+const cn_tap_1 = v(&cn, 128, 64);
+const cn_tap_2 = v(&cn, 192, 64);
+const cn_tap_3 = v(&cn, 256, 64);
+const yr_all = v(&yr, 0, NR);
+fn ring(t: u16) mem1d_dsd { return f32_at(at(&yr, 64 * (t & 15)), 64); }
+fn folded4(comptime to: u16) void {
+  half(4, 8);
+  half(4, 4);
+  half(4, 2);
+  for (@range(u16, 4)) |i| {
+    s13[to + i] = pf[16 * i] + pf[16 * i + 1];
+  }
+}
+
+noinline fn kv_in() void {                           // often long before h: the table's rows need the token only
+  @fmuls(pf_0_64, kv_0_64, kv_0_64); folded4(0);
+  @fmuls(pf_0_16, kv_64_16, kv_64_16);
+  half(1, 8);
+  half(1, 4);
+  half(1, 2);
+  s13[12] = pf[0] + pf[1];
+  have_kv = true;
+  ng_start();
+}
+
+noinline fn ng_start() void {                        // h and the row's k and v are there
+  if (!have_kv or !have_h) { return; }
+  have_kv = false; have_h = false;
+  @fmuls(pf_0_64, h_0_64, h_0_64); folded4(4);
+  @fmuls(pf_0_64, kv_0_64, h_0_64);
+  @fmuls(pf_0_64, pf_0_64, cn_0_64);
+  folded4(8);
+  ng_sum = true;
+  n_start(&s13, 13);
+  const t = @as(u16, @bitcast(u32, h[64]));          // the past's part of the convolution, while the router PE works
+  if (@bitcast(u32, h[64]) == 0) { @fmovs(yr_all, 0.0); }
+  @fmuls(conv_2_64, cn_tap_0, ring(t - 9));
+  @fmuls(t64_2_64, cn_tap_1, ring(t - 6)); @fadds(conv_2_64, conv_2_64, t64_2_64);
+  @fmuls(t64_2_64, cn_tap_2, ring(t - 3)); @fadds(conv_2_64, conv_2_64, t64_2_64);
+}
+
+noinline fn ng_end() void {                          // a_s, c_s are there
+  const y = at(&yr, 64 * (@as(u16, @bitcast(u32, h[64])) & 15));
+  for (@range(u16, 4)) |s| {
+    @fmuls(f32_at(at(y, 16 * s), 16), kv_64_16, ac[4 + s]);
+    @fmacs(f32_at(at(&h, 16 * s), 16), f32_at(at(&h, 16 * s), 16), kv_64_16, ac[s]);
+  }
+  @fmuls(t64_2_64, cn_tap_3, f32_at(y, 64));
+  @fadds(conv_2_64, conv_2_64, t64_2_64);
+  @fs2h(um_0_64, conv_2_64);
+  sg.sigma();
+  @fmulh(gate_0_64, gate_0_64, um_0_64);
+  @fh2s(t64_2_64, gate_0_64);
+  @fadds(h_0_64, h_0_64, t64_2_64);
+  start_mix(0);
+}
+
+// ---------------------------------------------------------------- the mixes
+noinline fn start_mix(m: u16) void {
+  mix = m;
+  have_r = false;
+  have_u = false;
+  have_inj = false;
+  have_y = false;
+  squares();                                         // first: the norm factors take the longest way
+  // the position, as a sum with one part (exact below 2^24)
+  p1[4] = if (hd[0] != 0) @as(f32, @bitcast(u32, h[64])) else 0.0;
+  want_inj = !(FIN and m == 2);                      // (its task runs after this one: xq is there)
+  n_start(&p1, 5);
+  // g h: g copied 2 words off h's alignment first
+  @fmovs(t64_2_64, f32_at(at(&c32, if (FIN and m == 2) 132 else 64 * m), 64));
+  @fmuls(t64_2_64, t64_2_64, h_0_64);
+  @fs2h(xq_0_64, t64_2_64);
+  a_send(@ptrcast([*]u32, &xq), 32);
+  brd.start_n(at(&total, 4), 64);
+}
+
+fn try_x() void {                                    // the block's input
+  if (!have_r or !have_u) { return; }
+  const cu = c32[if (FIN and mix == 2) 196 else 128 + 2 * mix];
+  const cx = c32[if (FIN and mix == 2) 197 else 129 + 2 * mix];
+  @fmuls(t64_2_64, total_0_64, cu);
+  @fs2h(um_0_64, t64_2_64);
+  sg.sigma();
+  @fmulh(gate_0_64, gate_0_64, xq_0_64);
+  @fh2s(t64_2_64, gate_0_64);
+  @fmuls(x32_0_16, t64_2_16, r[0] * cx);
+  @fmacs(x32_0_16, x32_0_16, t64_18_16, r[1] * cx);
+  @fmacs(x32_0_16, x32_0_16, t64_34_16, r[2] * cx);
+  @fmacs(x32_0_16, x32_0_16, t64_50_16, r[3] * cx);
+  @fs2h(xh_0_16, x32_0_16);
+  if (mix == 0) {
+    const w = @ptrcast([*]u32, &xh);
+    w[8] = @bitcast(u32, h[64]);
+    a_send(@ptrcast([*]u32, &xh), 9);
+    brd.start_n(at(&total, 4), if (SP) 16 else 32);
+    stamp(2);
+    if (!LOOP) { @fmovs(dbg_0_16, x32_0_16); }
+  } else if (FIN and mix == 2) {
+    if (!LOOP) { @fmovs(f32_at(at(&dbg, 64), 16), x32_0_16); }
+    hb[0] = 1; head_send();
+  } else {
+    a_send(@ptrcast([*]u32, &xh), 8);
+    brd.start_n(at(&total, 4), 16);
+    stamp(6);
+    shared_gate();
+    if (n_busy or want_inj) { want_gate = true; } else { n_start(&p3, 1); }
+    if (!LOOP) { @fmovs(dbg_32_16, x32_0_16); }
+  }
+}
+
+noinline fn shared_gate() void {
+  @fmulh(ph_0_16, f16_at(@ptrcast([*]f16, &wm[512]), 16), xh_0_16);
+  @fh2s(pf_0_16, ph_0_16);
+  half(1, 8);
+  half(1, 4);
+  half(1, 2);
+  p3[0] = pf[0] + pf[1];
+}
+
+fn try_add() void {                                  // the block's output into the streams
+  if (!have_y or !have_inj) { return; }
+  have_y = false;
+  @fmacs(h_0_16, h_0_16, total_0_16, inj[0]);
+  @fmacs(h_16_16, h_16_16, total_0_16, inj[1]);
+  @fmacs(h_32_16, h_32_16, total_0_16, inj[2]);
+  @fmacs(h_48_16, h_48_16, total_0_16, inj[3]);
+  if (mix == 0) {
+    start_mix(1);
+  } else if (fin_now()) {
+    start_mix(2);
+  } else {
+    ended = true;
+    end_check();
+  }
+}
+
+// ---------------------------------------------------------------- the drafting layer's start
+// h of layer 39, [position mod 8][64 | position]; the slots start with position 0xFFFFFFFF (none)
+var mring = @zeros([if (DRAFT) 8 * 66 else 0]f32);
+var mring_ptr: [*]f32 = &mring;
+var mland: [if (DRAFT) 66 else 0]f32 align(16) = @zeros([if (DRAFT) 66 else 0]f32);         // where a hand-off arrives
+var mkept = @zeros([if (DRAFT) 64 else 0]f32);     // the streams of the last pass with an answer
+// [tag of the pass (p | answer << 20), stage of its start (1: sums out, 2: x0 due, 0: over), its sums are on the line,
+// the message waits for the ring]
+var mst = @zeros([if (DRAFT) 4 else 0]u32);
+var ms2 = @zeros([if (DRAFT) 2 else 0]f32);        // e^2, h^2
+var mxin: [if (DRAFT) 80 else 0]f16 align(16) = @zeros([if (DRAFT) 80 else 0]f16);         // e' 16 | h' [stream 4][16]
+const iq_ring = @get_input_queue(if (DRAFT) ho_res.iq_ring else 2);
+const t_ring = @get_local_task_id(if (DRAFT) ho_res.t_ring else a_mc_res.start);
+fn fin_now() bool { return FIN and (!DRAFT or (mst[0] & 0x100000) != 0); }  // does this pass run the final mixer?
+fn ring_arm() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &mland), .extent = 65 }),
+      @get_dsd(fabin_dsd, .{ .extent = 65, .input_queue = iq_ring }),
+         .{ .async = true, .ut_id = @get_ut_id(if (DRAFT) ho_res.ut_ring else 2), .activate = t_ring });
+}
+
+// A hand-off goes into place p mod 8, over position p - 8. If the pass of p - 8 has not begun, the hand-off stays in
+// mland and the next one is not taken: layer 39 waits, and behind it the whole chain.
+// That cannot lock up: the message this PE waits for is behind no more tokens than the regions can take (FLIGHT,
+// csl/vocab/driver.csl).
+// A new conversation starts at position 0 and overwrites whatever is left. M is done with the old one by then: it is at
+// most 10 passes behind when a turn ends, and position 0 takes 40 passes to get here.
+// the last position that has a free place: 8 after the last one whose pass has begun from the ring
+var ring_to: u32 = 7;
+var ring_full: bool = false;                         // the hand-off in mland waits for its place
+fn ring_take() bool {                                // mland into its place, if that is free
+  const p = @bitcast(u32, mland[64]);
+  if (p == 0) { ring_to = 7; }                       // a new conversation
+  ring_full = p > ring_to;
+  if (ring_full) { return false; }
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &mring[66 * (@as(u16, p) & 7)]), .extent = 65 }),
+      @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &mland), .extent = 65 }));
+  ring_arm();
+  return true;
+}
+
+task ring_in() void {                                // a hand-off of layer 39; mst[3]: m_start waits for its streams
+  if (ring_take() and mst[3] != 0) { mst[3] = 0; m_start(eb[16]); }
+}
+
+noinline fn m_start(tag: u32) void {  // h from the ring or the kept streams; the sums of squares for the router PE
+  const p = tag & 0xFFFFF;
+  // layer 39's h is not there yet: ring_in starts the pass
+  if ((tag & 0x40000000) == 0 and @bitcast(u32, mring[66 * (@as(u16, p) & 7) + 64]) != p) { mst[3] = 1; return; }
+  mst[0] = p | (((tag >> 29) & 1) << 20); mst[1] = 1;
+  const from = if ((tag & 0x40000000) != 0) @ptrcast([*]f32, &mkept) else @ptrcast([*]f32,
+      &mring[66 * (@as(u16, p) & 7)]);
+  @fmovs(h_0_64, f32_at(from, 64));
+  if ((tag & 0x40000000) == 0) {                     // its place in the ring is free now
+    ring_to = p + 8;
+    if (ring_full) { const taken = ring_take(); }
+  }
+  h[64] = @bitcast(f32, mst[0]);
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &t64[2]), .extent = 16 }), eb_16);  // e, as f32
+  @fmuls(pf_0_16, t64_2_16, t64_2_16);
+  half(1, 8);
+  half(1, 4);
+  half(1, 2);
+  ms2[0] = pf[0] + pf[1];
+  @fmuls(pf_0_64, h_0_64, h_0_64); folded4(0);
+  const a = s13[0] + s13[1];
+  const b = a + s13[2];
+  ms2[1] = b + s13[3];
+  mst[2] = 1;
+  n_start(&ms2, 2);
+}
+
+noinline fn m_mid() void {                           // r_e, r_h are in r[0], r[1]: e', h' along the row, x0 comes back
+  @fmuls(t64_2_16, t64_2_16, r[0]);
+  @fmuls(t64_2_16, t64_2_16, f32_at(at(&c32, 198), 16));
+  @fs2h(f16_at(@ptrcast([*]f16, &mxin), 16), t64_2_16);
+  @fmuls(pf_0_64, h_0_64, r[1]);
+  @fmuls(pf_0_64, pf_0_64, f32_at(at(&c32, 214), 64));
+  @fs2h(f16_at(@ptrcast([*]f16, &mxin[16]), 64), pf_0_64);
+  mst[1] = 2;
+  a_send(@ptrcast([*]u32, &mxin), 40);
+  brd.start_n(at(&total, 4), 64);
+}
+
+// ---------------------------------------------------------------- the final mixer's x to the head
+// [x waits for the row's line, x is being sent]: none without FIN, so the other programs stay as they were
+var hb = @zeros([if (FIN) 2 else 0]u16);
+const t_head = @get_local_task_id(if (FIN) ho_res.t_head else a_mc_res.start);
+fn head_send() void {
+  if (hb[0] == 0 or a_busy) { return; }  // (the row's last packet has to be out: the microthread is shared)
+  hb[0] = 0; hb[1] = 1;
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 8, .output_queue = @get_output_queue(if (FIN) ho_res.oq_head else 2) }),
+      @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &xh), .extent = 8 }),
+         .{ .async = true, .ut_id = @get_ut_id(a_mc_res.ut), .activate = t_head });
+}
+
+task head_sent() void {
+  hb[1] = 0;
+  ended = true;
+  end_check();
+}
+
+task record_in() void {
+  if (NGRAM) {
+    if (ng_rec) {
+      ng_rec = false;
+      rmc.arm_n(@ptrcast([*]u32, &r), 4);
+      ng_end();
+      return;
+    }
+  }
+  // [r_e | r_h]
+  if (DRAFT) {
+    if (mst[1] == 1) {
+      rmc.arm_n(@ptrcast([*]u32, &r), 4);
+      m_mid();
+      return;
+    }
+  }
+  recs += 1;
+  if (!LOOP) { stats[10] = recs; }
+  if (recs == 1 or recs == 3) {
+    rmc.arm_n(@ptrcast([*]u32, &inj), 4);
+    have_r = true;
+    try_x();
+    return;
+  }
+  if (recs == 2) {
+    rmc.arm_n(@ptrcast([*]u32, &r), 4);
+    have_inj = true;
+    try_add();
+    return;
+  }
+  if (recs == 4) {
+    rmc.arm_n(&idw, 2);
+    have_inj = true;
+    try_add();
+    return;
+  }
+  if (FIN) {
+    // r of the final mixer (the next pass's r A can only come after this pass)
+    if (recs == 6) {
+      recs = 0;
+      rmc.arm_n(@ptrcast([*]u32, &r), if (DRAFT) 2 else 4);
+      have_r = true;
+      try_x();
+      return;
+    }
+  }
+  stamp(7);
+  if (NGRAM) {
+    ng_rec = true;
+    rmc.arm_n(@ptrcast([*]u32, &ac), 8);
+  } else {
+    rmc.arm_n(@ptrcast([*]u32, &r), if (DRAFT and !fin_now()) 2 else 4);
+  }
+  if (!fin_now()) { recs = 0; }
+  a_send(&idw, 2);
+}
+
+task total_in() void {
+  if (NGRAM) {
+    if (kv_open) {
+      kv_open = false;
+      kv_in();
+      return;
+    }
+  }
+  // x0: the streams the pass works on
+  if (DRAFT) {
+    if (mst[1] == 2) {
+      mst[1] = 0;
+      @fmovs(h_0_64, total_0_64);
+      start_mix(0);
+      return;
+    }
+  }
+  tots += 1;
+  // up sums of the final mixer
+  if (fin_now()) {
+    if (tots == 6) {
+      tots = 0;
+      have_u = true;
+      try_x();
+      return;
+    }
+  }
+  if (!LOOP) { stats[11] = tots; }
+  // (the sums y come next)
+  if (tots == 1) {
+    stamp(1);
+    have_u = true;
+    try_x();
+    if (SP) {
+      tots = 2;
+    }
+    return;
+  }
+  if (tots == 2) {                                   // the transposed q and k
+    stamp(3);
+    @fs2h(kqh_0_32, total_0_32);
+    a_send(@ptrcast([*]u32, &kqh), 16);
+    brd.start_n(at(&total, 4), 16);
+    return;
+  }
+  if (tots == 4) {
+    stamp(5);
+    have_u = true;
+    try_x();
+    return;
+  }
+  if (tots == 3) {
+    stamp(4);
+  } else {
+    stamp(8);
+    if (!fin_now()) {
+      tots = 0;
+    }
+  }
+  if (!LOOP) { @fmovs(f32_at(at(&dbg, if (mix == 0) 16 else 48), 16), f32_at(at(&total, 4), 16)); }
+  have_y = true;
+  try_add();
+}
+
+// ---------------------------------------------------------------- hand-off, start and end
+const iq_ho = @get_input_queue(if (ho.recv) ho_res.iq else 2);
+const oq_ho = @get_output_queue(if (ho.send) ho_res.oq else 2);
+const t_ho_in = @get_local_task_id(if (ho.recv) ho_res.t_in else a_mc_res.start);
+const t_ho_out = @get_local_task_id(if (ho.send) ho_res.t_out else a_mc_res.start);
+var hout = @zeros([if (ho.send) HW else 2]f32);
+var out_busy: bool = false;
+const EMB: bool = @has_field(ho, "c_embed");
+var eb = @zeros([if (EMB) 18 else 0]u32);
+const eb_16 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> eb[i] });
+fn receive_h() void {
+  if (EMB) {
+    @mov32(@get_dsd(mem1d_dsd, .{ .base_address = &eb, .extent = 17 }),
+        @get_dsd(fabin_dsd, .{ .extent = 17, .input_queue = iq_ho }),
+        .{ .async = true, .ut_id = @get_ut_id(ho_res.ut_in), .activate = t_ho_in });
+    return;
+  }
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &h), .extent = 65 }),
+      @get_dsd(fabin_dsd, .{ .extent = 65, .input_queue = iq_ho }),
+         .{ .async = true, .ut_id = @get_ut_id(if (ho.recv) ho_res.ut_in else 2), .activate = t_ho_in });
+}
+
+task h_in() void {
+  if (DRAFT) {
+    if ((eb[16] & 0x80000000) == 0) { receive_h(); return; }          // for layer 0
+    stamp(0);
+    m_start(eb[16]);
+    return;
+  }
+  if (EMB) {
+    if ((eb[16] & 0x80000000) != 0) { receive_h(); return; }          // for the drafting layer
+    for (@range(u16, 4)) |s| {
+      @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &h[16 * s]), .extent = 16 }), eb_16);
+    }
+    h[64] = @bitcast(f32, eb[16] & 0xFFFFF);
+  }
+  stamp(0); begin();
+}
+
+fn begin() void {
+  if (NGRAM) {
+    have_h = true;
+    ng_start();
+  } else {
+    start_mix(0);
+  }
+}
+
+fn send_h() void {
+  if (ho.send) {
+    out_busy = true;
+    @fmovs(hout_0_HW, h_0_HW);
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 65, .output_queue = oq_ho }),
+        @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &hout), .extent = 65 }),
+           .{ .async = true, .ut_id = @get_ut_id(ho_res.ut_out), .activate = t_ho_out });
+  }
+}
+
+task h_out() void { out_busy = false; end_check(); }
+fn end_check() void {                                // the pass's work is done and every send has been reported
+  if (!ended or a_busy or n_busy or out_busy or (FIN and hb[1] != 0)) { return; }
+  ended = false;
+  stamp(9);
+  // kept for a later bit 30
+  if (DRAFT) { if ((mst[0] & 0x100000) != 0) { @fmovs(f32_at(@ptrcast([*]f32, &mkept), 64), h_0_64); } }
+  if (NGRAM) { kv_open = true; brd.start_n(&kv, 80); }
+  send_h();
+  if (ho.recv) { receive_h(); }
+  if (!LOOP) { if (rc.pass_done() and !free) { sys_mod.unblock_cmd_stream(); } }
+}
+
+const t_start = @get_local_task_id(a_mc_res.start);
+task start() void { stamp(0); begin(); }
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) {
+    armed = true;
+    if (DRAFT) {
+      for (@range(u16, 8)) |k| {
+        mring[66 * k + 64] = @bitcast(f32, @as(u32, 0xFFFFFFFF));
+      }
+      ring_arm();
+      rmc.arm_n(@ptrcast([*]u32, &r), 2);
+    } else if (NGRAM) {
+      rmc.arm_n(@ptrcast([*]u32, &ac), 8);
+      brd.start_n(&kv, 80);
+    } else {
+      rmc.arm_n(@ptrcast([*]u32, &r), 4);
+    }
+    if (ho.recv) {
+      receive_h();
+    }
+  }
+  if (!LOOP) { free = op == 1; }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void {
+  if (LOOP) { sys_mod.unblock_cmd_stream(); return; }
+  if (!ho.recv) { @activate(t_start); }
+  if (free) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); }
+}
+
+comptime {
+  @bind_local_task(start, t_start);
+  @comptime_assert(!DRAFT or (EMB and ho.recv and !ho.send));
+  if (ho.recv) {
+    @bind_local_task(h_in, t_ho_in);
+    @initialize_queue(iq_ho, .{ .color = @get_color(if (EMB) ho.c_embed else ho.c_in) });
+  }
+  if (DRAFT) {
+    @bind_local_task(ring_in, t_ring);
+    @initialize_queue(iq_ring, .{ .color = @get_color(ho.c_ring) });
+    @export_symbol(mring_ptr, "mring");
+  }
+  if (FIN) {
+    @bind_local_task(head_sent, t_head);
+    @initialize_queue(@get_output_queue(ho_res.oq_head), .{ .color = @get_color(ho.c_head) });
+  }
+  if (ho.send) { @bind_local_task(h_out, t_ho_out); @initialize_queue(oq_ho, .{ .color = @get_color(ho.c_out) }); }
+  @bind_local_task(a_sent, @get_local_task_id(a_mc_res.done));
+  @bind_local_task(total_in, @get_local_task_id(b_rd_res.done));
+  @bind_local_task(n_sent, @get_local_task_id(n_rd_res.done));
+  @bind_local_task(record_in, @get_local_task_id(r_mc_res.done));
+  @export_symbol(cn_ptr, "cn");
+  @export_symbol(h_ptr, "h");
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(wm_ptr, "wm");
+  @export_symbol(hd_ptr, "hd");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init); @export_symbol(f_run);
+}

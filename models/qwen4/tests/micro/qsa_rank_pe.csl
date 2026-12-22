@@ -1,0 +1,47 @@
+// csl/qsa/rank.csl on data from the host
+param memcpy_params; param RS: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+// first slot | r_iq 4 | lo | inv | threshold
+var si: [4 * RS]f32 align(16) = @zeros([4 * RS]f32); var ctl = @zeros([8]u32);
+var out = @zeros([16]u32); var hist: [64]f32 align(16) = @zeros([64]f32);
+const k = @import_module("../../csl/qsa/rank.csl", .{ .RS = RS, .BW = 14, .hist = &hist, .si = &si, .at = 0 });
+var tm = @zeros([2]u32);
+var p_si: [*]f32 = &si;
+var p_rb: [*]f32 = &k.rb;
+var p_s: [*]f32 = &k.s;
+var p_h: [*]f32 = &hist;
+var p_ctl: [*]u32 = &ctl;
+var p_out: [*]u32 = &out;
+var p_tm: [*]u32 = &tm;
+var tb = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &tb)); return tb[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run(what: i16, n: i16) void {
+  const ne = @as(u16, n); const c = @ptrcast([*]f32, &ctl);
+  tm[0] = now();
+  if (what == 1) {
+    k.scores(ne, @ptrcast([*]f32, &ctl[1]));
+  } else if (what == 2) {
+    k.histogram(c[5], c[6], 63.0);
+  } else if (what == 3) {
+    k.histogram(c[5], c[6], 64.0);
+  } else if (what == 4) {
+    k.choose(c[7], @as(u16, ctl[0]));
+  }
+  tm[1] = now();
+  if (what == 4) { for (@range(u16, 14)) |i| { out[i] = @as(u32, k.bm[i]); } }
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(p_si, "si");
+  @export_symbol(p_rb, "rb");
+  @export_symbol(p_s, "s");
+  @export_symbol(p_h, "hist");
+  @export_symbol(p_ctl, "ctl");
+  @export_symbol(p_out, "out");
+  @export_symbol(p_tm, "tm");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

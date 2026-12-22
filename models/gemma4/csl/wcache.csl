@@ -1,0 +1,157 @@
+// wcache.csl: cache PE of the window pool: slice s (16 dims) of S positions of a KV head, all window layers of the region (docs/design.md section 6).
+//
+// Per step (one window layer at one position):
+//   1. [q0 | q1 | k | v, 16 f16 each | tag] from the slice's band PE. The page that owns the position stores k and v.
+//   2. scores T[h][j] = sum over i of K[i][j] q[h][i] of all S slots, into the page's row chain. Which slots may be seen is the softmax PE's business: always all S, always the
+//      same time.
+//   3. weights from the softmax PE: [k'[2] (u16, exponent << 7) | w[h][j] f16]:  acc[h][i] = sum over j of V[j][i] w[h][j], times 2^k'[h] (integer add to the f32 exponent)
+//   4. acc (32 f32) into the column's tree; its root, the first pool row, does not keep the sum: its last addition writes to the way to the band PE.
+// f_init(op): 0 start, 2 keep a copy of K and V, 3 take it back: the service can drop what followed a position (csl/driver.csl), however much it was. Full layers need no copy: nothing there is
+// overwritten but by the positions that come again.
+// Host symbols: kv (f16 bits): per window layer K[dim 16][slot S], then V[slot S][dim 16];  ctl (u32): [page row], read by f_init(0); stats.
+param memcpy_params;
+param LOOP: bool;
+param NL: u16;
+param fl_par;                        // csl/wfill.csl parameters
+param q_mc; param q_mc_res;
+param s_rd; param s_rd_res;
+param p_mc; param p_mc_res;
+param a_rd; param a_rd_res;
+param ret; param ret_res;            // .on (the first pool row) .c; .oq .t .t_first
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const qmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = q_mc, .res = q_mc_res });
+const srd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = s_rd, .res = s_rd_res });
+const pmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = p_mc, .res = p_mc_res });
+const ard = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = a_rd, .res = a_rd_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const fl = @import_module("wfill.csl", fl_par);
+
+const D: u16 = 16;
+const S: u16 = fl_par.S;
+const KW: u16 = D * S;
+const POS: u32 = 0x3FFFF;
+
+var kv: [NL * 2 * KW]u16 align(16) = @zeros([NL * 2 * KW]u16);
+var ctl = @zeros([1]u32);
+var stats = @zeros([8]u32);                          // last step: 0 packet in, 1 scores done, 2 weights in, 3 acc done
+var kv_ptr: [*]u16 = &kv; var ctl_ptr: [*]u32 = &ctl; var stats_ptr: [*]u32 = &stats;
+
+var pkt = @zeros([33]u32);                           // [q0 q1 k v] f16, tag
+var score: [2 * S]f32 align(8) = @zeros([2 * S]f32);
+var wts = @zeros([1 + S]u32);
+var acc: [2 * D]f32 align(8) = @zeros([2 * D]f32);
+var step: u16 = 0;
+var score_out: bool = false;
+var acc_out: bool = false;
+
+var t_words = @zeros([2]u32);
+fn stamp(comptime k: u16) void {                     // (20 cycles: not in the closed loop)
+  if (!LOOP) {
+    tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+    stats[k] = t_words[0];
+  }
+}
+// out[0 .. rows) += sum over n inputs c of column c of t (contiguous) times xs[c]
+const g_dst = @get_dsr(dsr_dest, 2);
+const g_acc = @get_dsr(dsr_src0, 2);
+const g_col = @get_dsr(dsr_src1, 2);
+fn mac(x: f16) void { @fmachs(g_dst, g_acc, g_col, x); }
+noinline fn products(out: [*]f32, rows: u16, t: [*]f16, xs: [*]f16, n: u16) void {
+  const o = @get_dsd(mem1d_dsd, .{ .base_address = out, .extent = rows });
+  @load_to_dsr(g_dst, o, .{ .save_address = false });
+  @load_to_dsr(g_acc, o, .{ .save_address = false });
+  @load_to_dsr(g_col, @get_dsd(mem1d_dsd, .{ .base_address = t, .extent = rows }), .{ .save_address = true });
+  @map(mac, @get_dsd(mem1d_dsd, .{ .base_address = xs, .extent = n }));
+}
+
+fn start_step() void { score_out = false; acc_out = false; qmc.arm(&pkt); }
+
+task packet_in() void {
+  stamp(0);
+  if (step == 0) { fl.to(pkt[32] & POS); }
+  const p = @ptrcast([*]f16, &pkt);
+  const K = @ptrcast([*]f16, &kv[step * 2 * KW]);
+  if (fl.mine != fl.NONE) {
+    @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &K[fl.mine]), .extent = D, .stride = @as(i16, S) }),
+           @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &p[2 * D]), .extent = D }));
+    @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &K[KW + D * fl.mine]), .extent = D }),
+           @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &p[3 * D]), .extent = D }));
+  }
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * S} -> score[i] }), 0.0);
+  products(&score, S, K, p, D);
+  products(@ptrcast([*]f32, &score[S]), S, K, @ptrcast([*]f16, &p[D]), D);
+  stamp(1);
+  pmc.arm(&wts);
+  srd.start(&score);
+}
+task scores_sent() void { score_out = true; end_step(); }
+
+task weights_in() void {
+  stamp(2);
+  const V = @ptrcast([*]f16, &kv[step * 2 * KW + KW]);
+  const w = @ptrcast([*]f16, &wts[1]);
+  const k = @ptrcast([*]u16, &wts);
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * D} -> acc[i] }), 0.0);
+  products(&acc, D, V, w, S);
+  products(@ptrcast([*]f32, &acc[D]), D, V, @ptrcast([*]f16, &w[S]), S);
+  const hi0 = @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &acc), .extent = D, .stride = 2 }), 1, u16);
+  const hi1 = @increment_dsd_offset(hi0, 2 * @as(i16, D), u16);
+  @add16(hi0, hi0, k[0]);
+  @add16(hi1, hi1, k[1]);
+  stamp(3);
+  if (ret.on) {                                      // the root: its segment's sums are added, then the other segments' on the way out
+    if (a_rd.acc) {
+      @fadds(all, all, @get_dsd(fabin_dsd, .{ .extent = 2 * D, .input_queue = @get_input_queue(a_rd_res.iq_acc) }), .{ .async = true, .ut_id = @get_ut_id(a_rd_res.ut), .activate = t_first });
+    } else { out(); }                                // (a short column: a plain chain)
+  } else { ard.start(&acc); }
+}
+const all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * D} -> acc[i] });
+const t_ret = @get_local_task_id(if (ret.on) ret_res.t else a_rd_res.done);
+const t_first = @get_local_task_id(if (ret.on) ret_res.t_first else a_rd_res.done);
+task first_in() void { out(); }
+fn out() void {
+  if (ret.on) {
+    @fadds(@get_dsd(fabout_dsd, .{ .extent = 2 * D, .output_queue = @get_output_queue(ret_res.oq) }), all, @get_dsd(fabin_dsd, .{ .extent = 2 * D, .input_queue = @get_input_queue(a_rd_res.iq_fwd) }),
+           .{ .async = true, .ut_id = @get_ut_id(a_rd_res.ut), .activate = t_ret });
+  }
+}
+task acc_done() void { acc_out = true; end_step(); }
+task ret_sent() void { acc_out = true; end_step(); }
+
+fn end_step() void {
+  if (!score_out or !acc_out) { return; }
+  step += 1;
+  if (step < NL) { start_step(); return; }
+  step = 0;
+  start_step();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+
+var armed: bool = false;
+var kept: [NL * 2 * KW]u16 align(16) = @zeros([NL * 2 * KW]u16);
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  const a = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NL * 2 * KW} -> kv[i] });
+  const b = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NL * 2 * KW} -> kept[i] });
+  if (op == 2) { @mov16(b, a); }
+  if (op == 3) { @mov16(a, b); }
+  fl.row = @as(u16, ctl[0]);
+  if (!armed) { armed = true; start_step(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(packet_in, @get_local_task_id(q_mc_res.done));
+  @bind_local_task(scores_sent, @get_local_task_id(s_rd_res.done));
+  @bind_local_task(weights_in, @get_local_task_id(p_mc_res.done));
+  @bind_local_task(acc_done, @get_local_task_id(a_rd_res.done));
+  if (ret.on) { @comptime_assert(a_rd.fwd); @bind_local_task(ret_sent, t_ret); @bind_local_task(first_in, t_first); @initialize_queue(@get_output_queue(ret_res.oq), .{ .color = @get_color(ret.c) }); }
+  @export_symbol(kv_ptr, "w");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

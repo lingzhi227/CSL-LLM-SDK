@@ -1,0 +1,55 @@
+// reduce_stream.csl: PE side of the two-level tree reduce of framework/csl/lib/collectives.csl, without a task between the two streams of a leader or of the root. Same cfg, same routes, same order of
+// additions (so the same bits); PEs of one line may use either version.
+//
+// In the framework's version a leader adds its segment's stream to its own part; then a task starts the second operation, which adds the chain's stream and sends the sum on. If the PE is computing at that
+// moment, the hand-over waits, and the whole line waits for its slowest leader. Here both operations start together: the first writes into a small hardware FIFO, the second reads from it (the FIFO stalls
+// whichever is ahead). An operation can have only one fabric input, hence the FIFO at a root as well.
+//
+//   const rr = @import_module("reduce_stream.csl", .{ .cfg = .., .res = .. });   rr.start(&y); rr.start_n(&y, n);
+// cfg: a reduce of gen/collectives.py (.is_reduce .n .acc .c_acc .fwd .c_fwd .out .c_out, optional .own .var_n).   res: .iq_acc .iq_fwd .oq .ut .ut2 .done; ut2: a second microthread for PEs with two streams.
+// y may be changed again when `done` runs; at a root it holds the sum then.
+param cfg;
+param res;
+
+const n: u16 = cfg.n;
+const has_acc: bool = cfg.acc; const has_fwd: bool = cfg.fwd; const has_out: bool = cfg.out;
+const own: bool = if (@has_field(cfg, "own")) cfg.own else true;
+const VAR: bool = @has_field(cfg, "var_n") and cfg.var_n;
+const TWO: bool = has_acc and (has_out or has_fwd);
+// (@allocate_fifo must be a global's whole initializer, so it has a file of its own. The compiler looks a path that depends on a parameter up from the program's directory, here models/X/csl)
+const two = @import_module(if (TWO) "lib/reduce_fifo.csl" else "lib/reduce_none.csl");
+var rn: u16 = n;
+
+const ut = @get_ut_id(res.ut);
+const done_id = @get_local_task_id(res.done);
+var anchor = @zeros([1]f32);
+const base = @get_dsd(mem1d_dsd, .{ .base_address = &anchor, .extent = n });
+fn mem(y: [*]f32) mem1d_dsd { const d = @set_dsd_base_addr(base, y); return if (VAR) @set_dsd_length(d, rn) else d; }
+fn fin(comptime q: u16) fabin_dsd { const d = @get_dsd(fabin_dsd, .{ .extent = n, .input_queue = @get_input_queue(q) }); return if (VAR) @set_dsd_length(d, rn) else d; }
+fn fout(comptime q: u16) fabout_dsd { const d = @get_dsd(fabout_dsd, .{ .extent = n, .output_queue = @get_output_queue(q) }); return if (VAR) @set_dsd_length(d, rn) else d; }
+
+fn start_n(y: [*]f32, len: u16) void { rn = len; start(y); }
+fn start(y: [*]f32) void {
+  const m = mem(y);
+  if (TWO) {
+    @set_fifo_write_length(two.fifo, rn);
+    @set_fifo_read_length(two.fifo, rn);
+    if (own) { @fadds(two.fifo, m, fin(res.iq_acc), .{ .async = true, .ut_id = @get_ut_id(res.ut2) }); } else { @fmovs(two.fifo, fin(res.iq_acc), .{ .async = true, .ut_id = @get_ut_id(res.ut2) }); }
+    if (has_out) {
+      if (has_fwd) { @fadds(fout(res.oq), fin(res.iq_fwd), two.fifo, .{ .async = true, .ut_id = ut, .activate = done_id }); }
+      else { @fmovs(fout(res.oq), two.fifo, .{ .async = true, .ut_id = ut, .activate = done_id }); }
+    } else { @fadds(m, fin(res.iq_fwd), two.fifo, .{ .async = true, .ut_id = ut, .activate = done_id }); }
+  } else if (has_out) {
+    if (has_fwd) { @fadds(fout(res.oq), m, fin(res.iq_fwd), .{ .async = true, .ut_id = ut, .activate = done_id }); }
+    else { @fmovs(fout(res.oq), m, .{ .async = true, .ut_id = ut, .activate = done_id }); }
+  } else if (has_acc or has_fwd) {                    // a root with one arm
+    const in = fin(if (has_acc) res.iq_acc else res.iq_fwd);
+    if (own) { @fadds(m, m, in, .{ .async = true, .ut_id = ut, .activate = done_id }); } else { @fmovs(m, in, .{ .async = true, .ut_id = ut, .activate = done_id }); }
+  } else { @activate(done_id); }
+}
+
+comptime {
+  if (has_acc) { @initialize_queue(@get_input_queue(res.iq_acc), .{ .color = @get_color(cfg.c_acc) }); }
+  if (has_fwd) { @initialize_queue(@get_input_queue(res.iq_fwd), .{ .color = @get_color(cfg.c_fwd) }); }
+  if (has_out) { @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(cfg.c_out) }); }
+}

@@ -1,0 +1,207 @@
+// fcache.csl: cache PE of the full-attention pool: one slice (8 of 512 dims) of one page of a KV head (docs/design.md section 6). A region has at most one full-attention layer: a pass
+// is one step. The chunked pipeline is that of models/gptoss20b/csl/cache.csl.
+//
+// Per step:
+//   1. [q[i][h], 8 dims x 8 query heads | k 8 | v 8 | tag] from the slice's band PE: 41 words. The owner page stores k and v (csl/fkernels.csl: K by dim, V by slot; in the slices that do not
+//      rotate they are the same numbers).
+//   2. scores s[j][h] = sum over i of K[i][j] q[i][h] of the filled slots, chunk by chunk (csl/fchunks.csl), into the page's row reduce
+//   3. per chunk the weights from the softmax PE: [k' 8 x u16, exponent << 7 | w[j][h] f16]:  a[h][i] = sum over the chunk's j of V[j][i] w[j][h], times 2^k'[h];  acc = sum over chunks
+//   4. acc (64 f32) into the column's tree. Its root, the first pool row, gets 1 / l [8] from its softmax PE and sends o = acc / l, f16, 32 words, to the band PE, in the order of the
+//      B packet: [head group 2][k 4][head 4][c' 2], dim 2 k + c'.
+// Scores and values are units of one chunk, done one after the other by unit(): scores first, so that the softmax PE always has something to do. The first unit runs in the task that
+// makes it ready; the task `work` runs the following ones, so that receives are re-armed in between. A page without a filled slot contributes zeros and takes no part in 2 and 3.
+// Host symbols: w (f16 bits): K[8][slot], then V[slot][8];  ctl (u32): [page row], read by f_init(0); stats.
+param memcpy_params;
+param LOOP: bool;
+param P: u16;                        // pages
+param S: u16;                        // slots per page
+param q_mc; param q_mc_res;
+param s_rd; param s_rd_res;          // row reduce of the scores
+param p_mc; param p_mc_res;          // weights, then (first pool row) 1 / l
+param a_rd; param a_rd_res;          // column tree of acc
+param ret; param ret_res;            // .on (the first pool row) .c; .oq .ut .t
+param t_work: u16;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const qmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = q_mc, .res = q_mc_res });
+const srd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = s_rd, .res = s_rd_res });
+const pmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = p_mc, .res = p_mc_res });
+const ard = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = a_rd, .res = a_rd_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const fl = @import_module("ffill.csl", .{ .P = P });
+const chunks = @import_module("fchunks.csl");
+const kn = @import_module("fkernels.csl", .{ .S = S });
+
+const NH: u16 = 8;
+const D: u16 = 8;
+const NA: u16 = NH * D;                              // acc values
+
+var ctl = @zeros([1]u32);
+var stats = @zeros([8]u32);                          // last step: 0 packet in, 1 scores done, 2 last weights in, 3 acc done
+var kv_ptr: [*]u16 = &kn.kv; var ctl_ptr: [*]u32 = &ctl; var stats_ptr: [*]u32 = &stats;
+
+var pkt = @zeros([41]u32);
+const CW: u16 = NH * chunks.CM;                      // scores of a chunk
+const PW: u16 = NH / 2 + CW / 2;                     // words of a chunk's weights
+const MC: u16 = chunks.most(S);
+var score: [2 * CW]f32 align(8) = @zeros([2 * CW]f32);      // two chunks: one leaves while the next one is computed
+const WB: u16 = if (MC < chunks.OUT) MC else chunks.OUT;     // a chunk's scores leave only when the values of the chunk OUT before it are added: so many chunks are under way at most
+var wts: [WB * PW]u32 = @zeros([WB * PW]u32);
+var acc: [NA]f32 align(16) = @zeros([NA]f32);        // acc[h][i]
+var part: [NA]f32 align(16) = @zeros([NA]f32);        // the same of a later chunk
+var inv = @zeros([NH]f32);
+var o16 = @zeros([NA / 2]u32);
+
+var n: u16 = 0;                                      // filled slots of the page in this step
+var cl: u16 = 0;                                     // chunk length, number of chunks
+var nc: u16 = 0;
+var rest: u16 = 0;                                   // slots of the last chunk
+var scored: u16 = 0;                                 // chunks: scores computed, scores sent, weights in, values added
+var sent: u16 = 0;
+var weighed: u16 = 0;
+var summed: u16 = 0;
+var sending: bool = false;                           // a page reduce of scores is under way
+var armed_w: bool = false;                           // a receive of weights is under way
+var acc_out: bool = false;
+var have_acc: bool = false;                          // the root: the tree's sum is here, 1 / l is here
+var have_l: bool = false;
+
+var t_words = @zeros([2]u32);
+fn stamp(comptime k: u16) void {                     // (20 cycles: not in the closed loop)
+  if (!LOOP) {
+    tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+    stats[k] = t_words[0];
+  }
+}
+fn f32_at(p: [*]f32, len: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = len }); }
+
+fn start_step() void {
+  sending = false; acc_out = false; have_acc = false; have_l = false; armed_w = false;
+  scored = 0; sent = 0; weighed = 0; summed = 0; nc = 0;
+  qmc.arm(&pkt);
+}
+
+task packet_in() void {
+  stamp(0);
+  fl.to(pkt[40] & 0x3FFFF);
+  const p = @ptrcast([*]f16, &pkt);
+  n = fl.filled;
+  if (fl.mine != fl.NONE) { kn.put(fl.mine, @ptrcast([*]f16, &p[NA]), @ptrcast([*]f16, &p[NA + D])); }
+  @fmovs(f32_at(&acc, NA), 0.0);
+  if (n == 0) { ard.start(&acc); arm_l(); return; }
+  if (n <= chunks.ONE) { cl = n; nc = 1; rest = n; } else { cl = chunks.len(n); nc = chunks.count(n); rest = n - (nc - 1) * cl; }
+  unit();
+}
+
+fn slots_in(c: u16) u16 { return if (c + 1 < nc) cl else rest; }
+fn arm_weights() void {                              // one receive at a time, into a buffer that is free
+  if (armed_w or weighed >= nc or weighed >= summed + WB) { return; }
+  armed_w = true;
+  pmc.arm_n(@ptrcast([*]u32, &wts[(weighed % WB) * PW]), NH / 2 + slots_in(weighed) * NH / 2);
+}
+fn arm_l() void {                                    // the first pool row: after the last weights
+  if (ret.on) { pmc.arm_n(@ptrcast([*]u32, &inv), NH); }
+}
+
+const t_w = @get_local_task_id(t_work);
+task work() void { unit(); }
+fn unit() void {                                     // the next one that is ready, if any; `work` looks again if there may be more
+  if (scored < nc and scored < sent + 2 and scored < summed + chunks.OUT) {
+    kn.scores(scored * cl, slots_in(scored), @ptrcast([*]f16, &pkt), @ptrcast([*]f32, &score[(scored & 1) * CW]));
+    scored += 1;
+    if (scored == nc) { stamp(1); }
+    send_scores();
+    arm_weights();
+    if (nc > 1) { @activate(t_w); }
+  } else if (summed < weighed) {
+    values(summed);
+    summed += 1;
+    if (summed == nc) { stamp(3); ard.start(&acc); } else { arm_weights(); @activate(t_w); }
+  }
+}
+
+fn send_scores() void {                              // one reduce at a time
+  if (!sending and sent < scored) {
+    sending = true;
+    srd.start_n(@ptrcast([*]f32, &score[(sent & 1) * CW]), slots_in(sent) * NH);
+  }
+}
+task scores_out() void {
+  sending = false;
+  sent += 1;
+  if (nc > 1) { @activate(t_w); send_scores(); }
+  end_step();
+}
+
+task weights_in() void {
+  if (ret.on) {
+    if (weighed == nc) { have_l = true; result(); return; }          // it was 1 / l (nc = 0: the only one)
+  }
+  stamp(2);
+  armed_w = false;
+  weighed += 1;
+  if (weighed == nc) { arm_l(); } else { arm_weights(); }
+  unit();
+}
+
+fn values(c: u16) void {                             // a[h][:] = sum of V[j][:] w[j][h], times 2^k'[h]
+  const a: [*]f32 = if (c == 0) &acc else &part;
+  const w = @ptrcast([*]u32, &wts[(c % WB) * PW]);
+  kn.values(c * cl, slots_in(c), @ptrcast([*]f16, &w[NH / 2]), a);
+  const all = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, a), .extent = NA, .stride = 2 });
+  const hi = @increment_dsd_offset(all, 1, u16);
+  @add16(hi, hi, @set_dsd_base_addr(@get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{NH, D} -> ew[h] }), @ptrcast([*]u16, w)));
+  if (c > 0) { @fadds(f32_at(&acc, NA), f32_at(&acc, NA), f32_at(&part, NA)); }
+}
+var ew = @zeros([NH]u16);                            // (only the type of a descriptor)
+
+// ---- the first pool row: the sum over all pages, divided by the sum of the weights, to the band PE ----
+const t_ret = @get_local_task_id(if (ret.on) ret_res.t else a_rd_res.done);
+task acc_done() void {
+  if (ret.on) { have_acc = true; result(); return; }
+  acc_out = true; end_step();
+}
+fn result() void {
+  if (!have_acc or !have_l) { return; }
+  if (ret.on) {
+    @fmuls(f32_at(&acc, NA), f32_at(&acc, NA), @get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{NH, D} -> inv[h] }));
+    // acc[h = 4 g + e][i = 2 k + c] -> o16[g][k][e][c]
+    @fs2h(@set_dsd_base_addr(@get_dsd(mem4d_dsd, .{ .tensor_access = |g, e, k, c|{2, 4, 4, 2} -> w_t[32 * g + 8 * k + 2 * e + c] }), @ptrcast([*]f16, &o16)), f32_at(&acc, NA));
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = NA / 2, .output_queue = @get_output_queue(ret_res.oq) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NA / 2} -> o16[i] }),
+           .{ .async = true, .ut_id = @get_ut_id(ret_res.ut), .activate = t_ret });
+  }
+}
+var w_t = @zeros([NA]f16);                           // (only the type of a descriptor)
+task ret_sent() void { acc_out = true; end_step(); }
+
+fn end_step() void {
+  if (!acc_out or sent < nc) { return; }
+  acc_out = false;
+  start_step();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  fl.row = @as(u16, ctl[0]);
+  if (!armed) { armed = true; start_step(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @comptime_assert(S % 2 == 0);
+  @bind_local_task(work, t_w);
+  @bind_local_task(packet_in, @get_local_task_id(q_mc_res.done));
+  @bind_local_task(scores_out, @get_local_task_id(s_rd_res.done));
+  @bind_local_task(weights_in, @get_local_task_id(p_mc_res.done));
+  @bind_local_task(acc_done, @get_local_task_id(a_rd_res.done));
+  if (ret.on) { @bind_local_task(ret_sent, t_ret); @initialize_queue(@get_output_queue(ret_res.oq), .{ .color = @get_color(ret.c) }); }
+  @export_symbol(kv_ptr, "w");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

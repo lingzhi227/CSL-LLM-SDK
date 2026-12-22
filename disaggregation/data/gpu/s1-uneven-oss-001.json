@@ -1,0 +1,202 @@
+{
+ "what": "a GPU server for several long conversations, vLLM stepped by hand",
+ "vllm": "0.19.0",
+ "torch": "2.10.0+cu129",
+ "host": "node-1",
+ "job": "62613557",
+ "gpu": "NVIDIA A100-SXM4-40GB",
+ "gpus": 1,
+ "memory_bytes": 42404806656,
+ "model": "gpt-oss-20b",
+ "start_s": 69.2,
+ "prefix_cache": true,
+ "max_batched_tokens": 4096,
+ "write": [],
+ "read": [],
+ "mix": [],
+ "uneven": [
+  {
+   "contexts": [
+    65536,
+    65536
+   ],
+   "conversations": 2,
+   "ms_per_step": 10.45,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    120000,
+    8192
+   ],
+   "conversations": 2,
+   "ms_per_step": 14.713,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    65536,
+    8192
+   ],
+   "conversations": 2,
+   "ms_per_step": 10.637,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    120000,
+    60000
+   ],
+   "conversations": 2,
+   "ms_per_step": 15.013,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    65536,
+    32768
+   ],
+   "conversations": 2,
+   "ms_per_step": 10.259,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    120000,
+    8192,
+    8192,
+    8192
+   ],
+   "conversations": 4,
+   "ms_per_step": 17.576,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    65536,
+    8192,
+    8192,
+    8192
+   ],
+   "conversations": 4,
+   "ms_per_step": 12.935,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    120000,
+    120000,
+    8192,
+    8192
+   ],
+   "conversations": 4,
+   "ms_per_step": 20.003,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    120000,
+    80000,
+    40000,
+    8192
+   ],
+   "conversations": 4,
+   "ms_per_step": 18.902,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    65536,
+    32768,
+    16384,
+    8192
+   ],
+   "conversations": 4,
+   "ms_per_step": 13.376,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    120000,
+    8192,
+    8192,
+    8192,
+    8192,
+    8192,
+    8192,
+    8192
+   ],
+   "conversations": 8,
+   "ms_per_step": 18.502,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    65536,
+    65536,
+    65536,
+    65536,
+    8192,
+    8192,
+    8192,
+    8192
+   ],
+   "conversations": 8,
+   "ms_per_step": 15.755,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    120000,
+    100000,
+    80000,
+    60000,
+    40000,
+    20000,
+    8192,
+    4096
+   ],
+   "conversations": 8,
+   "ms_per_step": 22.496,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    65536,
+    8192,
+    8192,
+    8192,
+    8192,
+    8192,
+    8192,
+    8192,
+    8192,
+    8192,
+    8192,
+    8192
+   ],
+   "conversations": 12,
+   "ms_per_step": 17.394,
+   "steps": 200
+  },
+  {
+   "contexts": [
+    120000,
+    90000,
+    80000,
+    60000,
+    50000,
+    40000,
+    32768,
+    20000,
+    16384,
+    8192,
+    8192,
+    4096
+   ],
+   "conversations": 12,
+   "ms_per_step": 25.419,
+   "steps": 200
+  }
+ ]
+}

@@ -1,0 +1,303 @@
+{
+ "source": "GPT-OSS-20B run wafer-hw-005, tokens.json (models/gptoss20b/evidence/wafer-hw-005/tokens.json), prompt_parts (tokens, cycles at 749 MHz per part)",
+ "prompt_parts": {
+  "long_130000": [
+   {
+    "tokens": 4096,
+    "cycles": 368500148,
+    "tokens_per_s": 8325.4
+   },
+   {
+    "tokens": 4096,
+    "cycles": 381556790,
+    "tokens_per_s": 8040.5
+   },
+   {
+    "tokens": 4096,
+    "cycles": 391360738,
+    "tokens_per_s": 7839.1
+   },
+   {
+    "tokens": 4096,
+    "cycles": 404349783,
+    "tokens_per_s": 7587.3
+   },
+   {
+    "tokens": 4096,
+    "cycles": 412923589,
+    "tokens_per_s": 7429.7
+   },
+   {
+    "tokens": 4096,
+    "cycles": 420413689,
+    "tokens_per_s": 7297.3
+   },
+   {
+    "tokens": 4096,
+    "cycles": 427120909,
+    "tokens_per_s": 7182.8
+   },
+   {
+    "tokens": 4096,
+    "cycles": 433839516,
+    "tokens_per_s": 7071.5
+   },
+   {
+    "tokens": 4096,
+    "cycles": 441864373,
+    "tokens_per_s": 6943.1
+   },
+   {
+    "tokens": 4096,
+    "cycles": 449275076,
+    "tokens_per_s": 6828.6
+   },
+   {
+    "tokens": 4096,
+    "cycles": 456032904,
+    "tokens_per_s": 6727.4
+   },
+   {
+    "tokens": 4096,
+    "cycles": 462709137,
+    "tokens_per_s": 6630.3
+   },
+   {
+    "tokens": 4096,
+    "cycles": 469452133,
+    "tokens_per_s": 6535.1
+   },
+   {
+    "tokens": 4096,
+    "cycles": 476303490,
+    "tokens_per_s": 6441.1
+   },
+   {
+    "tokens": 4096,
+    "cycles": 483154780,
+    "tokens_per_s": 6349.7
+   },
+   {
+    "tokens": 4096,
+    "cycles": 490834649,
+    "tokens_per_s": 6250.4
+   },
+   {
+    "tokens": 4096,
+    "cycles": 499870477,
+    "tokens_per_s": 6137.4
+   },
+   {
+    "tokens": 4096,
+    "cycles": 503624110,
+    "tokens_per_s": 6091.7
+   },
+   {
+    "tokens": 4096,
+    "cycles": 507586058,
+    "tokens_per_s": 6044.1
+   },
+   {
+    "tokens": 4096,
+    "cycles": 511037482,
+    "tokens_per_s": 6003.3
+   },
+   {
+    "tokens": 4096,
+    "cycles": 514992125,
+    "tokens_per_s": 5957.2
+   },
+   {
+    "tokens": 4096,
+    "cycles": 521267485,
+    "tokens_per_s": 5885.5
+   },
+   {
+    "tokens": 4096,
+    "cycles": 528117086,
+    "tokens_per_s": 5809.1
+   },
+   {
+    "tokens": 4096,
+    "cycles": 536967719,
+    "tokens_per_s": 5713.4
+   },
+   {
+    "tokens": 4096,
+    "cycles": 544166246,
+    "tokens_per_s": 5637.8
+   },
+   {
+    "tokens": 4096,
+    "cycles": 547704314,
+    "tokens_per_s": 5601.4
+   },
+   {
+    "tokens": 4096,
+    "cycles": 551896582,
+    "tokens_per_s": 5558.8
+   },
+   {
+    "tokens": 4096,
+    "cycles": 555565624,
+    "tokens_per_s": 5522.1
+   },
+   {
+    "tokens": 4096,
+    "cycles": 561153505,
+    "tokens_per_s": 5467.1
+   },
+   {
+    "tokens": 4096,
+    "cycles": 567518877,
+    "tokens_per_s": 5405.8
+   },
+   {
+    "tokens": 4096,
+    "cycles": 573875728,
+    "tokens_per_s": 5345.9
+   },
+   {
+    "tokens": 3024,
+    "cycles": 432101998,
+    "tokens_per_s": 5241.8
+   }
+  ],
+  "long_32000": [
+   {
+    "tokens": 4096,
+    "cycles": 368500175,
+    "tokens_per_s": 8325.4
+   },
+   {
+    "tokens": 4096,
+    "cycles": 381556462,
+    "tokens_per_s": 8040.5
+   },
+   {
+    "tokens": 4096,
+    "cycles": 391361545,
+    "tokens_per_s": 7839.1
+   },
+   {
+    "tokens": 4096,
+    "cycles": 404354317,
+    "tokens_per_s": 7587.2
+   },
+   {
+    "tokens": 4096,
+    "cycles": 412925783,
+    "tokens_per_s": 7429.7
+   },
+   {
+    "tokens": 4096,
+    "cycles": 420412269,
+    "tokens_per_s": 7297.4
+   },
+   {
+    "tokens": 4096,
+    "cycles": 427121256,
+    "tokens_per_s": 7182.7
+   },
+   {
+    "tokens": 3328,
+    "cycles": 352020389,
+    "tokens_per_s": 7081.0
+   }
+  ],
+  "long_64000": [
+   {
+    "tokens": 4096,
+    "cycles": 368498510,
+    "tokens_per_s": 8325.4
+   },
+   {
+    "tokens": 4096,
+    "cycles": 381557187,
+    "tokens_per_s": 8040.5
+   },
+   {
+    "tokens": 4096,
+    "cycles": 391363909,
+    "tokens_per_s": 7839.0
+   },
+   {
+    "tokens": 4096,
+    "cycles": 404351594,
+    "tokens_per_s": 7587.2
+   },
+   {
+    "tokens": 4096,
+    "cycles": 412926203,
+    "tokens_per_s": 7429.7
+   },
+   {
+    "tokens": 4096,
+    "cycles": 420413440,
+    "tokens_per_s": 7297.3
+   },
+   {
+    "tokens": 4096,
+    "cycles": 427117660,
+    "tokens_per_s": 7182.8
+   },
+   {
+    "tokens": 4096,
+    "cycles": 433840245,
+    "tokens_per_s": 7071.5
+   },
+   {
+    "tokens": 4096,
+    "cycles": 441866379,
+    "tokens_per_s": 6943.1
+   },
+   {
+    "tokens": 4096,
+    "cycles": 449275336,
+    "tokens_per_s": 6828.6
+   },
+   {
+    "tokens": 4096,
+    "cycles": 456030980,
+    "tokens_per_s": 6727.4
+   },
+   {
+    "tokens": 4096,
+    "cycles": 462714399,
+    "tokens_per_s": 6630.2
+   },
+   {
+    "tokens": 4096,
+    "cycles": 469452318,
+    "tokens_per_s": 6535.1
+   },
+   {
+    "tokens": 4096,
+    "cycles": 476302109,
+    "tokens_per_s": 6441.1
+   },
+   {
+    "tokens": 4096,
+    "cycles": 483157908,
+    "tokens_per_s": 6349.7
+   },
+   {
+    "tokens": 2560,
+    "cycles": 305587465,
+    "tokens_per_s": 6274.6
+   }
+  ],
+  "long_8000": [
+   {
+    "tokens": 4096,
+    "cycles": 368499714,
+    "tokens_per_s": 8325.4
+   },
+   {
+    "tokens": 3904,
+    "cycles": 363407099,
+    "tokens_per_s": 8046.3
+   }
+  ]
+ }
+}

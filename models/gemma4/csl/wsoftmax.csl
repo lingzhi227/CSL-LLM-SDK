@@ -1,0 +1,127 @@
+// wsoftmax.csl: softmax PE of a page of the window pool, in the middle of the page's row (docs/design.md section 6).
+//
+// Per step:
+//   1. [tag, fq0, fq1, fk, fv] from the norm root. The page that owns the position keeps fk and fv with the slot.
+//   2. the scores T[h][j] of all S slots, summed over the 16 slices;  3. the weights, and l[h], the sum of the exponentials (csl/wweights.csl)
+//   4. [k'[2] | w[h][j] f16] to the cache PEs;  l into the column's tree; its root sends the sum to the norm root
+// f_init(op): as csl/wcache.csl.
+// Host symbols: c32 (f32): per window layer fk of the slots; dbg: l of the last step, before the tree; ctl (u32): [page row]; stats.
+param memcpy_params;
+param LOOP: bool;
+param NL: u16;
+param fl_par;
+param w_par;                         // csl/wweights.csl parameters
+param q_mc; param q_mc_res;
+param s_rd; param s_rd_res;          // root of the row chains
+param p_mc; param p_mc_res;          // root of the weights
+param l_rd; param l_rd_res;
+param ret; param ret_res;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const qmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = q_mc, .res = q_mc_res });
+const srd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = s_rd, .res = s_rd_res });
+const pmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = p_mc, .res = p_mc_res });
+const lrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = l_rd, .res = l_rd_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const fl = @import_module("wfill.csl", fl_par);
+const wt = @import_module("wweights.csl", w_par);
+
+const S: u16 = fl_par.S;
+const SP: u16 = (S + 3) & 0xFFFC;                    // a layer's factors start at multiples of 8 words (fk), and 4 words off (fv): no bank conflict in csl/wweights.csl
+
+var fks: [NL * SP]f32 align(16) = @zeros([NL * SP]f32);
+var fvs: [2 + NL * SP]f32 align(16) = @zeros([2 + NL * SP]f32);
+var ctl = @zeros([1]u32);
+var dbg = @zeros([2]f32);
+var stats = @zeros([8]u32);                          // last step: 0 factors in, 1 scores in, 2 weights out, 3 l out
+var fk_ptr: [*]f32 = &fks; var ctl_ptr: [*]u32 = &ctl; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
+
+var fac = @zeros([5]u32);
+var fq2 = @zeros([2]f32);
+var step: u16 = 0;
+var p_out: bool = false;
+var l_out: bool = false;
+
+var t_words = @zeros([2]u32);
+fn stamp(comptime k: u16) void {                     // (20 cycles: not in the closed loop)
+  if (!LOOP) {
+    tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+    stats[k] = t_words[0];
+  }
+}
+fn at(p: [*]f32, i: u16) [*]f32 { return @ptrcast([*]f32, &p[i]); }
+
+fn start_step() void { p_out = false; l_out = false; qmc.arm(&fac); }
+
+task factors_in() void {
+  stamp(0);
+  if (step == 0) { fl.to(fac[0] & 0x3FFFF); }
+  fq2[0] = @bitcast(f32, fac[1]); fq2[1] = @bitcast(f32, fac[2]);
+  if (fl.mine != fl.NONE) {
+    fks[step * SP + fl.mine] = @bitcast(f32, fac[3]);
+    fvs[2 + step * SP + fl.mine] = @bitcast(f32, fac[4]);
+  }
+  srd.start(&wt.T);
+}
+
+task scores_in() void {
+  stamp(1);
+  wt.make(&fq2, at(&fks, step * SP), at(&fvs, 2 + step * SP), fl.filled, fl.old);
+  pmc.send(&wt.packet);
+  stamp(2);
+  dbg[0] = wt.l[0]; dbg[1] = wt.l[1];
+  lrd.start(&wt.l);
+}
+task weights_sent() void { p_out = true; end_step(); }
+const t_ret = @get_local_task_id(if (ret.on) ret_res.t else l_rd_res.done);
+task l_done() void {
+  if (ret.on) {
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 2, .output_queue = @get_output_queue(ret_res.oq) }),
+           @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &wt.l), .extent = 2 }), .{ .async = true, .ut_id = @get_ut_id(ret_res.ut), .activate = t_ret });
+  } else { l_out = true; end_step(); }
+}
+task ret_sent() void { l_out = true; end_step(); }
+
+fn end_step() void {
+  if (!p_out or !l_out) { return; }
+  step += 1;
+  if (step < NL) { start_step(); return; }
+  step = 0;
+  start_step();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+
+var armed: bool = false;
+var kept: [2 * NL * SP]f32 align(8) = @zeros([2 * NL * SP]f32);
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  const a = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NL * SP} -> fks[i] });
+  const b = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NL * SP} -> fvs[2 + i] });
+  const ka = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NL * SP} -> kept[i] });
+  const kb = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NL * SP} -> kept[@as(i16, NL * SP) + i] });
+  if (op == 2) { @fmovs(ka, a); @fmovs(kb, b); }
+  if (op == 3) { @fmovs(a, ka); @fmovs(b, kb); }
+  fl.row = @as(u16, ctl[0]);
+  if (!armed) {
+    armed = true;
+    @fmovs(b, 1.0);                                  // a slot without a position: its weight is tiny, but must not be zero (csl/wweights.csl subtracts from its exponent)
+    start_step();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(factors_in, @get_local_task_id(q_mc_res.done));
+  @bind_local_task(scores_in, @get_local_task_id(s_rd_res.done));
+  @bind_local_task(weights_sent, @get_local_task_id(p_mc_res.done));
+  @bind_local_task(l_done, @get_local_task_id(l_rd_res.done));
+  if (ret.on) { @bind_local_task(ret_sent, t_ret); @initialize_queue(@get_output_queue(ret_res.oq), .{ .color = @get_color(ret.c) }); }
+  @export_symbol(fk_ptr, "c32");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

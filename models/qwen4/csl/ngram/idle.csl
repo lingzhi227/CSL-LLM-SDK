@@ -1,0 +1,5 @@
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+fn f_init(op: i16) void { sys_mod.unblock_cmd_stream(); }
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime { @export_symbol(f_init); @export_symbol(f_run); }

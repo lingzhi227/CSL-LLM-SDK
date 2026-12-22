@@ -1,0 +1,309 @@
+// cell.csl: weight cell of a region (docs/design.md sections 3 to 5).
+//
+// The cell of row i and column j holds, for every layer of the region, two small tiles of every matrix. All matrices are cut into the same two kinds of slices, 4-bit codes with one f16 step
+// per output (formats and kernels: csl/slices.csl):
+//   A slice   16 inputs (hidden 16 i ..) x 8 outputs, 40 words
+//   B slice    8 inputs x 8 outputs,                  24 words
+// What a slice is: one of the 128 experts; a third of the dense MLP (always chosen, with an input and an output of their own); an eighth of an attention
+// layer's products. An expert is an index into this memory: routes, lengths and order are the same for every token.
+// Slices are worked on in batches of 4 (one copy of every kernel, small buffers): the dense MLP is 3 slices and a filler (expert 0, whose
+// activations the mid PE sets to zero), the 8 experts are two batches, an attention layer two.
+//
+// Attention block: window layer (w) | full-attention layer (f)
+//   x (16 f16) from the row -> 64 | 96 sums into the column reduce;  32 | 64 f16 from the column -> 16 sums into the row reduce
+// Feed-forward block (m): three batches, dense and the experts of rank 0 .. 3 and 4 .. 7, each with a column reduce and a column packet of its own, so that the mid PEs work on a
+// batch while the cells work on the next one
+//   1. [h | a] (2 x 16 f16) from the row: the RT columns multiply them with their 4 experts' router weights: 8 sums into the column reduce
+//   2. [x dense | x experts] (2 x 16 f16): products of the dense batch, 32 sums into the column reduce; its B tiles are expanded while the cell waits for the ids
+//   3. the ids of 4 chosen experts (4 bytes), twice: products of their slices, 32 sums each
+//   4. 3 x 32 activations (f16) from the column -> [16 dense | 16 experts] sums into the row reduce. Two neighbouring columns get the same 8 channels of every slice; each
+//      computes 8 of the row's 16 outputs.
+//
+// Host symbol w (u16): `half` (0 or 8: the outputs of the B phase of a feed-forward block this column computes) and a filler, then layers of a kind one after the other,
+// feed-forward first:
+//   feed-forward (MW words): A slices, the 3 dense ones and then expert 0 .. 127, then the B slices in the same order
+//   attention, in layer order: A slices 0 .. 7 | 0 .. 11, then B slices 0 .. 7 | 0 .. 15
+//   at the end, RT: router weights, f16, [layer][input 16][expert 4]
+// Order on the fabric (chosen so that the expanded tiles are contiguous), per batch, e = slice of the batch:
+//   A sums        [e 4][output o 8]
+//   B activations [k 4][e 4][c' 2]  channel 2 k + c'.  Attention: e = group of 8 channels; the first half of the batches makes the first 8 outputs, the second half the others, both from
+//                 the same 32 | 64 values
+//
+// A reduce along a column goes on while the cell computes, but the PEs that lead a segment of its tree need a short task between its two parts (csl/reduce.csl). So the expansion of the experts' B tiles
+// starts when that is over for the last reduce (free_again), the products of a batch are a task of their own (the task of the reduce before gets its turn in between), and the reduces' tasks have
+// high priority.
+//
+// Every queue is bound once (framework/csl/lib/collectives.csl); the operations of a block follow one another, nothing overlaps.
+param memcpy_params;
+param NB: u16;             // blocks per pass
+param MOE: u16;            // bit b: block b is a feed-forward block, else attention
+param LM: u16;             // number of feed-forward blocks
+param FULL: u16;           // bit b: block b is a full-attention layer
+param RT: bool;            // this column holds router weights
+param EX: u16;             // experts held: 128 (tests: a smaller power of two, an expert's id is taken modulo it)
+param LOOP: bool;          // the passes are not tied to launches (closed token loop)
+const STAMPS: bool = !LOOP;          // time stamps, for the region's tests (the closed loop has no room for them in the fullest cells)
+param a_mc; param a_mc_res;
+param a_rd; param a_rd_res;
+param b_mc; param b_mc_res;
+param b_rd; param b_rd_res;
+param t_more_id: u16;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const amc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = a_mc, .res = a_mc_res });
+const ard = @import_module("reduce.csl", .{ .cfg = a_rd, .res = a_rd_res, .free = free_again });
+const bmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = b_mc, .res = b_mc_res });
+const brd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = b_rd, .res = b_rd_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const priority = @import_module("<tile_config>");
+const sl = @import_module("slices.csl", .{ .EX = EX, .ids = &ids, .w = &w });
+
+const t_more = @get_local_task_id(t_more_id);
+const NX: u16 = 16;                                  // inputs of an A slice = outputs of a row
+const ED: u16 = 3;                                   // dense slices
+const E: u16 = 4;                                    // slices of a batch
+const N: u16 = 8 * E;                                // sums, activations of a batch
+const AS: u16 = 40; const BS: u16 = 24;              // words of a slice
+const AT_B: u16 = (EX + ED) * AS;                    // B slices of a feed-forward layer
+const MW: u16 = AT_B + (EX + ED) * BS;
+const TW: u16 = 2 * E * (AS + BS);                   // a window layer
+const TF: u16 = 3 * E * AS + 4 * E * BS;             // a full-attention layer
+const LF: u16 = if (FULL != 0) 1 else 0;             // a region has at most one full-attention layer
+const LA: u16 = NB - LM - LF;                        // window layers
+const W0: u16 = 2;                                   // (an offset of more than 32 KB known at compile time does not link: everything farther is reached at run time)
+const AT_A: u16 = W0 + LM * MW;
+const AT_RT: u16 = AT_A + LA * TW + LF * TF;
+const RW: u16 = NX * 4;                              // router words per layer
+const NW: u16 = AT_RT + (if (RT) LM * RW else 0);
+
+var w: [NW]u16 align(4) = @zeros([NW]u16);
+var w_ptr: [*]u16 = &w;
+var stats = @zeros([if (STAMPS) 8 else 1]u32);                          // TSC, last feed-forward block: 0 [h a] in, 1 ids in, 2 A sums done, 3 activations in, 4 B sums done; last attention block: 5 x in, 6 A sums done, 7 activations in
+var stats_ptr: [*]u32 = &stats;
+
+var x_packet = @zeros([16]u32);                      // what comes along the row: [h | a], then [x dense | x experts], or x
+var ids = @zeros([2]u32);
+var p_packet = @zeros([3 * N / 2]u32);               // activations, in batches
+var acc_a: [3 * N]f32 align(16) = @zeros([3 * N]f32);             // (the steps lie 4 words off this alignment: no bank conflict)
+var acc_b: [32]f32 align(8) = @zeros([32]f32);
+var acc_r: [8]f32 align(8) = @zeros([8]f32);         // the router's sums
+// feed-forward: an A batch is expanded at 0 of the tile buffer with its copied slices behind it, the dense B tile (made while the cell waits for the ids) stays at 768, the experts' come to 0, 256
+const B_TILE = [3]u16 { 768, 0, 256 };
+
+var b: u16 = 0;                                      // block
+var moe: bool = false;                               // its kind
+var full: bool = false;
+var part: u16 = 0;                                   // feed-forward: packets of the row so far
+var a_ready: u16 = 0;                                // column reduces of the block: ready, started. Number 0 is the router's sums (RT), then the batches' (attention: one of all sums)
+var a_out: u16 = 0;
+var a_busy: bool = false;
+var p_in: u16 = 0;                                   // feed-forward: packets from the column, batches whose B tiles are expanded, batches done
+var b_tiles: u16 = 0;
+var b_next: u16 = 0;
+var all_out: bool = false;                           // the last column reduce needs the program no more
+var ended: bool = false;
+var at_m: u16 = 0;                                   // word offset of the current / next feed-forward layer
+var at_a: u16 = 0;                                   // and attention layer
+var lm: u16 = 0;                                     // feed-forward blocks done
+
+var t_words = @zeros([if (STAMPS) 2 else 1]u32);
+fn stamp(comptime k: u16) void {
+  if (STAMPS) {
+    tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+    stats[k] = t_words[0];
+  }
+}
+const pw = sl.pw; const f32_at = sl.f32_at; const products = sl.products; const expand_b = sl.expand_b;
+noinline fn batch_a(i: u16, at: u16, xs: [*]f16, s: [*]u16) void {          // sums of batch i of the block: its tile is at `at`, its slices (the steps) at s
+  const acc = @ptrcast([*]f32, &acc_a[N * i]);
+  products(acc, N, pw(&sl.tile, at), xs, NX);
+  sl.scale_a(acc, s);
+}
+noinline fn whole_a(at: u16, s: [*]u16) void { sl.expand_a(at, s); sl.unbias(at); }  // a tile without the offset
+
+// ---------------------------------------------------------------- the block
+noinline fn next_x(to: [*]u32, n: u16) void { amc.arm_n(to, n); }                  // (one copy each of the collectives' start code)
+noinline fn next_p(to: [*]u32, n: u16) void { bmc.arm_n(to, n); }
+noinline fn totals_out(n: u16) void { brd.start_n(&acc_b, n); }
+noinline fn pump_a() void {                          // the next column reduce, if its sums are ready and the one before has left
+  if (a_busy or a_out >= a_ready) { return; }
+  a_busy = true;
+  a_out += 1;
+  var y = @ptrcast([*]f32, &acc_a);
+  var n: u16 = N;
+  if (!moe) { n = if (full) 3 * N else 2 * N; }
+  else if (a_out == 1) { y = &acc_r; n = 8; }
+  else { y = @ptrcast([*]f32, &acc_a[N * (a_out - 2)]); }
+  ard.start_n(y, n);
+}
+task got_x() void {
+  const xs = @ptrcast([*]f16, &x_packet);
+  if (!moe) {                                        // attention: the tiles are expanded already (arm_block)
+    stamp(5);
+    const s = pw(&w, at_a);
+    batch_a(0, 0, xs, s);
+    batch_a(1, 512, xs, pw(s, E * AS));
+    if (LF > 0) {                                    // the third batch (k and v) has no room to be expanded ahead
+      if (full) {
+        whole_a(0, pw(s, 2 * E * AS));
+        batch_a(2, 0, xs, pw(s, 2 * E * AS));
+      }
+    }
+    stamp(6);
+    a_ready = 1;
+    pump_a();
+    return;
+  }
+  part += 1;
+  if (part == 1) {                                   // [h | a]: the router's products, in the columns that hold its weights
+    stamp(0);
+    if (RT) {
+      const r = pw(&w, AT_RT + lm * RW);
+      @fmovs(f32_at(&acc_r, 8), 0.0);
+      products(&acc_r, 4, r, xs, NX);
+      products(@ptrcast([*]f32, &acc_r[4]), 4, r, @ptrcast([*]f16, &x_packet[8]), NX);
+      a_ready = 1;
+      pump_a();
+    }
+    next_x(&x_packet, 16);
+  } else if (part == 2) {                            // [x dense | x experts]
+    const s = pw(&w, at_m);
+    next_x(&ids, 1);
+    whole_a(0, s);
+    batch_a(0, 0, xs, s);
+    a_ready = 2;
+    pump_a();
+    expand_b(B_TILE[0], pw(s, AT_B));
+    b_tiles = 1;
+    @fmovs(f32_at(@ptrcast([*]f32, &acc_a[N]), 2 * N), sl.offset_of(@ptrcast([*]f16, &x_packet[8])));       // the experts' tiles keep the offset of the codes
+    work_b();
+  } else {                                           // the ids of 4 experts
+    const i = part - 3;
+    if (i == 0) { stamp(1); }
+    sl.copy(E * i, at_m + ED * AS, AS, sl.A_COPY);
+    sl.expand_a(0, pw(&sl.tile, sl.A_COPY));
+    @activate(t_more);
+  }
+}
+
+fn free_again() void {                               // the rest of the column reduce that was started last runs by itself
+  if (moe and a_out == 4) { all_out = true; @activate(t_more); }
+}
+task a_done() void {                                 // this cell's part of a column reduce is out
+  a_busy = false;
+  pump_a();
+  if (!moe) {                                        // the B tiles are expanded while the sums travel and the band and the pool work
+    var s = at_a + 2 * E * AS;
+    if (LF > 0) {
+      if (full) {
+        s += E * AS;
+        expand_b(512, pw(&w, s + 2 * E * BS));
+        expand_b(768, pw(&w, s + 3 * E * BS));
+      }
+    }
+    expand_b(0, pw(&w, s));
+    expand_b(256, pw(&w, s + E * BS));
+    next_p(&p_packet, if (full) N else N / 2);
+    return;
+  }
+  block_end();
+}
+task more() void {                                   // feed-forward, the second half of something: a batch's products, or, after the last sums, the experts' B tiles
+  if (!all_out) {
+    if (part == 3) { next_x(@ptrcast([*]u32, &ids[1]), 1); }          // (not before: the tile is in use until this task ends)
+    batch_a(part - 2, 0, @ptrcast([*]f16, &x_packet[8]), pw(&sl.tile, sl.A_COPY));
+    a_ready = part;
+    pump_a();
+    if (part == 4) { stamp(2); }
+    return;
+  }
+  const s = at_m + AT_B + ED * BS;
+  while (b_tiles < 3) : (b_tiles += 1) {
+    sl.copy(E * (b_tiles - 1), s, BS, sl.B_COPY);
+    expand_b(B_TILE[b_tiles], pw(&sl.tile, sl.B_COPY));
+  }
+  work_b();
+}
+
+noinline fn work_b() void {                                   // feed-forward: products of the batches whose activations are in and whose tiles are expanded
+  if (part > 2 and b_tiles < 3) { return; }          // (the experts' A products first: the rest of the region waits for them)
+  while (b_next < p_in and b_next < b_tiles) {
+    const at = w[0] + (if (b_next == 0) @as(u16, 0) else 16);
+    products(@ptrcast([*]f32, &acc_b[at]), 8, pw(&sl.tile, B_TILE[b_next]), @ptrcast([*]f16, &p_packet[N / 2 * b_next]), N);
+    b_next += 1;
+    if (b_next == 3) { stamp(4); totals_out(32); }
+  }
+}
+task got_p() void {
+  if (moe) {
+    p_in += 1;
+    if (p_in < 3) { next_p(@ptrcast([*]u32, &p_packet[N / 2 * p_in]), N / 2); } else { stamp(3); }
+    work_b();
+    return;
+  }
+  const ps = @ptrcast([*]f16, &p_packet);
+  stamp(7);
+  const n = if (full) 2 * N else N;
+  products(&acc_b, 8, &sl.tile, ps, n);
+  products(@ptrcast([*]f32, &acc_b[8]), 8, pw(&sl.tile, 8 * n), ps, n);
+  totals_out(16);
+}
+
+task b_done() void { ended = true; block_end(); }
+noinline fn block_end() void {                                // the totals have left, and every column reduce has been reported
+  if (!ended or a_busy) { return; }
+  if (moe) { at_m += MW; lm += 1; } else { at_a += if (full) TF else TW; }
+  b += 1;
+  if (b < NB) { arm_block(); } else { finish(); }
+}
+
+noinline fn arm_block() void {
+  moe = ((MOE >> b) & 1) == 1;
+  full = ((FULL >> b) & 1) == 1;
+  part = 0; a_ready = 0; a_out = 0; all_out = false; ended = false;
+  @fmovs(f32_at(&acc_a, 3 * N), 0.0);                // (a feed-forward block's experts start from another value, got_x)
+  @fmovs(f32_at(&acc_b, 32), 0.0);
+  if (moe) {
+    p_in = 0; b_tiles = 0; b_next = 0;
+    if (!RT) { a_ready = 1; a_out = 1; }             // no router's sums
+    next_x(&x_packet, 16);
+    next_p(&p_packet, N / 2);
+  } else {                                           // the tiles do not depend on the token: ready before x comes
+    next_x(&x_packet, 8);
+    const s = at_a;
+    whole_a(0, pw(&w, s));
+    whole_a(512, pw(&w, s + E * AS));
+  }
+}
+
+fn finish() void {                                   // end of a pass: ready for the next one
+  arm_pass();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+fn arm_pass() void { b = 0; at_m = W0; at_a = AT_A; lm = 0; arm_block(); }
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (STAMPS) { tsc.enable_tsc(); }
+  if (!armed) { armed = true; arm_pass(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void {
+  if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); }
+}
+
+comptime {
+  @comptime_assert(NB <= 16 and LM <= NB and EX <= 128 and (EX & (EX - 1)) == 0);
+  @bind_local_task(got_x, @get_local_task_id(a_mc_res.done));
+  @bind_local_task(a_done, @get_local_task_id(a_rd_res.done));
+  @bind_local_task(got_p, @get_local_task_id(b_mc_res.done));
+  @bind_local_task(b_done, @get_local_task_id(b_rd_res.done));
+  @bind_local_task(more, t_more);
+  priority.task_priority.set_task_priority(@get_local_task_id(a_rd_res.step)); priority.task_priority.set_task_priority(@get_local_task_id(a_rd_res.done));
+  priority.task_priority.set_task_priority(@get_local_task_id(b_rd_res.step)); priority.task_priority.set_task_priority(@get_local_task_id(b_rd_res.done));
+  @export_symbol(w_ptr, "w");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

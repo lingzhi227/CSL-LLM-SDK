@@ -1,0 +1,2 @@
+// none.csl: stands in for a role module that a program does not use.
+param p; param send_up; param finished;

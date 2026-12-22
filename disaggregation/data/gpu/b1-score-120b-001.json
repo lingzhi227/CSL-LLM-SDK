@@ -1,0 +1,892 @@
+{
+ "what": "teacher forcing of the big model's answers",
+ "model": "gpt-oss-120b",
+ "host": "node-1",
+ "job": "62639264",
+ "seconds": 716,
+ "categories": [
+  "coding",
+  "humanities",
+  "math",
+  "multilingual",
+  "qa",
+  "rag",
+  "reasoning",
+  "roleplay",
+  "stem",
+  "writing"
+ ],
+ "right": {
+  "full": 0.9815622924826194,
+  "hot16": 0.5155646505576712,
+  "hot24": 0.6217932212118338,
+  "hot32": 0.6910786160538833,
+  "hot48": 0.7919811896082072,
+  "hot64": 0.8543278808494491,
+  "hot32cat": 0.7706500968979116,
+  "hot32skip": 0.5866524820772744
+ },
+ "judged": [
+  {
+   "index": 0,
+   "id": "0daf539b787c4dccbb547330a8b4c3d7",
+   "category": "coding",
+   "prompt": 108,
+   "answer": 723
+  },
+  {
+   "index": 2,
+   "id": "37f349607a3d46b8bc5aafcefb5fd518",
+   "category": "coding",
+   "prompt": 205,
+   "answer": 1209
+  },
+  {
+   "index": 4,
+   "id": "48579d93b98d459fbf473748a607d748",
+   "category": "coding",
+   "prompt": 171,
+   "answer": 1146
+  },
+  {
+   "index": 6,
+   "id": "3416d0ce7c7a4632943ff1326913437f",
+   "category": "coding",
+   "prompt": 151,
+   "answer": 1459
+  },
+  {
+   "index": 8,
+   "id": "20de4633029f426fbd0c3c4eb6bd3853",
+   "category": "coding",
+   "prompt": 176,
+   "answer": 1524
+  },
+  {
+   "index": 10,
+   "id": "0fe036855bd4410c99eca693e49248cc",
+   "category": "coding",
+   "prompt": 106,
+   "answer": 2048
+  },
+  {
+   "index": 12,
+   "id": "154d2a4f6556463793035c90e4250561",
+   "category": "coding",
+   "prompt": 341,
+   "answer": 1406
+  },
+  {
+   "index": 14,
+   "id": "80156ace23984b74891e02065411ef87",
+   "category": "coding",
+   "prompt": 446,
+   "answer": 1505
+  },
+  {
+   "index": 16,
+   "id": "cd4f5c325d534a3cb5e243c016f8f3b9",
+   "category": "coding",
+   "prompt": 327,
+   "answer": 1365
+  },
+  {
+   "index": 18,
+   "id": "21a642e08bdc4040803897dae92c3b6e",
+   "category": "coding",
+   "prompt": 81,
+   "answer": 1004
+  },
+  {
+   "index": 20,
+   "id": "b9ec7a3ce76342ed80071dac82c09678",
+   "category": "coding",
+   "prompt": 185,
+   "answer": 1330
+  },
+  {
+   "index": 22,
+   "id": "f5bc6e1054a14617875475b0472fa018",
+   "category": "coding",
+   "prompt": 278,
+   "answer": 1027
+  },
+  {
+   "index": 24,
+   "id": "7df494fd138345ff93caadc693a0b1b0",
+   "category": "coding",
+   "prompt": 176,
+   "answer": 1992
+  },
+  {
+   "index": 26,
+   "id": "22f088e74c284523b965617fa401840a",
+   "category": "coding",
+   "prompt": 266,
+   "answer": 1252
+  },
+  {
+   "index": 28,
+   "id": "5126ccb16c2146b5876d6a7da63e9fc1",
+   "category": "coding",
+   "prompt": 189,
+   "answer": 1920
+  },
+  {
+   "index": 30,
+   "id": "b76c05c683154ddc867e4d85ec7dde3e",
+   "category": "coding",
+   "prompt": 331,
+   "answer": 1379
+  },
+  {
+   "index": 32,
+   "id": "90f41b6c201149f0846516c2221552a5",
+   "category": "coding",
+   "prompt": 90,
+   "answer": 1311
+  },
+  {
+   "index": 34,
+   "id": "de6fabc20e3b4e1db4b039330d57e641",
+   "category": "coding",
+   "prompt": 173,
+   "answer": 1784
+  },
+  {
+   "index": 36,
+   "id": "f2bf4c564d0d42a39241e98a4e6c493f",
+   "category": "coding",
+   "prompt": 222,
+   "answer": 1963
+  },
+  {
+   "index": 38,
+   "id": "42c1487f04e648fdaeb04aed702d05ea",
+   "category": "coding",
+   "prompt": 172,
+   "answer": 2048
+  },
+  {
+   "index": 40,
+   "id": "69d831e14137427fa31d6e67761555e7",
+   "category": "humanities",
+   "prompt": 95,
+   "answer": 2048
+  },
+  {
+   "index": 42,
+   "id": "7f06f76a0d9b44619dc88333ecf84804",
+   "category": "humanities",
+   "prompt": 86,
+   "answer": 1834
+  },
+  {
+   "index": 44,
+   "id": "c357f9ba56504b14bff0705fdd6ba6d8",
+   "category": "humanities",
+   "prompt": 120,
+   "answer": 2048
+  },
+  {
+   "index": 46,
+   "id": "8a23d167221b439680731869814bd2b7",
+   "category": "humanities",
+   "prompt": 88,
+   "answer": 1370
+  },
+  {
+   "index": 48,
+   "id": "cb90814119944cefa1529113e8ab86fc",
+   "category": "math",
+   "prompt": 113,
+   "answer": 244
+  },
+  {
+   "index": 50,
+   "id": "41932dee5763472881ab549878aeb51a",
+   "category": "math",
+   "prompt": 88,
+   "answer": 637
+  },
+  {
+   "index": 52,
+   "id": "828d65d40f3a43c1b62a3aeb758bc849",
+   "category": "math",
+   "prompt": 104,
+   "answer": 255
+  },
+  {
+   "index": 54,
+   "id": "1332cc8dbe08499b92ff62a6d120ead7",
+   "category": "math",
+   "prompt": 130,
+   "answer": 182
+  },
+  {
+   "index": 56,
+   "id": "36dd55922f7646e29617b5c9e7e8047e",
+   "category": "math",
+   "prompt": 148,
+   "answer": 268
+  },
+  {
+   "index": 58,
+   "id": "1817ff34804f46b29d6fe10a08053f28",
+   "category": "math",
+   "prompt": 132,
+   "answer": 459
+  },
+  {
+   "index": 60,
+   "id": "bd5b0d9763bd449c9be2d7aaebbc8237",
+   "category": "math",
+   "prompt": 106,
+   "answer": 174
+  },
+  {
+   "index": 62,
+   "id": "14afaf182ede4796b2c5ad7df0ad26b4",
+   "category": "math",
+   "prompt": 167,
+   "answer": 239
+  },
+  {
+   "index": 64,
+   "id": "c6d8fb41e00c44f383a76e6f2756b85f",
+   "category": "math",
+   "prompt": 104,
+   "answer": 129
+  },
+  {
+   "index": 66,
+   "id": "a3ac2c931db84417a211b7d8756b5ff1",
+   "category": "qa",
+   "prompt": 76,
+   "answer": 1421
+  },
+  {
+   "index": 68,
+   "id": "88ef499cf4f744da8f11a5c0bd2d5076",
+   "category": "qa",
+   "prompt": 77,
+   "answer": 2048
+  },
+  {
+   "index": 70,
+   "id": "25e0e585858b42dc95517ee5be249c0f",
+   "category": "qa",
+   "prompt": 76,
+   "answer": 167
+  },
+  {
+   "index": 72,
+   "id": "a2d03fa1de0d493aaf7a5300d20ac74b",
+   "category": "qa",
+   "prompt": 78,
+   "answer": 815
+  },
+  {
+   "index": 74,
+   "id": "ba990ae0a48f491aa735ea56e4b1e8f9",
+   "category": "qa",
+   "prompt": 76,
+   "answer": 873
+  },
+  {
+   "index": 76,
+   "id": "c7fa9dac8158497aa0063a3e9a83cca9",
+   "category": "qa",
+   "prompt": 78,
+   "answer": 1163
+  },
+  {
+   "index": 78,
+   "id": "ff1c648fc35d49cdbdaef9c58032e275",
+   "category": "qa",
+   "prompt": 81,
+   "answer": 1194
+  },
+  {
+   "index": 80,
+   "id": "54c09257d56d4602b71daad5ebc754df",
+   "category": "qa",
+   "prompt": 76,
+   "answer": 900
+  },
+  {
+   "index": 82,
+   "id": "892ca258e1324df1b3e940b463008b45",
+   "category": "qa",
+   "prompt": 83,
+   "answer": 1400
+  },
+  {
+   "index": 84,
+   "id": "6f3dbc8404d9411ea298dd8fb7c34d5d",
+   "category": "qa",
+   "prompt": 81,
+   "answer": 129
+  },
+  {
+   "index": 86,
+   "id": "b0e1cd874a3847ae9aa54262954d62d7",
+   "category": "qa",
+   "prompt": 81,
+   "answer": 1830
+  },
+  {
+   "index": 88,
+   "id": "99ebcf1d7bf2444ba694b35f3b03272d",
+   "category": "qa",
+   "prompt": 79,
+   "answer": 781
+  },
+  {
+   "index": 90,
+   "id": "e8feb75b28244ba0ae0511b10fa69c30",
+   "category": "qa",
+   "prompt": 82,
+   "answer": 1007
+  },
+  {
+   "index": 92,
+   "id": "da8ba3f679ef48fb8f47c2aa4a33412f",
+   "category": "qa",
+   "prompt": 78,
+   "answer": 2048
+  },
+  {
+   "index": 94,
+   "id": "cd8820a1e8424972844569e672ecd7d4",
+   "category": "qa",
+   "prompt": 78,
+   "answer": 1800
+  },
+  {
+   "index": 96,
+   "id": "5a555855c1214f5c9eac0d56568acb52",
+   "category": "qa",
+   "prompt": 75,
+   "answer": 1626
+  },
+  {
+   "index": 98,
+   "id": "e190dd6bff8d4054a178665fcf7e6f0c",
+   "category": "qa",
+   "prompt": 78,
+   "answer": 2048
+  },
+  {
+   "index": 100,
+   "id": "c66000d9ed434659959d302c93527ace",
+   "category": "qa",
+   "prompt": 81,
+   "answer": 2048
+  },
+  {
+   "index": 102,
+   "id": "7806bad94c8f4fe48d5101000ce8d12f",
+   "category": "qa",
+   "prompt": 76,
+   "answer": 2048
+  },
+  {
+   "index": 104,
+   "id": "121692a7e45246b189cd46616d399253",
+   "category": "qa",
+   "prompt": 78,
+   "answer": 1580
+  },
+  {
+   "index": 106,
+   "id": "87791f973349454392b3f0f17a09b88c",
+   "category": "rag",
+   "prompt": 232,
+   "answer": 172
+  },
+  {
+   "index": 108,
+   "id": "16c110a393f5465285afcaf0bba7a133",
+   "category": "rag",
+   "prompt": 725,
+   "answer": 157
+  },
+  {
+   "index": 110,
+   "id": "15f1eae72fc04bc39a87699c640692ce",
+   "category": "rag",
+   "prompt": 757,
+   "answer": 694
+  },
+  {
+   "index": 112,
+   "id": "57e2972168f94400927b2d9bacdca910",
+   "category": "rag",
+   "prompt": 697,
+   "answer": 891
+  },
+  {
+   "index": 114,
+   "id": "319e493f6fae43ba87392833e6dc9e0e",
+   "category": "rag",
+   "prompt": 713,
+   "answer": 1196
+  },
+  {
+   "index": 116,
+   "id": "ab60309723424b9396f7b2a2993af3f7",
+   "category": "rag",
+   "prompt": 680,
+   "answer": 1075
+  },
+  {
+   "index": 118,
+   "id": "547c6ca5b7d94c7db11797e2818ff03e",
+   "category": "rag",
+   "prompt": 719,
+   "answer": 396
+  },
+  {
+   "index": 120,
+   "id": "abfc39f4c4fb448286ee4da9ab90bd43",
+   "category": "rag",
+   "prompt": 683,
+   "answer": 1440
+  },
+  {
+   "index": 122,
+   "id": "85667316b13046769a68805547c3b04a",
+   "category": "rag",
+   "prompt": 281,
+   "answer": 265
+  },
+  {
+   "index": 124,
+   "id": "d505608d1fb84e08948c51b06b689226",
+   "category": "rag",
+   "prompt": 852,
+   "answer": 130
+  },
+  {
+   "index": 126,
+   "id": "c3eeb459eff44169819720520d038586",
+   "category": "rag",
+   "prompt": 735,
+   "answer": 208
+  },
+  {
+   "index": 128,
+   "id": "3dd2298c9478497db805c74862f9fa9a",
+   "category": "rag",
+   "prompt": 269,
+   "answer": 206
+  },
+  {
+   "index": 130,
+   "id": "5f0a15a8bc854d5fba26751eee4dac03",
+   "category": "rag",
+   "prompt": 721,
+   "answer": 1398
+  },
+  {
+   "index": 132,
+   "id": "ddc4b91449a847c2bb855a38dc2a1433",
+   "category": "rag",
+   "prompt": 672,
+   "answer": 601
+  },
+  {
+   "index": 134,
+   "id": "8227a9fd61ed49449776e2c8652247de",
+   "category": "rag",
+   "prompt": 764,
+   "answer": 2048
+  },
+  {
+   "index": 136,
+   "id": "665a282e8278486ea3c204fd2e12ed1b",
+   "category": "rag",
+   "prompt": 743,
+   "answer": 2048
+  },
+  {
+   "index": 138,
+   "id": "a66255bdfc904a1e82a95d29a9db13d1",
+   "category": "rag",
+   "prompt": 706,
+   "answer": 683
+  },
+  {
+   "index": 140,
+   "id": "8547409ccb0742f1bf6678ea09defa96",
+   "category": "rag",
+   "prompt": 697,
+   "answer": 146
+  },
+  {
+   "index": 142,
+   "id": "dfd1569351a543239a8ee12497863f84",
+   "category": "rag",
+   "prompt": 750,
+   "answer": 226
+  },
+  {
+   "index": 144,
+   "id": "74cd8d6deab5419cbda3d5cadba49763",
+   "category": "rag",
+   "prompt": 732,
+   "answer": 1835
+  },
+  {
+   "index": 146,
+   "id": "43469ada6ab74746b90f43b4b986cdf1",
+   "category": "reasoning",
+   "prompt": 103,
+   "answer": 467
+  },
+  {
+   "index": 148,
+   "id": "7a9f9338da464e73ad62de6f34688ca4",
+   "category": "reasoning",
+   "prompt": 86,
+   "answer": 211
+  },
+  {
+   "index": 150,
+   "id": "43f7fa142036413ea613472f14a21642",
+   "category": "stem",
+   "prompt": 99,
+   "answer": 2048
+  },
+  {
+   "index": 152,
+   "id": "b39665a5800247bbb2ac1826d50ae0cd",
+   "category": "stem",
+   "prompt": 103,
+   "answer": 2048
+  },
+  {
+   "index": 154,
+   "id": "f6e63ee7d1bf49b58f68dd665c03d0c0",
+   "category": "stem",
+   "prompt": 109,
+   "answer": 1383
+  },
+  {
+   "index": 156,
+   "id": "bec8b7f8659648118561e17008cc59cf",
+   "category": "writing",
+   "prompt": 1580,
+   "answer": 1759
+  },
+  {
+   "index": 158,
+   "id": "5b30259fc26e4f598e76f752d7f21177",
+   "category": "writing",
+   "prompt": 186,
+   "answer": 2048
+  },
+  {
+   "index": 160,
+   "id": "4c9161f2a8bb4be7878500a2a9a7fbc5",
+   "category": "writing",
+   "prompt": 487,
+   "answer": 2048
+  },
+  {
+   "index": 162,
+   "id": "a5d115601ddf473f9266410d3afd0d46",
+   "category": "writing",
+   "prompt": 99,
+   "answer": 2048
+  },
+  {
+   "index": 164,
+   "id": "9d2b4887e3864a2ca8fdf49868563705",
+   "category": "writing",
+   "prompt": 746,
+   "answer": 2048
+  },
+  {
+   "index": 166,
+   "id": "e854958813e24859bde5180f3a66f2fe",
+   "category": "writing",
+   "prompt": 2602,
+   "answer": 2048
+  },
+  {
+   "index": 168,
+   "id": "492bd5d1dc5f4d038c4ec2c56ce8fb3b",
+   "category": "writing",
+   "prompt": 109,
+   "answer": 2048
+  },
+  {
+   "index": 170,
+   "id": "f5b2dfa399ba47608e53cbfacbdffeca",
+   "category": "writing",
+   "prompt": 387,
+   "answer": 1794
+  },
+  {
+   "index": 172,
+   "id": "2572ab5ab5e0488cb41e2384c95d504d",
+   "category": "writing",
+   "prompt": 82,
+   "answer": 2048
+  },
+  {
+   "index": 174,
+   "id": "4855039f995f4e2a84ecc18d213754f8",
+   "category": "writing",
+   "prompt": 109,
+   "answer": 1895
+  },
+  {
+   "index": 176,
+   "id": "3a6a61dbe9f249e285fa630dc08bc950",
+   "category": "writing",
+   "prompt": 140,
+   "answer": 2048
+  },
+  {
+   "index": 178,
+   "id": "f9b42254b76a41759ffbffea8d7e3417",
+   "category": "writing",
+   "prompt": 91,
+   "answer": 2048
+  },
+  {
+   "index": 180,
+   "id": "fd260fd4dbf6467c9c255c73dde29eee",
+   "category": "writing",
+   "prompt": 942,
+   "answer": 2048
+  },
+  {
+   "index": 182,
+   "id": "a4642be1cc8d457eaddbeb82f151b02f",
+   "category": "writing",
+   "prompt": 134,
+   "answer": 801
+  },
+  {
+   "index": 184,
+   "id": "68082716b22c4463bedf99a8b553a6e5",
+   "category": "writing",
+   "prompt": 463,
+   "answer": 2048
+  },
+  {
+   "index": 186,
+   "id": "02ca690c74b14ccb82a44471d97e094e",
+   "category": "writing",
+   "prompt": 99,
+   "answer": 1248
+  },
+  {
+   "index": 188,
+   "id": "30cfe8efe0ca429889c21b68ab9b0957",
+   "category": "writing",
+   "prompt": 89,
+   "answer": 2048
+  },
+  {
+   "index": 190,
+   "id": "da934ac93ef9469785b65b08af270d2b",
+   "category": "writing",
+   "prompt": 158,
+   "answer": 2048
+  },
+  {
+   "index": 192,
+   "id": "6ce4d69d8a8843e99d85c4760afb457c",
+   "category": "writing",
+   "prompt": 205,
+   "answer": 1881
+  },
+  {
+   "index": 194,
+   "id": "25edce98bf6b4d0c9297a4b317213fb4",
+   "category": "writing",
+   "prompt": 92,
+   "answer": 2048
+  },
+  {
+   "index": 196,
+   "id": "6b37910e636747d68332efde376063dd",
+   "category": "multilingual",
+   "prompt": 120,
+   "answer": 241
+  },
+  {
+   "index": 198,
+   "id": "81fc706ff39f40959d9cea6f76c94bbc",
+   "category": "multilingual",
+   "prompt": 106,
+   "answer": 776
+  },
+  {
+   "index": 200,
+   "id": "1672523d190a47e599498ce10e972d89",
+   "category": "multilingual",
+   "prompt": 217,
+   "answer": 824
+  },
+  {
+   "index": 202,
+   "id": "955c628c0ecd4d26a3139238930a323e",
+   "category": "multilingual",
+   "prompt": 108,
+   "answer": 625
+  },
+  {
+   "index": 204,
+   "id": "2ca502cd6c2c40a8ab11e6b876fa2c7a",
+   "category": "multilingual",
+   "prompt": 150,
+   "answer": 351
+  },
+  {
+   "index": 206,
+   "id": "20c9c6aea24643078bf18a2b8ddd2dff",
+   "category": "multilingual",
+   "prompt": 141,
+   "answer": 2048
+  },
+  {
+   "index": 208,
+   "id": "5755f800b87943399edac4ed54b68060",
+   "category": "multilingual",
+   "prompt": 101,
+   "answer": 381
+  },
+  {
+   "index": 210,
+   "id": "fb6f658f9c01475a90aee3c2f767edaa",
+   "category": "multilingual",
+   "prompt": 130,
+   "answer": 769
+  },
+  {
+   "index": 212,
+   "id": "3b09d5f4773c4598ac8de11db4ef39d3",
+   "category": "multilingual",
+   "prompt": 121,
+   "answer": 503
+  },
+  {
+   "index": 214,
+   "id": "acc3998331f7450cbeebc19ee06dcfd9",
+   "category": "multilingual",
+   "prompt": 109,
+   "answer": 367
+  },
+  {
+   "index": 216,
+   "id": "ecbcfa084ae14b33aade81eca89af6d4",
+   "category": "multilingual",
+   "prompt": 122,
+   "answer": 733
+  },
+  {
+   "index": 218,
+   "id": "1b2b2f912a1c4ee2849845fdbce89c61",
+   "category": "multilingual",
+   "prompt": 99,
+   "answer": 1160
+  },
+  {
+   "index": 220,
+   "id": "5d08adc123c24c0c9c348e7db0a84b90",
+   "category": "multilingual",
+   "prompt": 118,
+   "answer": 1396
+  },
+  {
+   "index": 222,
+   "id": "7f620504bc24438db937b6bcaa91ec6f",
+   "category": "multilingual",
+   "prompt": 195,
+   "answer": 2048
+  },
+  {
+   "index": 224,
+   "id": "bb5086d34e8c4b03aef38c340932e573",
+   "category": "multilingual",
+   "prompt": 105,
+   "answer": 520
+  },
+  {
+   "index": 226,
+   "id": "9d86ddeaf1a648dd9df4c084612ed56f",
+   "category": "multilingual",
+   "prompt": 114,
+   "answer": 355
+  },
+  {
+   "index": 228,
+   "id": "a90fbb3335cf4925966b80c25edcbe3c",
+   "category": "multilingual",
+   "prompt": 108,
+   "answer": 1172
+  },
+  {
+   "index": 230,
+   "id": "37507e6abb1f4176a4b8262f81e597a0",
+   "category": "multilingual",
+   "prompt": 141,
+   "answer": 415
+  },
+  {
+   "index": 232,
+   "id": "a9c2e0682b9d4bf08652bed14edbbc28",
+   "category": "multilingual",
+   "prompt": 141,
+   "answer": 973
+  },
+  {
+   "index": 234,
+   "id": "c67c25dcf5154836ac8f1fbad7729d1f",
+   "category": "multilingual",
+   "prompt": 174,
+   "answer": 622
+  },
+  {
+   "index": 236,
+   "id": "cbd7ad2dc3a64a169db2b27a549fffc8",
+   "category": "roleplay",
+   "prompt": 106,
+   "answer": 304
+  },
+  {
+   "index": 238,
+   "id": "cb478e50d4094acebf3471672cfb40e4",
+   "category": "roleplay",
+   "prompt": 126,
+   "answer": 1167
+  },
+  {
+   "index": 240,
+   "id": "2121a48e22c44f978e5615763b67c75c",
+   "category": "roleplay",
+   "prompt": 116,
+   "answer": 880
+  },
+  {
+   "index": 242,
+   "id": "e71896c80d764a76a5133d0420151398",
+   "category": "roleplay",
+   "prompt": 155,
+   "answer": 2048
+  },
+  {
+   "index": 244,
+   "id": "d3a945cbf6e54513a837af6226da5a8d",
+   "category": "roleplay",
+   "prompt": 115,
+   "answer": 670
+  }
+ ]
+}

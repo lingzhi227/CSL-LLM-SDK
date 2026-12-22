@@ -1,0 +1,36 @@
+rerun
+waiting for a CS-3 slot (priority 2, 4 slots) 2026-12-02T21:56:38Z
+slot 0 taken (priority 2) 2026-12-02T21:56:38Z
+run start 2026-12-02T21:56:38Z
+queued for a system: 15 s
+DONE 2026-12-02T22:01:26Z
+     "f10": 42603,
+     "m11": 7123
+    },
+    "pool_round_trip_last": 39504
+   }
+  },
+  {
+   "t": 131061,
+   "cycles": {
+    "pass_total": 192298,
+    "per_block": {
+     "w0": 7198,
+     "m1": 7186,
+     "f2": 42772,
+     "m3": 7124,
+     "w4": 7161,
+     "m5": 7124,
+     "f6": 42609,
+     "m7": 7123,
+     "w8": 7160,
+     "m9": 7123,
+     "f10": 42604,
+     "m11": 7120
+    },
+    "pool_round_trip_last": 39503
+   }
+  }
+ ],
+ "exact": null
+}

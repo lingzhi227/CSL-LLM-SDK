@@ -1,0 +1,167 @@
+// tiles.csl: the experts' weights in a cell: 4-bit tiles -> f16 -> products. No fabric, no tasks. Module of
+// csl/cell.csl; tests/micro/cell_pe.csl runs it on one PE.
+//
+// A cell holds, of every expert, one tile of each matrix: 16 hidden values x 4 channels. Codes u = code + 8 (0 .. 15),
+// one f16 scale per tile:
+//   A slice, 32 words: [g 4][o 8] nibble i from the top: input 4 g + i, output o (o = 0 .. 3 the gate's channels, 4 ..
+//     7 up's)
+//   B slice, 16 words: [r 16]     nibble c from the top: channel c, hidden output r
+//   scales, 3 words: gate, up, down, each times 2^20
+// Slice 0 is the shared expert, slice 1 + e expert e. A block works on S = 9 slices: the shared one and the 8 of the
+// router's choice, in this order.
+//
+// A nibble at bits 7 .. 4 of an f16 is the (subnormal) number u 2^-20, exact on the CS-3: unpacking is shifts and a
+// mask, without a conversion. The offset of 8 is one number per row of products, the same for all outputs: -8 2^-20
+// times the sum of the inputs; it is the sums' start value. The tile's scale is applied to the finished sums (A) or to
+// the activations (B).
+// Products: out += column x, one f32 rounding per add, columns in order; 2 per cycle.
+param S: u16;                        // slices of a block
+param EX: u16;                       // experts held (256; tests: a smaller power of two, ids are taken modulo it)
+param w: [*]u16;  // the cell's words: A slices [EX + 1][32], B slices [EX + 1][16], scales [EX + 1][3]
+param ids: [*]u16;                   // the S - 1 chosen experts
+
+const AS: u16 = 32; const BS: u16 = 16;
+const OA: u16 = 8;                                   // sums of a slice (A)
+const NA: u16 = S * OA;                              // sums of a block (A)
+const NX: u16 = 16;                                  // hidden values of a row
+const NB: u16 = S * 4;                               // activations of a block
+const AT_B: u16 = (EX + 1) * AS;
+const AT_S: u16 = AT_B + (EX + 1) * BS;
+const WORDS: u16 = AT_S + (EX + 1) * 3;
+const S_I: i16 = @as(i16, S); const NA_I: i16 = @as(i16, NA);
+
+// An A tile has NX * NA words, the copied slices lie behind it; a B tile has NB * 16 words
+var tile: [(NX * NA) + S * AS]u16 align(16) = @zeros([(NX * NA) + S * AS]u16);
+var tile_b: [NB * 16 + S * BS + 4]u16 align(16) = @zeros([NB * 16 + S * BS + 4]u16);
+var sc: [3 * S]f16 = @zeros([3 * S]f16);             // scales of the block's slices: [gate up down][slice]
+var f: [2 + 2 * NB]f32 align(16) = @zeros([2 + 2 * NB]f32);
+var acts: [NB]f16 align(16) = @zeros([NB]f16);       // activations times the down scales
+
+fn pw(p: [*]u16, at: u16) [*]u16 { return @ptrcast([*]u16, &p[at]); }
+fn u16_at(p: [*]u16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn f16_at(p: [*]f16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn f32_at(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+
+// ---- the block's slices behind each other ----
+const c_dst = @get_dsr(dsr_dest, 3); const c_src = @get_dsr(dsr_src1, 3);
+noinline fn copy(at: u16, n: u16, to: [*]u16) void {                        // slices (n words each) at w[at ..]
+  @load_to_dsr(c_dst, u16_at(to, n), .{ .save_address = true });
+  @load_to_dsr(c_src, u16_at(w, n), .{ .save_address = false });
+  @set_dsr_base_addr(c_src, pw(w, at));
+  @mov16(c_dst, c_src);
+  var k: u16 = 0;
+  while (k < S - 1) : (k += 1) {
+    @set_dsr_base_addr(c_src, pw(w, at + (1 + (ids[k] & (EX - 1))) * n));
+    @mov16(c_dst, c_src);
+  }
+}
+
+noinline fn scales() void {                          // sc[kind][slice]
+  var k: u16 = 0;
+  while (k < S) : (k += 1) {
+    const s = AT_S + 3 * (if (k == 0) @as(u16, 0) else 1 + (ids[k - 1] & (EX - 1)));
+    sc[k] = @bitcast(f16, w[s]);
+    sc[S + k] = @bitcast(f16, w[s + 1]);
+    sc[2 * S + k] = @bitcast(f16, w[s + 2]);
+  }
+}
+
+const v_src = @get_dsr(dsr_src0, 8); const v_dst = @get_dsr(dsr_dest, 8);
+const v_vec = @get_dsr(dsr_src1, 8);
+const v_xs = @get_xdsr(11); const v_xd = @get_xdsr(10);
+const v_s0 = @get_sr(15); const v_s1 = @get_sr(14);
+
+// ---- A: gate and up ----
+noinline fn prepare_a() void {                       // tile[input 16][slice][o 8] = u 2^-20
+  const from = pw(&tile, NX * NA);
+  copy(0, AS, from);
+  scales();
+  @load_to_dsr_xdsr_sr(v_src, v_xs, .{v_s0}, @get_dsd(mem4d_dsd,
+      .{ .tensor_access = |g, s, o|{4, S, OA} -> tile[@as(i16, NX * NA) + 32 * s + 8 * g + o] }),
+      .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(v_dst, v_xd, .{}, @get_dsd(mem4d_dsd,
+      .{ .tensor_access = |g, i|{4, NA} -> tile[4 * NA_I * g + i] }), .{ .save_address = false });
+  const p = pw(&tile, 0);
+  @set_dsr_base_addr(v_dst, p);                @slr16(v_dst, v_src, @as(u16, 8));
+  @set_dsr_base_addr(v_dst, pw(p, NA));        @slr16(v_dst, v_src, @as(u16, 4));
+  @set_dsr_base_addr(v_dst, pw(p, 2 * NA));    @mov16(v_dst, v_src);
+  @set_dsr_base_addr(v_dst, pw(p, 3 * NA));    @sll16(v_dst, v_src, @as(u16, 4));
+  const t = u16_at(p, NX * NA);
+  @and16(t, t, @as(u16, 0x00F0));
+}
+
+fn sum16(xs: [*]f16) f32 {                           // sum of 16 values in f32, by halving
+  const a = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> f[2 + i] });
+  @fh2s(a, f16_at(xs, 16));
+  const b = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> f[2 + i] });
+  @fadds(b, b, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> f[10 + i] }));
+  const c = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> f[2 + i] });
+  @fadds(c, c, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> f[6 + i] }));
+  const d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> f[2 + i] });
+  @fadds(d, d, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> f[4 + i] }));
+  return f[2] + f[3];
+}
+
+const OFFSET: f32 = -7.62939453125e-06;              // -8 2^-20
+// acc[slice][o 8] = sum over the 16 inputs, times the tile's scale
+noinline fn products_a(acc: [*]f32, xs: [*]f16) void {
+  @fmovs(f32_at(acc, NA), sum16(xs) * OFFSET);
+  products(acc, NA, &tile, xs, NX);
+  const g = f32_at(@ptrcast([*]f32, &f[2]), NA);                  // the scales of all sums, [slice][gate 4 | up 4]
+  @load_to_dsr_xdsr_sr(v_vec, v_xs, .{v_s0, v_s1}, @get_dsd(mem4d_dsd,
+      .{ .tensor_access = |k, j, i|{S, 2, 4} -> sc[k + S_I * j] }), .{ .save_address = false });
+  @fh2s(g, v_vec);
+  const t = f32_at(acc, NA);
+  @fmuls(t, t, g);
+}
+
+// ---- B: down ----
+noinline fn prepare_b() void {                       // tile_b[channel 4][slice][r 16] = u 2^-20
+  const from = pw(&tile_b, NB * 16);
+  copy(AT_B, BS, from);
+  const src = u16_at(from, S * BS);
+  const p = pw(&tile_b, 0);
+  @slr16(u16_at(p, S * BS), src, @as(u16, 8));
+  @slr16(u16_at(pw(p, S * BS), S * BS), src, @as(u16, 4));
+  @mov16(u16_at(pw(p, 2 * S * BS), S * BS), src);
+  @sll16(u16_at(pw(p, 3 * S * BS), S * BS), src, @as(u16, 4));
+  const t = u16_at(p, NB * 16);
+  @and16(t, t, @as(u16, 0x00F0));
+}
+
+// out[r 16] = sum over the block's activations ps[channel 4][slice]
+noinline fn products_b(out: [*]f32, ps: [*]f16) void {
+  var c: u16 = 0;
+  while (c < 4) : (c += 1) {
+    @fmulh(f16_at(@ptrcast([*]f16, &acts[S * c]), S), f16_at(@ptrcast([*]f16, &ps[S * c]), S),
+        f16_at(@ptrcast([*]f16, &sc[2 * S]), S));
+  }
+  // their sum in f32: first over the channels, then over the slices
+  const a = f32_at(@ptrcast([*]f32, &f[2]), S);
+  const b = f32_at(@ptrcast([*]f32, &f[2 + S]), S);
+  @fh2s(a, f16_at(&acts, S));
+  @fh2s(b, f16_at(@ptrcast([*]f16, &acts[S]), S));
+  @fadds(a, a, b);
+  @fh2s(b, f16_at(@ptrcast([*]f16, &acts[2 * S]), S)); @fadds(a, a, b);
+  @fh2s(b, f16_at(@ptrcast([*]f16, &acts[3 * S]), S)); @fadds(a, a, b);
+  var t: f32 = 0.0;
+  var k: u16 = 0;
+  while (k < S) : (k += 1) { t += f[2 + k]; }
+  @fmovs(f32_at(out, 16), t * OFFSET);
+  products(out, 16, &tile_b, &acts, NB);
+}
+
+// ---- products ----
+const g_dst = @get_dsr(dsr_dest, 2);
+const g_acc = @get_dsr(dsr_src0, 2);
+const g_col = @get_dsr(dsr_src1, 2);
+fn mac(x: f16) void { @fmachs(g_dst, g_acc, g_col, x); }
+// out[0 .. rows) += sum over the n inputs c of column c of t times xs[c]
+noinline fn products(out: [*]f32, rows: u16, t: [*]u16, xs: [*]f16, n: u16) void {
+  const o = f32_at(out, rows);
+  @load_to_dsr(g_dst, o, .{ .save_address = false });
+  @load_to_dsr(g_acc, o, .{ .save_address = false });
+  @load_to_dsr(g_col, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, t), .extent = rows }),
+      .{ .save_address = true });
+  @map(mac, f16_at(xs, n));
+}

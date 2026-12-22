@@ -1,0 +1,46 @@
+// vexp2.csl: 2^x and the logistic function for N f32 at once. No fabric, no tasks, no library calls. All descriptors are known at compile time: 4 cycles of start-up per operation.
+//   exp2():    y = 2^x:  x cut at -126 below (the caller keeps it under 127), n = x rounded to even, 2^n times a degree-3 polynomial of the rest (1.0e-4 relative at the edges, 7.5e-5 typical).   x is used up
+//   sigmoid(): y = 1 / (1 + 2^(-x log2 e)), x cut at -80 below;  1 / d: a first guess from the high half of d's bits, then three Newton steps
+// Twins: host/arith.py exps_any;  models/inkling2_mini/ref/pool_engine.py sigmoid.
+param N: u16;
+var y: [N]f32 align(16) = @zeros([N]f32);
+var xs: [2 + N]f32 align(16) = @zeros([2 + N]f32);   // x = xs[2 ..], 4 words off y: one product per cycle
+var r: [2 + N]f32 align(16) = @zeros([2 + N]f32);
+var n: [N]i16 align(8) = @zeros([N]i16);
+const xv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> xs[2 + i] });
+const yv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> y[i] });
+const rv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> r[2 + i] });
+const nv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> n[i] });
+fn ys(comptime at: i16, comptime k: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{k} -> y[at + i] }); }          // a part of y
+fn high(a: [*]f32) mem1d_dsd { const b = @ptrcast([*]u16, a); return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &b[1]), .extent = N, .stride = 2 }); }
+
+noinline fn exp2() void {
+  @fmaxs(xv, xv, -126.0);
+  @fs2xp16(nv, xv);
+  @xp162fs(yv, nv);
+  @fsubs(xv, xv, yv);
+  @fmuls(yv, xv, 0.0551716610789299);
+  @fadds(yv, yv, 0.2426111251115799); @fmuls(yv, yv, xv);
+  @fadds(yv, yv, 0.6932609677314758); @fmuls(yv, yv, xv);
+  @fadds(yv, yv, 0.9999280571937561);
+  @sll16(nv, nv, @as(u16, 7));
+  const h = high(&y);
+  @add16(h, h, nv);
+}
+fn sigmoid() void {
+  @fmaxs(xv, xv, -80.0);
+  @fmuls(xv, xv, -1.4426950408889634);
+  exp2();
+  @fadds(yv, yv, 1.0);
+  @fmovs(rv, 0.0);
+  const h = high(@ptrcast([*]f32, &r[2]));
+  @xor16(h, high(&y), @as(u16, 0xFFFF));
+  @add16(h, h, @as(u16, 0x7EF4));                    // 0x7EF3 - the high half
+  newton(); newton(); newton();
+  @fmovs(yv, rv);
+}
+fn newton() void {                                   // r = r (2 - y r)
+  @fmuls(xv, yv, rv);
+  @fsubs(xv, 2.0, xv);
+  @fmuls(rv, rv, xv);
+}

@@ -1,0 +1,57 @@
+// dafeed.csl — test only: stands in for a row PE of the drafter beside the attention PEs (gen/draft_attention.py's own layout).
+// f_run: one pass, the header and NL packets from `pk`; the next packet leaves when the answer to the last one is there (P = 0: at once, there is no answer).
+// Host symbols: pk (u32): [C | P << 4, P0], then NL packets of 23 PM words;  out (f32): per layer 9 PM;  cnt (u32): per layer [start, end].
+param memcpy_params;
+param NL: u16; param PM: u16;
+param ao; param ao_res;
+param ai; param ai_res;
+param t_go: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const aom = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = ao, .res = ao_res });
+const aim = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = ai, .res = ai_res });
+var pk: [2 + NL * 23 * PM]u32 align(16) = @zeros([2 + NL * 23 * PM]u32);
+var out = @zeros([NL * 9 * PM]f32);
+var cnt = @zeros([2 * NL]u32);
+var pk_ptr: [*]u32 = &pk; var out_ptr: [*]f32 = &out; var cnt_ptr: [*]u32 = &cnt;
+var t_words = @zeros([2]u32);
+var layer: u16 = 0; var head: bool = true; var P: u16 = 0; var T: u16 = 0;
+fn now() u32 {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+  return t_words[0];
+}
+const t_g = @get_local_task_id(t_go);
+task go() void {
+  if (head) {
+    P = @as(u16, (pk[0] >> 4) & 15); T = P + @as(u16, pk[0] & 15);
+    aom.send_n(&pk, 2);
+    return;
+  }
+  cnt[2 * layer] = now();
+  aom.send_n(@ptrcast([*]u32, &pk[2 + layer * 23 * PM]), 5 * P + 9 * T);
+  if (P > 0) { aim.start_n(@ptrcast([*]f32, &out[layer * 9 * PM]), 9 * P); }
+}
+fn next() void {
+  cnt[2 * layer + 1] = now();
+  layer += 1;
+  if (layer < NL) { @activate(t_g); return; }
+  layer = 0; head = true;
+  sys_mod.unblock_cmd_stream();
+}
+task sent() void {
+  if (head) { head = false; @activate(t_g); return; }
+  if (P == 0) { next(); }
+}
+task got() void { next(); }
+fn f_init(op: i16) void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void { @activate(t_g); }
+comptime {
+  @bind_local_task(go, t_g);
+  @bind_local_task(sent, @get_local_task_id(ao_res.done));
+  @bind_local_task(got, @get_local_task_id(ai_res.done));
+  @export_symbol(pk_ptr, "pk");
+  @export_symbol(out_ptr, "out");
+  @export_symbol(cnt_ptr, "cnt");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

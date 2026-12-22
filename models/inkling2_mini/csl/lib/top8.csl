@@ -1,0 +1,47 @@
+// top8.csl: the largest of 128 f32 keys, one after the other. No fabric, no tasks.
+//
+// A key carries its index: the low 7 mantissa bits of the value are replaced by 127 - index before it gets here (so the lower index wins a tie of positive values, and a value moves by less than 2^-16 of itself).
+//   k[128], to be filled by the caller;  start(): c[i] = the largest of the 8 keys i + 16 j;  pop() gives the index of the largest key that is left and takes it out; `top` is its value.
+// The 16 c's are folded with three vector operations for every pop; then only the popped key's group is looked at again. Descriptors that do not change are loaded before the program starts.
+var k: [128]f32 align(16) = @zeros([128]f32);
+var a: [64]f32 align(16) = @zeros([64]f32);          // folds of start: 64, then 32 in place
+var c: [16]f32 align(16) = @zeros([16]f32);
+var m: [16]f32 align(16) = @zeros([16]f32);          // folds of the c's: 8 at 0, 4 at 8, 2 at 12;  group: 4 at 8 ..
+var g: [4]f32 align(8) = @zeros([4]f32);
+var top: f32 = 0.0;
+
+const d8 = @get_dsr(dsr_dest, 10); const s8 = @get_dsr(dsr_src0, 10); const t8 = @get_dsr(dsr_src1, 10);
+const d4 = @get_dsr(dsr_dest, 11); const s4 = @get_dsr(dsr_src0, 11); const t4 = @get_dsr(dsr_src1, 11);
+const d2 = @get_dsr(dsr_dest, 12); const s2 = @get_dsr(dsr_src0, 12); const t2 = @get_dsr(dsr_src1, 12);
+const dg = @get_dsr(dsr_dest, 13); const sg = @get_dsr(dsr_src0, 13); const tg = @get_dsr(dsr_src1, 13);
+fn mv(comptime at: u16, comptime n: u16) mem1d_dsd { const o = @as(i16, at); return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> m[o + i] }); }
+comptime {
+  @load_to_dsr(d8, mv(0, 8), .{ .save_address = false });
+  @load_to_dsr(s8, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> c[i] }), .{ .save_address = false }); @load_to_dsr(t8, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> c[8 + i] }), .{ .save_address = false });
+  @load_to_dsr(d4, mv(8, 4), .{ .save_address = false }); @load_to_dsr(s4, mv(0, 4), .{ .save_address = false }); @load_to_dsr(t4, mv(4, 4), .{ .save_address = false });
+  @load_to_dsr(d2, mv(12, 2), .{ .save_address = false }); @load_to_dsr(s2, mv(8, 2), .{ .save_address = false }); @load_to_dsr(t2, mv(10, 2), .{ .save_address = false });
+  @load_to_dsr(dg, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> g[i] }), .{ .save_address = false });
+  @load_to_dsr(sg, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> k[16 * i] }), .{ .save_address = false }); @load_to_dsr(tg, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> k[64 + 16 * i] }), .{ .save_address = false });
+}
+
+fn start() void {
+  const lo = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> a[i] });
+  @fmaxs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> a[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> k[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> k[64 + i] }));
+  @fmaxs(lo, lo, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> a[32 + i] }));
+  @fmaxs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> c[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> a[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> a[16 + i] }));
+}
+noinline fn pop() u16 {
+  @fmaxs(d8, s8, t8); @fmaxs(d4, s4, t4); @fmaxs(d2, s2, t2);
+  const x = m[12]; const y = m[13];
+  top = if (x > y) x else y;
+  const h = @ptrcast([*]u16, &top);
+  const id = 127 - (h[0] & 127);
+  k[id] = -3.0e38;
+  const i = id & 15;
+  @set_dsr_base_addr(sg, @ptrcast([*]f32, &k[i])); @set_dsr_base_addr(tg, @ptrcast([*]f32, &k[64 + i]));
+  @fmaxs(dg, sg, tg);
+  const p = if (g[0] > g[1]) g[0] else g[1];
+  const q = if (g[2] > g[3]) g[2] else g[3];
+  c[i] = if (p > q) p else q;
+  return id;
+}

@@ -1,0 +1,33 @@
+// ffill.csl: which page and slot a position of a full-attention layer has (docs/design.md section 6). No fabric, no tasks.
+// P pages (one per pool row), breadth first: position t is on page t mod P, slot t div P. Going back leaves the later positions' slots as they are: they are never read and the right
+// tokens overwrite them.
+param P: u16;
+var row: u16 = 0;                                    // this PE's page
+var t: u32 = 0;
+var um: u16 = 0;                                     // page and slot of position t
+var ud: u16 = 0;
+const NONE: u16 = 0xFFFF;
+var filled: u16 = 0;                                 // slots 0 .. filled - 1 of this page hold positions <= t
+var mine: u16 = NONE;                                // the slot of position t, if it is on this page
+
+fn to(p: u32) void {
+  if (p == t + 1) {
+    um += 1;
+    if (um == P) { um = 0; ud += 1; }
+    t = p;
+  } else if (p <= t and t - p <= @as(u32, P)) {
+    while (t > p) {
+      t -= 1;
+      if (um == 0) { um = P - 1; ud -= 1; } else { um -= 1; }
+    }
+  } else {                                           // anywhere: count from 0, 256 slots at a time
+    t = p;
+    var e = p;
+    ud = 0;
+    while (e >= @as(u32, P) * 256) { e -= @as(u32, P) * 256; ud += 256; }
+    while (e >= @as(u32, P)) { e -= @as(u32, P); ud += 1; }
+    um = @as(u16, e);
+  }
+  filled = ud + (if (row <= um) @as(u16, 1) else 0);
+  mine = if (row == um) ud else NONE;
+}

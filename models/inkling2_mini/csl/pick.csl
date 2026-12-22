@@ -1,0 +1,132 @@
+// pick.csl: the largest logit. One PE per row of the vocabulary strip: root of the row's sums, then a step of the pick column's tournament (docs/vocab.md).
+//
+// The PE takes its row's best, [logit, token, runner-up's logit], and those of up to three neighbours farther from the driver (1, R and R^2 rows away, gen/vocab.py), keeps the best and sends it on.
+// Better: the larger logit, then the lower token. The runner-up is the second largest of all logits, equal to the largest after a tie.
+// Place of the maximum: neighbours are folded, d[i] = max(s[2 i], s[2 i + 1]); every level is kept, and from the last one the way goes back down to the left wherever the left value is the maximum: that is the lowest token.
+// The runner-up has lost to the maximum directly, so it is the largest of the values passed by on this way.
+// Tokens that do not count (rows past the vocabulary) get a very small logit before that.
+// Host symbols: ctl (u32): [first token, how many count];  a (f32): the row's sums;  stats: TSC of 0 sums in, 1 own best, 2 sent; counts of 3 sums in, 4 sent.
+param memcpy_params;
+param NT: u16;
+param r_rd; param r_rd_res;
+param c;                             // .out, .in (3 colors), .has (3 bools)
+param res;                           // .oq .ut_out .t_out, .iq .ut .t (three each)
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const rrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = r_rd, .res = r_rd_res });
+
+const LEAST: f32 = -3.0e38;
+var ctl = @zeros([2]u32);
+var stats = @zeros([5]u32);
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+
+// ---- the row ----
+const LV: u16 = 8;                                   // levels of the fold: NT <= 256
+fn next(n: u16) u16 { return n - n / 2; }
+fn even(n: u16) u16 { return n + n % 2; }
+const N1 = next(NT); const N2 = next(N1); const N3 = next(N2); const N4 = next(N3); const N5 = next(N4); const N6 = next(N5); const N7 = next(N6); const N8 = next(N7);
+const LEN = [LV + 1]u16 { NT, N1, N2, N3, N4, N5, N6, N7, N8 };
+const S1 = even(NT); const S2 = S1 + even(N1); const S3 = S2 + even(N2); const S4 = S3 + even(N3); const S5 = S4 + even(N4); const S6 = S5 + even(N5); const S7 = S6 + even(N6); const S8 = S7 + even(N7);
+const START = [LV + 1]u16 { 0, S1, S2, S3, S4, S5, S6, S7, S8 };
+var a: [S8 + 2]f32 align(8) = @zeros([S8 + 2]f32);   // the sums, level 1, level 2 ..
+var a_ptr: [*]f32 = &a; var ctl_ptr: [*]u32 = &ctl; var stats_ptr: [*]u32 = &stats;
+
+var best = @zeros([3]u32);                           // [logit, token, runner-up]
+fn v(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn v2(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n, .stride = 2 }); }
+task sums_in() void {
+  stats[0] = now(); stats[3] += 1;
+  const count = @as(u16, ctl[1]);
+  if (count < NT) { @fmovs(v(@ptrcast([*]f32, &a[count]), NT - count), LEAST); }
+  for (@range(u16, LV)) |l| {
+    const n = LEN[l]; const h = n / 2;
+    const s = @ptrcast([*]f32, &a[START[l]]); const d = @ptrcast([*]f32, &a[START[l + 1]]);
+    if (h > 0) { @fmaxs(v(d, h), v2(s, h), v2(@ptrcast([*]f32, &s[1]), h)); }
+    if (n > 2 * h) { d[h] = s[n - 1]; }
+  }
+  const top = a[START[LV]];
+  var second: f32 = LEAST;
+  var i: u16 = 0;
+  var l: u16 = LV;
+  while (l > 0) {
+    l -= 1;
+    const s = @ptrcast([*]f32, &a[START[l]]);
+    i = 2 * i;
+    if (i + 1 < LEN[l]) {
+      const left = s[i];
+      var other = s[i + 1];
+      if (left != top) { other = left; i += 1; }
+      if (other > second) { second = other; }
+    }
+  }
+  best[0] = @bitcast(u32, top);
+  best[1] = ctl[0] + @as(u32, i);
+  best[2] = @bitcast(u32, second);
+  stats[1] = now();
+  one();
+}
+
+// ---- the column ----
+var got = @zeros([9]u32);                            // the neighbours' bests
+var missing: u16 = 0;
+const INPUTS: u16 = 1 + (if (c.has[0]) @as(u16, 1) else 0) + (if (c.has[1]) @as(u16, 1) else 0) + (if (c.has[2]) @as(u16, 1) else 0);
+noinline fn take(k: u16) void {
+  const top = @bitcast(f32, best[0]); const x = @bitcast(f32, got[3 * k]);
+  const id = got[3 * k + 1];
+  var loses = x;                                     // of the two bests
+  if (x > top or (x == top and id < best[1])) { loses = top; best[0] = got[3 * k]; best[1] = id; }
+  var second = @bitcast(f32, best[2]);
+  const y = @bitcast(f32, got[3 * k + 2]);
+  if (y > second) { second = y; }
+  if (loses > second) { second = loses; }
+  best[2] = @bitcast(u32, second);
+}
+fn one() void {
+  missing -= 1;
+  if (missing > 0) { return; }
+  if (c.has[0]) { take(0); }
+  if (c.has[1]) { take(1); }
+  if (c.has[2]) { take(2); }
+  stats[2] = now(); stats[4] += 1;
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 3, .output_queue = @get_output_queue(res.oq) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3} -> best[i] }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_out), .activate = t_out });
+}
+const t_out = @get_local_task_id(res.t_out);
+const t_in0 = @get_local_task_id(res.t[0]); const t_in1 = @get_local_task_id(res.t[1]); const t_in2 = @get_local_task_id(res.t[2]);
+task in0() void { one(); }
+task in1() void { one(); }
+task in2() void { one(); }
+fn arm(comptime k: u16, comptime t: local_task_id) void {
+  if (c.has[k]) {
+    @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3} -> got[3 * @as(i16, k) + i] }), @get_dsd(fabin_dsd, .{ .extent = 3, .input_queue = @get_input_queue(res.iq[k]) }),
+           .{ .async = true, .ut_id = @get_ut_id(res.ut[k]), .activate = t });
+  }
+}
+fn round() void {                                    // the receives of a position
+  missing = INPUTS;
+  rrd.start(&a);
+  arm(0, t_in0); arm(1, t_in1); arm(2, t_in2);
+}
+task sent() void { round(); }
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) { armed = true; tsc.enable_tsc(); round(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @comptime_assert(NT <= 256);
+  @bind_local_task(sums_in, @get_local_task_id(r_rd_res.done));
+  @bind_local_task(sent, t_out);
+  @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(c.out) });
+  if (c.has[0]) { @bind_local_task(in0, t_in0); @initialize_queue(@get_input_queue(res.iq[0]), .{ .color = @get_color(c.in[0]) }); }
+  if (c.has[1]) { @bind_local_task(in1, t_in1); @initialize_queue(@get_input_queue(res.iq[1]), .{ .color = @get_color(c.in[1]) }); }
+  if (c.has[2]) { @bind_local_task(in2, t_in2); @initialize_queue(@get_input_queue(res.iq[2]), .{ .color = @get_color(c.in[2]) }); }
+  @export_symbol(a_ptr, "z");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

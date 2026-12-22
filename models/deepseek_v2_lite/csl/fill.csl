@@ -1,0 +1,84 @@
+// fill.csl — which page and slot a position has, and what a page holds (docs/design.md section 6). No fabric, no tasks.
+//
+// Positions fill segments one after the other. Segment s is a rectangle of pages, page rows r0 .. r1 - 1 and pool columns c0 .. c1 - 1, with n slots
+// per page, breadth first: position u of the segment is on page u mod N, slot u div N, N = (r1 - r0)(c1 - c0), pages counted row by row.
+//
+// State for one position t, moved on by next() and back by back(); set(t) starts anywhere (a test at a late position); save() and load() keep one
+// position to return to. set costs a few divisions by subtraction, once per start, never per step.
+param NSEG: u16;
+param seg_r0: [NSEG]u16;
+param seg_r1: [NSEG]u16;
+param seg_c0: [NSEG]u16;
+param seg_c1: [NSEG]u16;
+param seg_n: [NSEG]u16;
+
+var row: u16 = 0;                  // this PE's page: page row and pool column
+var col: u16 = 0;
+
+var t: u32 = 0;                    // the position
+var seg: u16 = 0;                  // its segment
+var um: u16 = 0;                   // page and slot of the position within the segment
+var ud: u16 = 0;
+var active: u16 = 0;               // page rows that take part at t
+
+fn pages(s: u16) u16 { return (seg_r1[s] - seg_r0[s]) * (seg_c1[s] - seg_c0[s]); }
+
+fn reach() void {                  // the farthest page row any position up to t is on
+  active = 0;
+  var s: u16 = 0;
+  while (s <= seg) : (s += 1) { if (seg_r1[s] > active) { active = seg_r1[s]; } }
+}
+
+fn set(p: u32) void {
+  t = p;
+  var rest = p;
+  seg = 0;
+  while (true) {
+    const size = @as(u32, pages(seg)) * @as(u32, seg_n[seg]);
+    if (rest < size or seg == NSEG - 1) { break; }
+    rest -= size;
+    seg += 1;
+  }
+  const n = @as(u32, pages(seg));
+  ud = 0;
+  while (rest >= n) { rest -= n; ud += 1; }
+  um = @as(u16, rest);
+  reach();
+}
+
+fn next() void {
+  t += 1;
+  um += 1;
+  if (um == pages(seg)) {
+    um = 0; ud += 1;
+    if (ud == seg_n[seg] and seg < NSEG - 1) { ud = 0; seg += 1; reach(); }
+  }
+}
+
+fn back() void {                   // the inverse of next()
+  t -= 1;
+  if (um > 0) { um -= 1; return; }
+  if (ud == 0) { seg -= 1; ud = seg_n[seg]; reach(); }
+  ud -= 1;
+  um = pages(seg) - 1;
+}
+
+var s_t: u32 = 0;
+var s_v = @zeros([4]u16);
+fn save() void { s_t = t; s_v[0] = seg; s_v[1] = um; s_v[2] = ud; s_v[3] = active; }
+fn load() void { t = s_t; seg = s_v[0]; um = s_v[1]; ud = s_v[2]; active = s_v[3]; }
+
+// ---- this PE's page at position t (t included) ----
+fn in_seg(s: u16) bool { return row >= seg_r0[s] and row < seg_r1[s] and col >= seg_c0[s] and col < seg_c1[s]; }
+fn my_page(s: u16) u16 { return (seg_c1[s] - seg_c0[s]) * (row - seg_r0[s]) + (col - seg_c0[s]); }      // valid if the page is in the segment
+
+// filled slots; slots are used in order, so they are 0 .. filled - 1
+fn filled() u16 {
+  var n: u16 = 0;
+  var s: u16 = 0;
+  while (s < seg) : (s += 1) { if (in_seg(s)) { n += seg_n[s]; } }
+  if (in_seg(seg)) { n += ud; if (my_page(seg) <= um) { n += 1; } }
+  return n;
+}
+// does this page store position t? Its slot is then filled() - 1
+fn owns() bool { return in_seg(seg) and my_page(seg) == um; }

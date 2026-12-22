@@ -1,0 +1,158 @@
+// ocache.csl: cache PE of the old pool: slice s (16 dims) of k and v of the old positions of a page, for the region's full-attention layer (docs/pool.md, the old pool). Every byte here is context.
+//
+// Per step of that layer (one per visit):
+//   1. from the slice's head PE: [page and pass of the position, its slot | page and slot of the newest old position, or none] 2 words, long before the rest;  [4 segments] 40 words, as in the ring.
+//      The page that owns the position stores k and v. The n visible slots of a page are its first ones.
+//   2. units of one chunk (CM slots) and query head, chunks outside: scores T[m] -> f32 into the page's line towards its softmax PE, added on the way;  [g | w[m] f16] back;  acc[h] += g sum V w
+//   3. acc [3][16] into the column's tree; from its root on into the ring's last line, whose sums it is the beginning of
+// Scores go before values, as long as OUT units are under way at most: the softmax PE always has something to do, and so has this one. A page without a visible slot sends zeros into the tree and nothing else; while there
+// is no old position at all, the step ends with the storing.
+// `work` does one unit at a time, so that transfers are attended to in between. It may run once too often: then it finds nothing to do, also in the next step.
+//
+// Host symbols: w (f16 bits): keys and values (csl/oscan.csl);  ctl (u32): [page];  stats (TSC, last step): 0 packet in, 1 last scores made, 2 last weights in, 3 sums made, 4 gone.
+param memcpy_params;
+param LOOP: bool;
+param SP: u16;                       // slots of a pass, a multiple of CM
+param PASSES: u16;
+param CM: u16;
+param c;                             // colors .q .si .so .w;  .first: no scores come in
+param tree;                          // the column's tree: cfg of csl/lib/reduce.csl (its root sends on, into the ring)
+param res;                           // .iq_q .iq_s .iq_w .oq_s .ut_q .ut_s .ut_w .t_head .t_in .t_s .t_w .t_work
+param tree_res;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const k = @import_module("oscan.csl", .{ .SO = SP * PASSES, .CM = CM });
+const up = @import_module("lib/reduce.csl", .{ .cfg = tree, .res = tree_res, .free = nothing });
+fn nothing() void {}
+
+const OUT: u16 = 3;
+const WH: u16 = 1 + CM / 2;
+var ctl = @zeros([1]u32);
+var stats = @zeros([if (LOOP) 1 else 5]u32);
+var w_ptr: [*]u16 = &k.kv; var ctl_ptr: [*]u32 = &ctl; var stats_ptr: [*]u32 = &stats;
+var t_words = @zeros([if (LOOP) 1 else 2]u32);
+fn stamp(comptime i: u16) void { if (!LOOP) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[i] = t_words[0]; } }
+
+var head = @zeros([2]u32);
+var tb: [2 * CM]f32 align(8) = @zeros([2 * CM]f32);  // scores of two units: one leaves while the next one is made
+var tm = @zeros([2]u16);                             // their lengths
+var wts = @zeros([OUT * WH]u32);
+var base: u16 = 0; var n: u16 = 0;                   // the pass's first slot; visible slots
+var slot: u16 = 0; var own: bool = false;
+var some: bool = false;                              // there are old positions
+var U: u16 = 0; var last: u16 = 0; var rest: u16 = 0;                          // units; first slot and length of the last chunk
+// scores made, weights that come in, values: next unit's chunk (first slot) and head, how many there have been, where in the buffers (counted on by hand: a PE has no multiplication of integers)
+var sj: u16 = 0; var sh: u16 = 0; var sn: u16 = 0; var sb: u16 = 0; var sg: u16 = 0; var s_busy: bool = false;          // (sg: scores gone)
+var wj: u16 = 0; var wh: u16 = 0; var wn: u16 = 0; var wb: u16 = 0; var w_busy: bool = false;
+var vj: u16 = 0; var vh: u16 = 0; var vn: u16 = 0; var vb: u16 = 0;
+
+const t_head = @get_local_task_id(res.t_head); const t_in = @get_local_task_id(res.t_in); const t_s = @get_local_task_id(res.t_s); const t_w = @get_local_task_id(res.t_w); const t_work = @get_local_task_id(res.t_work);
+fn words(p: [*]u32, m: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = m }); }
+fn len(j: u16) u16 { return if (j == last) rest else CM; }
+
+task head_in() void {
+  @mov32(words(@ptrcast([*]u32, &k.pkt), 40), @get_dsd(fabin_dsd, .{ .extent = 40, .input_queue = @get_input_queue(res.iq_q) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_q), .activate = t_in });
+  const w = @ptrcast([*]u16, &head);
+  const mine = @as(u16, ctl[0]);
+  var ps = w[0] >> 12;
+  base = 0;
+  while (ps > 0) : (ps -= 1) { base += SP; }
+  own = (w[0] & 0xFFF) == mine;
+  slot = base + w[1];
+  some = w[2] != 0xFFFF;
+  if (some) { n = w[3]; if (mine <= w[2]) { n += 1; } }
+  if (n > 0) {
+    last = (n - 1) & ~(CM - 1);
+    rest = n - last;
+    var j: u16 = 0;
+    while (j <= last) : (j += CM) { U += 3; }
+  }
+}
+task packet_in() void {
+  stamp(0);
+  if (own) { k.store(slot); }
+  if (!some) { end(); return; }
+  if (n == 0) { up.start_n(&k.acc, 48); return; }
+  receive();
+  piece();
+}
+task work() void { piece(); }
+noinline fn piece() void {
+  if (sn < U and sn < sg + 2 and sn < vn + OUT) {
+    const m = len(sj);
+    k.scores(sh, base + sj, m, @ptrcast([*]f32, &tb[sb]));
+    if (sb == 0) { tm[0] = m; sb = CM; } else { tm[1] = m; sb = 0; }
+    sn += 1; sh += 1;
+    if (sh == 3) { sh = 0; sj += CM; }
+    if (sn == U) { stamp(1); }
+    if (!s_busy) { send(); }
+  } else if (vn < wn) {
+    k.values(vh, base + vj, len(vj), @ptrcast([*]u32, &wts[vb]));
+    vb += WH; if (vb == OUT * WH) { vb = 0; }
+    vn += 1; vh += 1;
+    if (vh == 3) { vh = 0; vj += CM; }
+    if (vn == U) { stamp(3); up.start_n(&k.acc, 48); return; }
+    if (!w_busy) { receive(); }
+  } else { return; }
+  @activate(t_work);
+}
+noinline fn send() void {                            // the scores made first
+  s_busy = true;
+  const i = sg & 1;
+  const d = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &tb[i * CM]), .extent = tm[i] });
+  const o = @set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = CM, .output_queue = @get_output_queue(res.oq_s) }), tm[i]);
+  const a = .{ .async = true, .ut_id = @get_ut_id(res.ut_s), .activate = t_s };
+  if (c.first) { @fmovs(o, d, a); } else { @fadds(o, d, @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = CM, .input_queue = @get_input_queue(res.iq_s) }), tm[i]), a); }
+}
+task scores_gone() void { s_busy = false; sg += 1; if (sg < sn) { send(); } piece(); }
+noinline fn receive() void {                         // weights, one unit at a time, into a buffer that is free
+  if (wn == U or wn == vn + OUT) { return; }
+  w_busy = true;
+  const m = 1 + ((len(wj) + 1) >> 1);
+  @mov32(words(@ptrcast([*]u32, &wts[wb]), m), @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = WH, .input_queue = @get_input_queue(res.iq_w) }), m), .{ .async = true, .ut_id = @get_ut_id(res.ut_w), .activate = t_w });
+}
+task weights_in() void {
+  stamp(2);
+  w_busy = false;
+  wb += WH; if (wb == OUT * WH) { wb = 0; }
+  wn += 1; wh += 1;
+  if (wh == 3) { wh = 0; wj += CM; }
+  receive();
+  piece();
+}
+
+task sums_gone() void { end(); }
+fn end() void {
+  stamp(4);
+  start();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+fn start() void {
+  n = 0; U = 0; sj = 0; sh = 0; sn = 0; sb = 0; sg = 0; wj = 0; wh = 0; wn = 0; wb = 0; vj = 0; vh = 0; vn = 0; vb = 0;
+  @mov32(words(&head, 2), @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(res.iq_q) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_q), .activate = t_head });
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = &k.acc, .extent = 48 }), 0.0);
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!LOOP) { tsc.enable_tsc(); }
+  if (!armed) { armed = true; start(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(head_in, t_head); @bind_local_task(packet_in, t_in); @bind_local_task(scores_gone, t_s); @bind_local_task(weights_in, t_w); @bind_local_task(work, t_work);
+  @bind_local_task(sums_gone, @get_local_task_id(tree_res.done));
+  @initialize_queue(@get_input_queue(res.iq_q), .{ .color = @get_color(c.q) });
+  @initialize_queue(@get_input_queue(res.iq_w), .{ .color = @get_color(c.w) });
+  if (!c.first) { @initialize_queue(@get_input_queue(res.iq_s), .{ .color = @get_color(c.si) }); }
+  @initialize_queue(@get_output_queue(res.oq_s), .{ .color = @get_color(c.so) });
+  @export_symbol(w_ptr, "w");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

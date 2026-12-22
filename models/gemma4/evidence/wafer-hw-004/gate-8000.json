@@ -1,0 +1,26 @@
+{
+ "total": {
+  "golden": {
+   "equal": 165,
+   "near_ties": 1,
+   "failures": 0
+  }
+ },
+ "texts": [
+  {
+   "text": "long_8000",
+   "prompt": 8000,
+   "tokens": 166,
+   "golden": {
+    "equal": 165,
+    "near_ties": 1,
+    "failures": 0,
+    "near_gaps": [
+     0.271
+    ],
+    "failed": [],
+    "seconds": 29
+   }
+  }
+ ]
+}

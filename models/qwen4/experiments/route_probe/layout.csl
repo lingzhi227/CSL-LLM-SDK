@@ -1,0 +1,16 @@
+// tools: the route probe (pe.csl). Row 0: color c has no route in the layout; row 1: a wrong one (east to west); f_init
+//   sets the right ones in both.
+param W: u16 = 8; param M: u16 = 16;
+const c: color = @get_color(5);
+const memcpy = @import_module("<memcpy/get_params>", .{ .width = W, .height = 2 });
+layout {
+  @set_rectangle(W, 2);
+  for (@range(u16, W)) |x| {
+    for (@range(u16, 2)) |y| {
+      @set_tile_code(x, y, "pe.csl", .{ .memcpy_params = memcpy.get_params(x), .c = c, .W = W, .M = M });
+    }
+    @set_color_config(x, 1, c, .{ .routes = .{ .rx = .{EAST}, .tx = .{WEST} } });
+  }
+  @export_name("got", [*]u32, true); @export_name("cfg", [*]u32, true);
+  @export_name("f_init", fn()void); @export_name("f_run", fn()void);
+}

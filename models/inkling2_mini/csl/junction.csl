@@ -1,0 +1,41 @@
+// junction.csl: one PE per PE of the stream line, before the first region of the loop: new positions and those that come round, in an order that needs no arbiter (docs/design.md section 3).
+//
+// Positions come in waves; the tag of every bundle says how many the wave has (bits 22 - 25, n - 1). The junction passes on n bundles from outside, then n from the loop's end (pass 1), again n (pass 2), then the next
+// wave. It reads the tag and lets the other 96 words of a bundle run through from queue to queue, so the first part of a bundle does not wait for the second one (csl/handoff.csl).
+param memcpy_params;
+param c_new: u16; param c_back: u16; param c_out: u16;
+param res;                           // .iq_new .iq_back .oq .ut_in .ut_out .t_in .t_out
+param PASSES: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+var tag = @zeros([1]u32);
+var taken: u16 = 0;                                  // bundles of the wave's present pass
+var pass: u16 = 0; var n: u16 = 0;
+const t_in = @get_local_task_id(res.t_in); const t_out = @get_local_task_id(res.t_out);
+const iq_new = @get_input_queue(res.iq_new); const iq_back = @get_input_queue(res.iq_back); const oq = @get_output_queue(res.oq);
+const one = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> tag[i] });
+fn take() void {
+  if (pass == 0) { @mov32(one, @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = iq_new }), .{ .async = true, .ut_id = @get_ut_id(res.ut_in), .activate = t_in }); }
+  else { @mov32(one, @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = iq_back }), .{ .async = true, .ut_id = @get_ut_id(res.ut_in), .activate = t_in }); }
+}
+task tag_in() void {
+  if (pass == 0 and taken == 0) { n = (@as(u16, tag[0] >> 22) & 15) + 1; }
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = oq }), one);          // (one word into an empty queue)
+  const out = @get_dsd(fabout_dsd, .{ .extent = 96, .output_queue = oq });
+  if (pass == 0) { @mov32(out, @get_dsd(fabin_dsd, .{ .extent = 96, .input_queue = iq_new }), .{ .async = true, .ut_id = @get_ut_id(res.ut_out), .activate = t_out }); }
+  else { @mov32(out, @get_dsd(fabin_dsd, .{ .extent = 96, .input_queue = iq_back }), .{ .async = true, .ut_id = @get_ut_id(res.ut_out), .activate = t_out }); }
+}
+task passed() void {
+  taken += 1;
+  if (taken == n) { taken = 0; pass += 1; if (pass == PASSES) { pass = 0; } }
+  take();
+}
+var armed: bool = false;
+fn f_init(op: i16) void { if (!armed) { armed = true; take(); } sys_mod.unblock_cmd_stream(); }
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(tag_in, t_in); @bind_local_task(passed, t_out);
+  @initialize_queue(iq_new, .{ .color = @get_color(c_new) });
+  @initialize_queue(iq_back, .{ .color = @get_color(c_back) });
+  @initialize_queue(oq, .{ .color = @get_color(c_out) });
+  @export_symbol(f_init); @export_symbol(f_run);
+}

@@ -20,7 +20,10 @@ Warnings:
   receive      a layout route takes a color from a side whose neighbour does not send it there (a dead input:
                harmless unless the PE waits on it; colors set by memcpy, e.g. the heads' streaming H2D color 10 of
                memcpy-free regions, show here)
-  skipped      config texts the parser does not read (switches etc.), and the --exclude colors (memcpy's)
+  skipped      config texts the parser does not read, and the --exclude colors (memcpy's)
+
+A router with switch positions (.switches .posN) counts every position's rx and tx as a route it may take: a gather through
+switched routers is not a send without a receiver. Whether a position is ever reached is not checked.
 
     python3 framework/tools/route_check.py debug/b16/wafer/layout.csl --embed debug/b16/emb --exclude 10,20,21,22,23
     python3 framework/tools/route_check.py LAYOUT --walk-cache W.pkl.gz     # reuse a walk (the b16 wafer walks in ~10 min;
@@ -51,6 +54,7 @@ RX_NAME = {1: "RAMP", 2: "EAST", 3: "WEST", 4: "NORTH", 5: "SOUTH"}      # host/
 TX_BITS = ((0x100, "RAMP"), (0x200, "EAST"), (0x400, "WEST"), (0x800, "NORTH"), (0x1000, "SOUTH"))
 CONFIG = re.compile(r"\s*@get_color\((\d+)\)\s*,\s*\.\{\s*\.routes\s*=\s*\.\{\s*\.rx\s*=\s*\.\{([^}]*)\}\s*,"
                     r"\s*\.tx\s*=\s*\.\{([^}]*)\}\s*\}(.*)\}\s*$", re.S)   # re.S: a filter config spans lines
+SWITCH = re.compile(r"\.pos\d\s*=\s*\.\{([^}]*)\}")                        # .switches = .{ .pos1 = .{ .rx = NORTH }, ... }
 
 
 def walk(layout: Path) -> dict:
@@ -84,7 +88,11 @@ def check(wk: dict, rtab: list, exclude: set, examples: int = 8) -> dict:
             skipped[texts[k][:100]] += 1
             continue
         sp = lambda s: frozenset(t.strip() for t in s.split(",") if t.strip())  # noqa: E731
-        parsed[k] = (int(m.group(1)), sp(m.group(2)), sp(m.group(3)), "teardown = true" in m.group(4))
+        rx, tx = sp(m.group(2)), sp(m.group(3))
+        for pos in SWITCH.findall(m.group(4)):            # switch positions: routes the router may take at run time
+            for kind, d in re.findall(r"\.(rx|tx)\s*=\s*(\w+)", pos):
+                rx, tx = (rx | {d}, tx) if kind == "rx" else (rx, tx | {d})
+        parsed[k] = (int(m.group(1)), rx, tx, "teardown = true" in m.group(4))
     err = collections.defaultdict(list)
     warn = collections.defaultdict(list)
     orphans = wk.get("orphans", [])

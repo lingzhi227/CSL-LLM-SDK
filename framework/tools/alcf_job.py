@@ -30,10 +30,13 @@ directory and any --include paths from the working tree are copied to a fresh re
      order (--priority 0 first .. 3 last; FIFO within a priority; waits up to --lock-wait s),
   3. refuses to start if that many execute jobs of this account are already active (compile jobs of
      other runs may be),
-  4. runs the test with --mode hw --artifact <artifact>; a watchdog stops the
-     client (SIGTERM, the SDK then releases the system) if run.log stops growing,
-     not counting time the job waits QUEUED for a system (submit as soon as a run
-     is defined; the cluster queue orders us fairly with other users).
+  4. runs the test with --mode hw --artifact <artifact> through framework/tools/run_guard.py, which stops the
+     client (SIGTERM, the SDK then releases the system) if the program load takes longer than --load-limit, if
+     run.log does not grow for --watchdog s after it, or if the run holds a system longer than --deadline. The time
+     in the cluster queue does not count (submit as soon as a run is defined; the queue orders us fairly with other
+     users), and other jobs of the account make no difference.
+Before anything starts, the test's arguments that name a path are looked up on the node: a missing input stops the
+submit at once instead of after the queue and the load.
 SdkRuntime/SdkCompiler context managers release every cluster job they create.
 Runs on your own machine. Every remote command goes through a session helper (CSL_ALCF_SESSION):
 `sh HELPER host CMD` runs CMD on the user node cer-usn-01 (`host2`: cer-usn-02) over an SSH connection that
@@ -69,7 +72,7 @@ status/fetch find the run again (runs/.sim-nodes.json) and take the same --node.
 
 Configuration (environment variables):
   CSL_ALCF_SESSION   the session helper [~/bin/alcf-session.sh]
-  CSL_ALCF_PROJECT   required: a directory of yours on ALCF's file system, e.g. /projects/<your-project>/csl-llm-sdk.
+  CSL_ALCF_PROJECT   required (except for simulations on nodes of your own): a directory of yours on ALCF's file system, e.g. /projects/<your-project>/csl-llm-sdk.
                         Runs go to runs/ under it, the hardware slots' lock files to
                         hardware/
   CSL_ARTIFACT_CACHE the artifact cache (<compile key>.json -> a compiled artifact)
@@ -78,7 +81,8 @@ Configuration (environment variables):
                         client environment on the user node
   CSL_CS3_SLOTS      CS-3 systems this account may hold at once [4, the cluster's systems]
   CSL_SIM_NODES      a JSON file of extra simulation nodes, {name: {"ssh": HOST, "root": RUN_DIR,
-                        "sdk": SDK_DIR}}, SDK_DIR holding cslc and cs_python of SDK 2.10.1 [none]
+                        "sdk": SDK_DIR}}, SDK_DIR holding cslc and cs_python of SDK 2.10.1; HOST "local":
+                        this machine. Simulations there need no other variable [none]
   CSL_PACK_VIA       LOCAL_PREFIX=HOST:REMOTE_PREFIX: pack a tree under LOCAL_PREFIX on HOST (over ssh, at
                         REMOTE_PREFIX) instead of here (see `packed`) [none]
 """
@@ -182,8 +186,9 @@ _COMMENT = re.compile(r'//[^\n]*')
 
 
 def _refs(text, call):
-    # string literals of the first argument of every `call(` ... (an `if (c) "a" else "b"` gives both); None if one
-    # is not a literal (a computed path)
+    # string literals of the first argument of every `call(` ... (an `if (c) "a" else "b"` gives both; a name stands for the
+    # file's string constant of that name, `const F = "lib/x.csl";`); None if a path is neither (a computed path)
+    consts = dict(re.findall(r'const\s+(\w+)\s*(?::\s*\w+\s*)?=\s*"([^"\n]*\.csl)"', text))
     out, i = [], 0
     while True:
         i = text.find(call + "(", i)
@@ -202,7 +207,7 @@ def _refs(text, call):
         else:
             head = arg.split(",")[0] if not arg.lstrip().startswith("if") else arg.split(" else ")[0] + " else " \
                 + arg.split(" else ")[1].split(",")[0]
-            lits = _STR.findall(head)
+            lits = _STR.findall(head) or [consts[n] for n in re.findall(r"\b\w+\b", head) if n in consts]
             if not lits:
                 return None
             out += lits
@@ -210,14 +215,15 @@ def _refs(text, call):
 
 
 def closure(root, layout):
-    # the .csl files (relative to root) the layout reaches, or None if a reference cannot be resolved
+    # the .csl files (relative to root) the layout reaches, or None if a reference cannot be resolved. A path is looked up beside
+    # the file that names it, else in the directory of the tile program it belongs to (where cslc resolves a module's imports)
     root = os.path.realpath(root)
-    todo, seen = [os.path.normpath(layout)], set()
+    todo, seen = [(os.path.normpath(layout), None)], set()
     while todo:
-        f = todo.pop()
-        if f in seen:
+        f, prog = todo.pop()
+        if (f, prog) in seen:
             continue
-        seen.add(f)
+        seen.add((f, prog))
         text = _COMMENT.sub("", Path(root, f).read_text())
         for call in ("@import_module", "@set_tile_code"):
             refs = _refs(text, call)
@@ -227,10 +233,12 @@ def closure(root, layout):
                 if r.startswith("<"):                    # an SDK module (the SDK is in the key)
                     continue
                 g = os.path.normpath(os.path.join(os.path.dirname(f), r))
+                if prog and not os.path.isfile(os.path.join(root, g)):
+                    g = os.path.normpath(os.path.join(prog, r))
                 if g.startswith("..") or not os.path.isfile(os.path.join(root, g)):
                     return None
-                todo.append(g)
-    return sorted(seen)
+                todo.append((g, os.path.dirname(g) if call == "@set_tile_code" else prog))
+    return sorted({f for f, _ in seen})
 
 
 def key(root, layout, flags):
@@ -317,38 +325,46 @@ else
 fi
 """
 
+# The part of a job that needs a system: take a slot, run the test through framework/tools/run_guard.py (queue, load and silence limits).
 JOB_SH = '''#!/bin/sh
 set -u
 cd "$(dirname "$0")"
-touch .started
-{build}{acquire}if [ "$({own_exec})" -ge {slots} ]; then echo "FAIL {slots} own execute jobs already active"; exit 76; fi
+{first}{acquire}if [ "$({own_exec})" -ge {slots} ]; then echo "FAIL {slots} own execute jobs already active"; exit 76; fi
 ART=$({py} -c 'import json;print(json.load(open("artifact.json"))["artifact"])')
 echo "run start $(date -u +%FT%TZ)"
-{py} {test} --mode hw --artifact "$ART" > run.log 2>&1 &
-PID=$!
-# watchdog: the test logs progress lines; stop our own client (SIGTERM; the SDK then
-# releases the system) if run.log stalls for {watchdog} s or the run exceeds {deadline} s.
-# Time our job spends QUEUED for a system counts for neither: waiting in the cluster
-# queue behind other users is expected, not a hang.
-START=$(date +%s); LAST=$START; QUEUED=0
-while kill -0 $PID 2>/dev/null; do
-  sleep 15
-  NOW=$(date +%s)
-  if csctl get jobs --my-jobs 2>/dev/null | grep -q QUEUED; then
-    QUEUED=$(( QUEUED + NOW - LAST )); touch run.log
-  fi
-  LAST=$NOW
-  AGE=$(( NOW - $(stat -c %Y run.log) ))
-  RUN=$(( NOW - START - QUEUED ))
-  if [ "$AGE" -gt {watchdog} ] || [ "$RUN" -gt {deadline} ]; then
-    echo "WATCHDOG stall $AGE s / running $RUN s (queued $QUEUED s), stopping the client $(date -u +%FT%TZ)"; kill -TERM $PID; sleep 30
-  fi
-done
-echo "queued for a system: $QUEUED s"
-wait $PID || {{ echo "FAIL run"; tail -40 run.log; exit 1; }}
+{py} run_guard.py --silence {watchdog} --load {load} --deadline {deadline} -- {py} {test} --mode hw --artifact "$ART" || {{ echo "FAIL run"; tail -40 run.log; exit 1; }}
 echo "DONE $(date -u +%FT%TZ)"
 tail -30 run.log
 '''
+GUARD = Path(__file__).resolve().parent / "run_guard.py"
+
+
+def job_script(a, first):
+    """job.sh / rerun.sh: `first` (the build, or nothing), then the run with the limits of the command line."""
+    return JOB_SH.format(first=first, py=PY, own_exec=OWN_EXEC, slots=SLOTS, acquire=acquire_sh(a.priority, a.name, a.lock_wait), test=a.test or "",
+                         watchdog=a.watchdog, load=a.load_limit, deadline=a.deadline)
+
+
+def limits_of(script):
+    """(test, silence, load, deadline) of a job.sh or rerun.sh, also of those written before run_guard.py (load: None)."""
+    run = next(x for x in script.splitlines() if "--mode hw --artifact" in x)
+    m = re.search(r"run_guard\.py --silence (\d+) --load (\d+) --deadline (\d+) -- \S+ (.*) --mode hw --artifact", run)
+    if m:
+        return m[4], int(m[1]), int(m[2]), int(m[3])
+    return (re.match(r"\S+ (.*) --mode hw --artifact", run)[1], int(re.search(r'"\$AGE" -gt (\d+)', script)[1]), None,
+            int(re.search(r'"\$RUN" -gt (\d+)', script)[1]))
+
+
+def check_inputs(a, dest, remove=False):
+    """Stop now if an input of the test does not exist on the node, instead of after the queue and the load. remove: the directory was made by this submit."""
+    cmd = f"{PY} run_guard.py --check {shlex.quote(a.test)}" + "".join(f" --creates {shlex.quote(c)}" for c in a.creates)
+    r = subprocess.run(SESSION + [f"cd {shlex.quote(dest)} && {cmd}"], capture_output=True, timeout=120)
+    if r.returncode == 3:
+        if remove:
+            remote(f"rm -r {shlex.quote(dest)}")
+        raise SystemExit(f"{a.name}: not started\n{r.stderr.decode().strip()[-1500:]}\n(a path that the test itself writes: --creates PATH)")
+    if r.returncode:
+        raise SystemExit(f"{a.name}: not started, the look for its inputs failed ({r.returncode}): {r.stderr.decode().strip()[-1500:]}")
 
 
 # own execute jobs (a system held by this account); compile jobs hold no system
@@ -366,6 +382,21 @@ def _skip(rel):
     return (rel.name.startswith("._") or any(q.startswith("out") for q in rel.parts) or "__pycache__" in rel.parts
             or "build" in rel.parts or rel.suffix == ".npz" or rel.parts[0].startswith("wio_flows_tmpdir")
             or rel.name in ("sim.log", "sim_stats.json"))
+
+
+def tar_of(files):
+    """A tar of {name: text}."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as t:
+        add_texts(t, files)
+    return buf.getvalue()
+
+
+def add_texts(t, files):
+    for name, text in files.items():
+        data = text.encode()
+        info = tarfile.TarInfo(name); info.size = len(data); info.mode = 0o755
+        t.addfile(info, io.BytesIO(data))
 
 
 def pack_tree(extra, worktree_paths=()):
@@ -398,10 +429,7 @@ def pack_tree(extra, worktree_paths=()):
                     continue
                 info = tarfile.TarInfo(str(rel)); info.size = len(data)
                 t.addfile(info, io.BytesIO(data)); names.add(str(rel))
-        for name, text in extra.items():
-            data = text.encode()
-            info = tarfile.TarInfo(name); info.size = len(data); info.mode = 0o755
-            t.addfile(info, io.BytesIO(data))
+        add_texts(t, extra)
     return buf.getvalue()
 
 
@@ -440,12 +468,11 @@ def submit(a):
                             name=shlex.quote(a.name), noreuse=int(a.no_reuse), reuse_only=int(a.reuse_only))
     if a.compile_only:
         build += 'echo "DONE compile only $(date -u +%FT%TZ)"; exit 0\n'
-    job = JOB_SH.format(build=build, lock=LOCK, py=PY, own_exec=OWN_EXEC, slots=SLOTS,
-                        acquire=acquire_sh(a.priority, a.name, a.lock_wait), test=a.test or "",
-                        watchdog=a.watchdog, deadline=a.deadline)
     remote(f"mkdir -p {REMOTE} && mkdir {shlex.quote(dest)} && tar -xf - -C {shlex.quote(dest)}",
-           packed({"compile_job.py": COMPILE_PY, "compile_key.py": KEY_PY, "job.sh": job},
+           packed({"compile_job.py": COMPILE_PY, "compile_key.py": KEY_PY, "run_guard.py": GUARD.read_text(), "job.sh": job_script(a, "touch .started\n" + build)},
                   [str(Path(a.layout).parent)] + list(a.include)), timeout=300)
+    if a.test and not a.compile_only:
+        check_inputs(a, dest, remove=True)
     remote(f"cd {shlex.quote(dest)} && setsid -f sh job.sh > job.out 2>&1 < /dev/null")
     print(remote(f"sleep 3; cat {dest}/job.out"))
 
@@ -457,46 +484,12 @@ def register(a):
                  REGISTER_PY.encode()).strip())
 
 
-RERUN_SH = '''#!/bin/sh
-set -u
-cd "$(dirname "$0")"
-echo "rerun"
-{acquire}if [ "$({own_exec})" -ge {slots} ]; then echo "FAIL {slots} own execute jobs already active"; exit 76; fi
-ART=$({py} -c 'import json;print(json.load(open("artifact.json"))["artifact"])')
-echo "run start $(date -u +%FT%TZ)"
-{py} {test} --mode hw --artifact "$ART" > run.log 2>&1 &
-PID=$!
-# watchdog: the test logs progress lines; stop our own client (SIGTERM; the SDK then
-# releases the system) if run.log stalls for {watchdog} s or the run exceeds {deadline} s.
-# Time our job spends QUEUED for a system counts for neither: waiting in the cluster
-# queue behind other users is expected, not a hang.
-START=$(date +%s); LAST=$START; QUEUED=0
-while kill -0 $PID 2>/dev/null; do
-  sleep 15
-  NOW=$(date +%s)
-  if csctl get jobs --my-jobs 2>/dev/null | grep -q QUEUED; then
-    QUEUED=$(( QUEUED + NOW - LAST )); touch run.log
-  fi
-  LAST=$NOW
-  AGE=$(( NOW - $(stat -c %Y run.log) ))
-  RUN=$(( NOW - START - QUEUED ))
-  if [ "$AGE" -gt {watchdog} ] || [ "$RUN" -gt {deadline} ]; then
-    echo "WATCHDOG stall $AGE s / running $RUN s (queued $QUEUED s), stopping the client $(date -u +%FT%TZ)"; kill -TERM $PID; sleep 30
-  fi
-done
-echo "queued for a system: $QUEUED s"
-wait $PID || {{ echo "FAIL run"; tail -40 run.log; exit 1; }}
-echo "DONE $(date -u +%FT%TZ)"
-tail -30 run.log
-'''
-
-
 def rerun(a):
     """Run the test again on the already compiled artifact (e.g. after a transient cluster error)."""
     dest = f"{REMOTE}/{a.name}"
-    script = RERUN_SH.format(lock=LOCK, py=PY, test=a.test, watchdog=a.watchdog, deadline=a.deadline, own_exec=OWN_EXEC, slots=SLOTS,
-                             acquire=acquire_sh(a.priority, a.name, a.lock_wait))
-    remote(f"cat > {dest}/rerun.sh && cd {dest} && setsid -f sh rerun.sh > job.out 2>&1 < /dev/null", script.encode())
+    remote(f"tar -xf - -C {shlex.quote(dest)}", tar_of({"run_guard.py": GUARD.read_text(), "rerun.sh": job_script(a, 'echo "rerun"\n')}))
+    check_inputs(a, dest)
+    remote(f"cd {dest} && setsid -f sh rerun.sh > job.out 2>&1 < /dev/null")
     print(remote(f"sleep 3; cat {dest}/job.out"))
 
 
@@ -505,10 +498,10 @@ SIM = "/software/cerebras/cs_sdk-2.10"
 NODES = {
     "alcf": dict(session=SESSION, root=REMOTE, sdk=SIM),          # cer-usn-01, shared user node: <= 8 threads
     "alcf2": dict(session=SESSION[:-1] + ["host2"], root=REMOTE, sdk=SIM),   # cer-usn-02: same SDK, same /projects
-}
-if os.environ.get("CSL_SIM_NODES"):           # machines of your own with SDK 2.10.1, reached over ssh
+} if PROJECT else {}
+if os.environ.get("CSL_SIM_NODES"):           # machines of your own with SDK 2.10.1, reached over ssh ("local": this one)
     for _name, _node in json.loads(Path(os.environ["CSL_SIM_NODES"]).read_text()).items():
-        NODES[_name] = dict(session=["ssh", "-o", "BatchMode=yes", _node["ssh"]], root=_node["root"], sdk=_node["sdk"])
+        NODES[_name] = dict(session=["sh", "-c"] if _node["ssh"] == "local" else ["ssh", "-o", "BatchMode=yes", _node["ssh"]], root=_node["root"], sdk=_node["sdk"])
 SHARED_PENALTY = {"alcf": 1.5, "alcf2": 1.5}     # the ALCF user node is shared with other researchers
 REGISTRY = ROOT / "runs" / ".sim-nodes.json"   # sim run name -> node
 
@@ -665,6 +658,9 @@ def wait(a):
     import time
     reg = json.loads(REGISTRY.read_text()) if REGISTRY.exists() else {}
     where = {n: (a.node or reg.get(n, "alcf")) for n in a.names}
+    unknown = [n for n, node in where.items() if node not in NODES]
+    if unknown:
+        raise SystemExit(f"unknown runs (not started from here): {unknown}; name their --node")
     hw = {n: a.node is None and n not in reg for n in a.names}          # CS-3 runs: not sent by `sim`
     t_end = time.monotonic() + a.timeout
     while True:
@@ -701,24 +697,20 @@ def requeue(a):
     and queue it again as a rerun under the current script: same artifact, test, watchdog, deadline and
     priority (read from its scripts and job.out)."""
     dest = f"{REMOTE}/{a.name}"
-    info = remote(f"""cd {dest} && tail -1 job.out; test -s artifact.json && echo ARTIFACT_OK
-S=rerun.sh; [ -f rerun.sh ] || S=job.sh
-grep -- '--mode hw --artifact' $S | head -1
-grep -o '"$AGE" -gt [0-9]*' $S | head -1; grep -o '"$RUN" -gt [0-9]*' $S | head -1
-for p in $(ps -u $(id -un) -o pid=); do [ "$(readlink /proc/$p/cwd 2>/dev/null)" = "{dest}" ] && echo PID $p; done; true""")
+    info, _, script = remote(f"""cd {dest} && tail -1 job.out; test -s artifact.json && echo ARTIFACT_OK
+for p in $(ps -u $(id -un) -o pid=); do [ "$(readlink /proc/$p/cwd 2>/dev/null)" = "{dest}" ] && echo PID $p; done
+S=rerun.sh; [ -f rerun.sh ] || S=job.sh; echo @@SCRIPT; cat $S""").partition("@@SCRIPT\n")
     lines = info.splitlines()
     waiting = lines and ("waiting for lock" in lines[0] or ("waiting for a CS-3 slot" in lines[0] and f"{SLOTS} slots" not in lines[0]))
     if not waiting or "ARTIFACT_OK" not in info:
         raise SystemExit(f"{a.name}: not waiting for the lock with a compiled artifact:\n{info}")
     m = re.search(r"priority (\d+)", lines[0])
-    prio = int(m.group(1)) if m else a.priority
-    run = next(l for l in lines if "--mode hw --artifact" in l)
-    test = run.split(" ", 1)[1].split(" --mode hw --artifact")[0]
-    nums = [int(l.split()[-1]) for l in lines if l.startswith('"$AGE"') or l.startswith('"$RUN"')]
+    a.priority = int(m.group(1)) if m else a.priority
+    a.test, a.watchdog, load, a.deadline = limits_of(script)
+    a.load_limit, a.creates = load or a.load_limit, []
     pids = [l.split()[1] for l in lines if l.startswith("PID ")]
     remote(f"kill {' '.join(pids)} 2>/dev/null; sleep 1; echo 'requeued under the current job script' >> {dest}/job.out")
-    a.test, a.watchdog, a.deadline, a.priority = test, nums[0], nums[1], prio
-    print(f"{a.name}: priority {prio}, watchdog {nums[0]}, deadline {nums[1]}; test: {test}")
+    print(f"{a.name}: priority {a.priority}, watchdog {a.watchdog}, deadline {a.deadline}; test: {a.test}")
     rerun(a)
 
 def status(a):
@@ -745,7 +737,7 @@ def fetch(a):
 
 def require_site(cmd):
     """The site settings a command needs, with an error that names the variable to set."""
-    if cmd == "pack":
+    if cmd == "pack" or (not PROJECT and NODES and cmd in ("sim", "wait", "status", "fetch")):
         return
     if not PROJECT:
         raise SystemExit("set CSL_ALCF_PROJECT to a directory of yours on ALCF's file system, e.g. "
@@ -754,6 +746,14 @@ def require_site(cmd):
     if cmd in ("submit", "rerun", "register", "requeue") and not PY:
         raise SystemExit("set CSL_ALCF_PYTHON to the python of your Cerebras SDK 2.10 client environment on the "
                          "ALCF user node (docs/running-on-alcf.md, section 1)")
+
+
+def run_limits(p):
+    """The options of a run on a CS-3 (framework/tools/run_guard.py)."""
+    p.add_argument("--watchdog", type=int, default=420, help="stop the client after this many seconds without a log line, once the program is loaded")
+    p.add_argument("--load-limit", type=int, default=2700, help="stop the client if the program load takes longer (it prints nothing; about a minute per thousand PE programs)")
+    p.add_argument("--deadline", type=int, default=1200, help="stop the client after this many seconds on a system, load included")
+    p.add_argument("--creates", action="append", default=[], metavar="PATH", help="an argument of the test that the test itself writes (inputs that do not exist stop the submit)")
 
 
 def main():
@@ -771,11 +771,9 @@ def main():
     s.add_argument("--no-reuse", action="store_true", help="compile even if a cached artifact matches (and replace the cache entry)")
     s.add_argument("--include", action="append", default=[],
                    help="extra working-tree path to ship (the layout's directory always is); the rest comes from HEAD")
-    s.add_argument("--watchdog", type=int, default=420, help="stop the client after this many seconds without a log line")
-    s.add_argument("--deadline", type=int, default=1200, help="stop the client after this many seconds in total")
+    run_limits(s)
     r = sub.add_parser("rerun"); r.add_argument("name"); r.add_argument("--test", required=True)
-    r.add_argument("--watchdog", type=int, default=420)
-    r.add_argument("--deadline", type=int, default=1200)
+    run_limits(r)
     r.add_argument("--lock-wait", type=int, default=3600)
     r.add_argument("--priority", type=int, choices=sorted(PRIORITIES), default=2, help="0 first .. 3 last: the order for the CS-3 slots (2 and 3 never take the last free one) and the nice level of simulations")
     m = sub.add_parser("sim", help="simulator / SDK run on a worker node (no CS-3)"); m.add_argument("name")
@@ -788,6 +786,7 @@ def main():
     q = sub.add_parser("requeue", help="re-queue a run waiting under an older job script"); q.add_argument("name")
     q.add_argument("--priority", type=int, choices=sorted(PRIORITIES), default=2, help="if its job.out does not say")
     q.add_argument("--lock-wait", type=int, default=3600)
+    q.add_argument("--load-limit", type=int, default=2700, help="if its script has none")
     for c in ("status", "fetch"):
         q = sub.add_parser(c); q.add_argument("name")
         q.add_argument("--node", choices=sorted(NODES), default=None, help="where the run lives (default: where sim sent it, else alcf)")

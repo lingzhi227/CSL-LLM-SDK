@@ -1,0 +1,95 @@
+{
+ "what": "decoding with everything on the GPU, vLLM",
+ "vllm": "0.19.0",
+ "torch": "2.10.0+cu129",
+ "host": "node-1",
+ "job": "62595403",
+ "gpu": "NVIDIA A100-SXM4-80GB",
+ "gpus": 1,
+ "memory_bytes": 85093777408,
+ "model": "qwen38-27b",
+ "start_s": 288.3,
+ "extra": "{}",
+ "rows": [
+  {
+   "context": 1024,
+   "batch": 1,
+   "tokens": 129,
+   "ms_per_token": 34.8358,
+   "first_to_last_s": 4.459,
+   "ttft_s": 0.2344
+  },
+  {
+   "context": 1024,
+   "batch": 4,
+   "tokens": 129,
+   "ms_per_token": 35.5714,
+   "first_to_last_s": 4.5531,
+   "ttft_s": 0.8407
+  },
+  {
+   "context": 8192,
+   "batch": 1,
+   "tokens": 129,
+   "ms_per_token": 35.1927,
+   "first_to_last_s": 4.5047,
+   "ttft_s": 1.7337
+  },
+  {
+   "context": 8192,
+   "batch": 4,
+   "tokens": 129,
+   "ms_per_token": 40.3884,
+   "first_to_last_s": 4.6929,
+   "ttft_s": 7.0178
+  },
+  {
+   "context": 32768,
+   "batch": 1,
+   "tokens": 129,
+   "ms_per_token": 36.3539,
+   "first_to_last_s": 4.6533,
+   "ttft_s": 7.9811
+  },
+  {
+   "context": 32768,
+   "batch": 4,
+   "tokens": 129,
+   "ms_per_token": 113.2072,
+   "first_to_last_s": 5.1476,
+   "ttft_s": 32.2493
+  },
+  {
+   "context": 44352,
+   "batch": 1,
+   "tokens": 129,
+   "ms_per_token": 36.8072,
+   "first_to_last_s": 4.7113,
+   "ttft_s": 11.5311
+  },
+  {
+   "context": 44352,
+   "batch": 4,
+   "tokens": 129,
+   "ms_per_token": 163.9636,
+   "first_to_last_s": 5.3523,
+   "ttft_s": 46.5113
+  },
+  {
+   "context": 130000,
+   "batch": 1,
+   "tokens": 129,
+   "ms_per_token": 40.1384,
+   "first_to_last_s": 5.1377,
+   "ttft_s": 48.3471
+  },
+  {
+   "context": 130000,
+   "batch": 4,
+   "tokens": 129,
+   "ms_per_token": 408.5803,
+   "first_to_last_s": 5.6688,
+   "ttft_s": 199.8474
+  }
+ ]
+}

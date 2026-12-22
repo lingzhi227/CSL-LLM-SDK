@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 from framework.gen.collectives import ResourceError, Route, csl_route     # noqa: E402
 from framework.gen.emit import Place                                      # noqa: E402
+from framework.gen.simulator import cslc_args                             # noqa: E402
 from models.gptoss20b.gen.region import RegionPlan                        # noqa: E402
 from models.gptoss20b.gen import region as region_mod                     # noqa: E402
 
@@ -232,8 +233,7 @@ def main():
     print(json.dumps(dict(out=a.out, width=p.width, height=p.height, longest_paths=p.hops, handoff_routes=p.n_routes,
                           positions=p.regions[0].pool.positions if p.regions[0].pool else 0)))
     if a.compile:
-        cmd = ["cslc", f"{a.out}/layout.csl", "--arch=wse3", f"--fabric-dims={p.width + 7},{p.height + 2}", "--fabric-offsets=4,1", "--memcpy",
-               f"--channels={a.channels}", "-o", f"{a.out}/out"]
+        cmd = ["cslc", f"{a.out}/layout.csl", *cslc_args(p.width, p.height, a.channels), "-o", f"{a.out}/out"]
         sys.exit(subprocess.run(cmd, cwd=ROOT).returncode)
 
 

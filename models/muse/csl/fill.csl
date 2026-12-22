@@ -1,0 +1,124 @@
+// fill.csl — which page and slot a position has, and what this PE's page does at a position (docs/design.md section 7). No fabric, no tasks. Everything is run-time data: `conf`, from the host.
+//
+// A page is (page row, rank): rank 0 is the column nearest to the middle of the group's slices, and so on outwards (gen/pool.py ranks). The host tells every PE its page.
+// Global layers: positions fill segments one after the other. Segment s: page rows r0 .. r1 - 1, ranks c0 .. c1 - 1, n slots per page, breadth first: position u of the segment is on page u mod N,
+//   slot u div N, N = (r1 - r0)(c1 - c0), pages counted row by row.
+// Window layers: a ring of P = WR WP pages (page rows 0 .. WR - 1, ranks 0 .. WP - 1) with S slots each: position t is entry t mod (P S), on page (entry mod P), slot (entry div P). The WIN newest
+//   positions are visible. The ring has OVER = P S - WIN more entries (at most P, so at most one slot of a page is hidden): that many positions can be taken back, because what they overwrote was
+//   out of sight already.
+//
+// State for one position, moved on by next(), back by back(b); set(t) starts anywhere (a few divisions by subtraction, once per start); save() and load() keep one position to return to.
+// plan() then says for both kinds of layer (index 0 window, 1 global):  n slots to work on (0 .. n - 1), `new` the slot of the position itself, `hide` a slot that must not be seen (or NONE),
+//   on: the page's row takes part,  more: so does a row farther out.
+param NSEG: u16;                                     // most segments (even)
+const NONE: u16 = 0xFFFF;
+
+// conf (u16, made by the host: ref/pool_engine.py Fill.conf): 12 numbers, then per segment in arrays of NSEG
+//   layers of a pass, mask (bit l: layer l is global), slots per page of a global layer, S, WR, WP, WIN, segments, P, P S, 0, 0 | r0 | r1 | c0 | c1 | n | pages of the segment | page rows in use when it is the last one
+const CW: u16 = 12 + 7 * NSEG;
+var conf: [CW]u16 align(4) = @zeros([CW]u16);
+fn nl() u16 { return conf[0]; }
+fn mask() u16 { return conf[1]; }
+fn sf() u16 { return conf[2]; }
+fn S() u16 { return conf[3]; }
+fn WR() u16 { return conf[4]; }
+fn WP() u16 { return conf[5]; }
+fn WIN() u16 { return conf[6]; }
+fn segs() u16 { return conf[7]; }
+fn P() u16 { return conf[8]; }
+fn RING() u16 { return conf[9]; }
+fn r0(s: u16) u16 { return conf[12 + s]; }
+fn r1(s: u16) u16 { return conf[12 + NSEG + s]; }
+fn c0(s: u16) u16 { return conf[12 + 2 * NSEG + s]; }
+fn c1(s: u16) u16 { return conf[12 + 3 * NSEG + s]; }
+fn sn(s: u16) u16 { return conf[12 + 4 * NSEG + s]; }
+fn pages(s: u16) u16 { return conf[12 + 5 * NSEG + s]; }
+fn reach(s: u16) u16 { return conf[12 + 6 * NSEG + s]; }
+
+var row: u16 = 0; var rank: u16 = 0;                 // this PE's page
+var t: u32 = 0;                                      // the position, its segment, page and slot in it, and page and slot in the ring
+var seg: u16 = 0; var um: u16 = 0; var ud: u16 = 0; var wm: u16 = 0; var wd: u16 = 0;
+
+var n = @zeros([2]u16); var new = [2]u16{ NONE, NONE }; var hide = [2]u16{ NONE, NONE }; var on = [2]bool{ false, false }; var more = [2]bool{ false, false };
+
+fn page(p: u32) void { row = @as(u16, p >> 16); rank = @as(u16, p & 0xFFFF); }
+fn set(p: u32) void {
+  t = p;
+  var rest = p;
+  seg = 0; ud = 0;
+  while (seg + 1 < segs()) : (seg += 1) {
+    var k: u16 = 0;
+    const all = rest;
+    while (k < sn(seg) and rest >= @as(u32, pages(seg))) : (k += 1) { rest -= @as(u32, pages(seg)); }
+    if (k < sn(seg)) { rest = all; break; }
+  }
+  while (rest >= @as(u32, pages(seg))) { rest -= @as(u32, pages(seg)); ud += 1; }
+  um = @as(u16, rest);
+  rest = p;
+  while (rest >= @as(u32, RING())) { rest -= @as(u32, RING()); }
+  wd = 0;
+  while (rest >= @as(u32, P())) { rest -= @as(u32, P()); wd += 1; }
+  wm = @as(u16, rest);
+}
+fn next() void {
+  t += 1;
+  um += 1;
+  if (um == pages(seg)) {
+    um = 0; ud += 1;
+    if (ud == sn(seg) and seg + 1 < segs()) { ud = 0; seg += 1; }
+  }
+  wm += 1;
+  if (wm == P()) { wm = 0; wd += 1; if (wd == S()) { wd = 0; } }
+}
+fn back(b: u16) void {                               // b times the inverse of next(), in one go except at the borders
+  if (@as(u32, b) > t) { return; }                   // a broken tag: the position will not agree with it, and that is counted
+  t -= @as(u32, b);
+  while (um < b) {                                   // (a page more than b away)
+    if (ud == 0) { seg -= 1; ud = sn(seg); }
+    ud -= 1;
+    um += pages(seg);
+  }
+  um -= b;
+  while (wm < b) { wm += P(); wd = if (wd == 0) S() - 1 else wd - 1; }
+  wm -= b;
+}
+var s_t: u32 = 0;
+var s_v = @zeros([5]u16);
+fn save() void { s_t = t; s_v[0] = seg; s_v[1] = um; s_v[2] = ud; s_v[3] = wm; s_v[4] = wd; }
+fn load() void { t = s_t; seg = s_v[0]; um = s_v[1]; ud = s_v[2]; wm = s_v[3]; wd = s_v[4]; }
+
+fn in_seg(s: u16) bool { return row >= r0(s) and row < r1(s) and rank >= c0(s) and rank < c1(s); }
+fn plan() void {
+  // global layers: slots are used in order, so they are 0 .. n - 1 and the newest is the last
+  on[1] = row < reach(seg);
+  more[1] = row + 1 < reach(seg);
+  var k: u16 = 0;
+  var own = false;
+  var s: u16 = 0;
+  while (s < seg) : (s += 1) { if (in_seg(s)) { k += sn(s); } }
+  if (in_seg(seg)) {
+    const me = (c1(seg) - c0(seg)) * (row - r0(seg)) + (rank - c0(seg));
+    k += ud;
+    if (me <= um) { k += 1; }
+    own = me == um;
+  }
+  n[1] = k;
+  new[1] = if (own) k - 1 else NONE;
+  // window layers
+  on[0] = row < WR();
+  more[0] = row + 1 < WR();
+  n[0] = 0; new[0] = NONE; hide[0] = NONE;
+  if (row < WR() and rank < WP()) {
+    const me = WP() * row + rank;
+    const f: u16 = if (t + 1 >= @as(u32, RING())) S() else wd + (if (me <= wm) @as(u16, 1) else 0);
+    n[0] = f;
+    if (me == wm) { new[0] = wd; }
+    if (t >= @as(u32, WIN())) {                        // this page's next entry after position t's, if it is one of the OVER oldest
+      const ahead = if (me > wm) me - wm else me + P() - wm;
+      if (ahead <= RING() - WIN()) {
+        const h = if (me > wm) wd else if (wd + 1 == S()) @as(u16, 0) else wd + 1;
+        if (h < f) { hide[0] = h; }
+      }
+    }
+  }
+}

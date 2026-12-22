@@ -1,0 +1,35 @@
+// rfill.csl: page and slot of a position in the ring, or in the old pool (docs/pool.md). No fabric, no tasks. Module of the band PEs that send packets there (csl/bslice.csl, csl/bsoft.csl).
+//
+// P pages of S slots: position t is on page t mod P, in slot (t div P) mod S. The word `where`, instead of the tag, goes ahead of every packet into the ring, so no PE of the ring has to divide:
+//   bits 0 - 7 the page, 8 - 15 the slot, 16 - 19 the application, 20 - 23 the layer (which table), 24: the window is full (t >= WIN), 25: the old pool takes part
+// Steps follow each other by a few positions, forward or back (several positions are in a region's loop): to(p) walks; a jump counts from 0.
+param P: u16;
+param S: u16;
+param WIN: u16;
+const RING: u32 = @as(u32, P) * @as(u32, S);          // (the old pool: WIN is not used)
+
+var t: u32 = 0;
+var page: u16 = 0;
+var slot: u16 = 0;
+
+fn fwd() void { t += 1; page += 1; if (page == P) { page = 0; slot += 1; if (slot == S) { slot = 0; } } }
+fn back() void { t -= 1; if (page > 0) { page -= 1; return; } page = P - 1; if (slot == 0) { slot = S; } slot -= 1; }
+noinline fn to(p: u32) void {
+  if (p >= t and p - t <= @as(u32, P)) { while (t < p) { fwd(); } return; }
+  if (p < t and t - p <= @as(u32, P)) { while (t > p) { back(); } return; }
+  t = p;
+  var e = p;
+  while (e >= 64 * RING) { e -= 64 * RING; }
+  while (e >= 8 * RING) { e -= 8 * RING; }
+  while (e >= RING) { e -= RING; }
+  slot = 0;
+  while (e >= @as(u32, P)) { e -= @as(u32, P); slot += 1; }
+  page = @as(u16, e);
+}
+fn where(w: [*]u16, p: u32, app: u16, layer: u16) void {
+  @comptime_assert(P <= 256 and S < 256 and @as(u32, WIN) < RING);
+  to(p);
+  w[0] = page | (slot << 8);
+  w[1] = app | (layer << 4);
+  if (p >= @as(u32, WIN)) { w[1] |= 0x100; }
+}

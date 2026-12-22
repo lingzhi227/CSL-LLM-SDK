@@ -1,0 +1,49 @@
+// oscan.csl: what a cache PE of the old pool holds and the sums it makes (docs/pool.md, the old pool). No fabric, no tasks. Module of csl/ocache.csl; tests/micro/oscan_pe.csl runs it on one PE.
+//
+// A page's slots are worked on in chunks of CM, per query head h; a chunk has m <= CM visible slots j.
+//   scores  T[j] = sum over the 16 dims i of K[i][j] q[h][i];   values  acc[h][i] += g (sum over j of V[j][i] w[j])                       one f32 rounding per add, inputs in order
+// kv (f16 bits): K, per chunk [dim 16][slot CM], so that a chunk's dims follow each other;  then V [slot][dim 16].  The passes' slots one after the other, each a multiple of CM.
+// The largest stride of a descriptor is CM (a key into its slot, the next dim of a chunk that is not full).
+param SO: u16;                       // slots, all passes together, a multiple of CM
+param CM: u16;                       // slots of a chunk, a power of two
+
+const D: u16 = 16;
+var kv: [2 * D * SO]u16 align(4) = @zeros([2 * D * SO]u16);
+var pkt: [80]f16 align(4) = @zeros([80]f16);         // [segment c][q0 4 | q1 4 | q2 4 | k 4 | v 4]
+var acc: [3 * D]f32 align(8) = @zeros([3 * D]f32);
+var part: [D]f32 align(8) = @zeros([D]f32);
+
+const g_dst = @get_dsr(dsr_dest, 2); const g_acc = @get_dsr(dsr_src0, 2); const g_col = @get_dsr(dsr_src1, 2);
+fn mac(x: f16) void { @fmachs(g_dst, g_acc, g_col, x); }
+const fixed = .{ .save_address = false }; const walk = .{ .save_address = true };
+fn f32s(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+const zero16 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> part[i] });
+
+noinline fn store(j: u16) void {                     // k and v of the packet into slot j
+  const at = (j & ~(CM - 1)) * D + (j & (CM - 1));
+  @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &kv[at]), .extent = D, .stride = @as(i16, CM) }), @get_dsd(mem4d_dsd, .{ .tensor_access = |c, m|{4, 4} -> pkt[12 + 20 * c + m] }));
+  @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &kv[D * (SO + j)]), .extent = D }), @get_dsd(mem4d_dsd, .{ .tensor_access = |c, m|{4, 4} -> pkt[16 + 20 * c + m] }));
+}
+noinline fn scores(h: u16, j0: u16, m: u16, t: [*]f32) void {                  // slots j0 .. j0 + m - 1, j0 a multiple of CM
+  const o = f32s(t, m);
+  @fmovs(o, 0.0);
+  @load_to_dsr(g_dst, o, fixed); @load_to_dsr(g_acc, o, fixed);
+  const q = @increment_dsd_offset(@get_dsd(mem4d_dsd, .{ .tensor_access = |c, i|{4, 4} -> pkt[20 * c + i] }), @as(i16, 4 * h), f16);
+  const col = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &pkt), .extent = m });
+  column = @ptrcast([*]f16, &kv[D * j0]);
+  if (m == CM) { @load_to_dsr(g_col, col, walk); @set_dsr_base_addr(g_col, column); @map(mac, q); }            // the dims follow each other
+  else { @load_to_dsr(g_col, col, fixed); @set_dsr_base_addr(g_col, column); @map(mac_step, q); }
+}
+var column: [*]f16 = &pkt;
+fn mac_step(x: f16) void { @fmachs(g_dst, g_acc, g_col, x); column = @ptrcast([*]f16, &column[CM]); @set_dsr_base_addr(g_col, column); }
+noinline fn values(h: u16, j0: u16, m: u16, w: [*]u32) void {                  // w [g f32 | w[j] f16]
+  @fmovs(zero16, 0.0);
+  @load_to_dsr(g_dst, zero16, fixed); @load_to_dsr(g_acc, zero16, fixed);
+  @load_to_dsr(g_col, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> pkt[i] }), walk);
+  @set_dsr_base_addr(g_col, @ptrcast([*]f16, &kv[D * (SO + j0)]));
+  @map(mac, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &w[1]), .extent = m }));
+  const a = f32s(@ptrcast([*]f32, &acc[D * h]), D);
+  const g = @ptrcast([*]f32, w);
+  @fmacs(a, a, zero16, g[0]);
+}
+comptime { @comptime_assert(CM < 128 and (CM & (CM - 1)) == 0 and SO % CM == 0); }

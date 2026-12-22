@@ -1,0 +1,95 @@
+// stub_m.csl: test only (gen/strip.py alone --draft), one stream PE of the drafting layer M (docs/design.md section 6).
+// Its messages [16 values of a token's embedding, tag] come from csl/vocab/eroot.csl on a lane of their own; p = bits
+// 19 .. 0. The model is that of csl/vocab/stub.csl, s(q) = s(q - 1) / 2 + embedding of the token at q, s(0) = 0, so M
+// can follow the certain states itself: every message without bit 30 carries the certain token at p + 1, once, in
+// order. From that state (bit 30 clear) or from its own state of the last pass with an answer (bit 30): s' = s / 2 +
+// embedding, draft x = f16(s' wn), wrong (-wn) when (p + 2) % 7 = 3.
+// With bit 29 the draft goes out on its x lanes (8 words, as a stream PE's) and s' is kept.
+// Host symbols: h (f32): the last message;  wn (f32);  stats (u32): messages, certain ones out of order, answers.
+param memcpy_params;
+param c;                             // .c_in .c_out
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+var h = @zeros([17]f32);
+var wn = @zeros([16]f32);
+var stats = @zeros([3]u32);
+var h_ptr: [*]f32 = &h;
+var wn_ptr: [*]f32 = &wn;
+var stats_ptr: [*]u32 = &stats;
+var cs = @zeros([16 * 8]f32); var cpos = @constants([8]u32, 0xFFFFFFFF);            // certain states by position
+var ms = @zeros([16]f32);
+const Q: u16 = 16;
+var x = @zeros([8 * Q]u32);
+var made: u16 = 0;
+var gone: u16 = 0;
+var sending: bool = false;
+fn at(v: [*]f32, i: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &v[i]), .extent = 16 });
+}
+
+fn arm() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{17} -> h[i] }),
+      @get_dsd(fabin_dsd, .{ .extent = 17, .input_queue = @get_input_queue(2) }),
+      .{ .async = true, .ut_id = @get_ut_id(2), .activate = @get_local_task_id(8) });
+}
+
+fn out() void {
+  if (sending or made == gone) { return; }
+  sending = true;
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 8, .output_queue = @get_output_queue(2) }),
+      @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &x[8 * (gone & (Q - 1))]), .extent = 8 }),
+         .{ .async = true, .ut_id = @get_ut_id(3), .activate = @get_local_task_id(9) });
+}
+
+task sent() void {
+  sending = false;
+  gone += 1;
+  out();
+}
+
+var t = @zeros([16]f32);
+task got() void {
+  stats[0] += 1;
+  const tag = @bitcast(u32, h[16]); const p = tag & 0xFFFFF;
+  const v = @as(u16, p) & 7; const w = @as(u16, p + 1) & 7;
+  if ((tag & 0x40000000) != 0) { @fmuls(at(&t, 0), at(&ms, 0), 0.5); }
+  else {
+    if (p == 0) { @fmovs(at(&cs, 16 * v), 0.0); cpos[v] = 0; }
+    if (cpos[v] != p) { stats[1] += 1; }
+    @fmuls(at(&t, 0), at(&cs, 16 * v), 0.5);
+  }
+  @fadds(at(&t, 0), at(&t, 0), at(&h, 0));
+  if ((tag & 0x40000000) == 0) { @fmovs(at(&cs, 16 * w), at(&t, 0)); cpos[w] = p + 1; }
+  if ((tag & 0x20000000) != 0) {
+    stats[2] += 1;
+    @fmovs(at(&ms, 0), at(&t, 0));
+    @fmuls(at(&t, 0), at(&t, 0), at(&wn, 0));
+    if (@as(u16, (p + 2) % 7) == 3) { @fmuls(at(&t, 0), at(&t, 0), -1.0); }
+    @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &x[8 * (made & (Q - 1))]), .extent = 16 }),
+        at(&t, 0));
+    made += 1;
+    out();
+  }
+  arm();
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) {
+    armed = true;
+    arm();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(got, @get_local_task_id(8));
+  @bind_local_task(sent, @get_local_task_id(9));
+  @initialize_queue(@get_input_queue(2), .{ .color = @get_color(c.c_in) });
+  @initialize_queue(@get_output_queue(2), .{ .color = @get_color(c.c_out) });
+  @export_symbol(h_ptr, "h");
+  @export_symbol(wn_ptr, "wn");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

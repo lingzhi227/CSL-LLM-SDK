@@ -1,0 +1,52 @@
+// act.csl: the experts' activation on a mid PE, 8 experts x 4 channels. No fabric, no tasks. Module of csl/mid.csl; tests/micro/mid_pe.csl runs it on one PE.
+//   g = sums[e][0 .. 3] r[e],  v = sums[e][4 .. 7] r[e]    (r: the input's norm factor times the expert's). Both are worked on with the sign changed (there is no vector minimum).
+//   act[c][e] = 4 tanh(g / 4) sigmoid(g) 25 tanh(v / 25) p[e]          f16, channel outside
+// Both functions as x T(x) with T from tables of nearest entries: gates cut to [-16, 16], 8,192 entries (4 tanh(g / 4) is within 7e-4 of its limit there);  ups to [-128, 128], 4,096 entries over the magnitude.
+// A table read is 8 cycles (no vector form exists): half of the module's time. Operands 4 words (of 16 bits) apart modulo 8 where an operation has two.
+param tab: [*]u16;                   // [gate 8192 | up 4096] f16
+
+const N: u16 = 32;
+var s32: [2 * N]f32 align(16) = @zeros([2 * N]f32);  // [gate | up][e][c]
+var fx: [2 + 2 * N]f32 align(16) = @zeros([2 + 2 * N]f32);
+var q: [2 * N]i16 align(16) = @zeros([2 * N]i16);
+var t: [2 * N]f16 align(16) = @zeros([2 * N]f16);
+var x: [4 + 2 * N]f16 align(16) = @zeros([4 + 2 * N]f16);
+var act: [N]f16 align(8) = @zeros([N]f16);
+
+const gv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * N} -> s32[i] });
+const g = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> s32[i] });
+const v = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> s32[32 + i] });
+const fg = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> fx[2 + i] });
+const fv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> fx[34 + i] });
+const fa = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * N} -> fx[2 + i] });
+const qv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * N} -> q[i] });
+const xv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * N} -> x[4 + i] });
+
+const s_a = @get_dsr(dsr_src0, 4); const s_b = @get_dsr(dsr_src1, 4); const s_d = @get_dsr(dsr_dest, 4);
+const s_xa = @get_xdsr(11); const s_xb = @get_xdsr(9); const s_s0 = @get_sr(15); const s_s1 = @get_sr(14); const s_s2 = @get_sr(13);
+fn gate_entry(i: i16) f16 { return @bitcast(f16, tab[4096 + @as(u16, i)]); }                // (a negative index wraps: the address is right)
+fn up_entry(i: i16) f16 { return @bitcast(f16, tab[8192 + @as(u16, i)]); }
+
+noinline fn make(sums: [*]f32, r: [*]f32, p: [*]f16) void {
+  // [e][gate 4 | up 4] -> [gate | up][e][4], times r[e]
+  @load_to_dsr_xdsr_sr(s_a, s_xa, .{s_s0}, @get_dsd(mem4d_dsd, .{ .tensor_access = |k, e, c|{2, 8, 4} -> s32[8 * e + 4 * k + c] }));
+  @set_dsr_base_addr(s_a, sums);
+  @load_to_dsr_xdsr_sr(s_b, s_xb, .{ s_s1, s_s2 }, @get_dsd(mem4d_dsd, .{ .tensor_access = |k, e, c|{2, 8, 4} -> s32[e] }));
+  @set_dsr_base_addr(s_b, r);
+  @load_to_dsr(s_d, gv);
+  @fmuls(s_d, s_a, s_b);
+  @fmaxs(g, g, -16.0); @fmaxs(v, v, -128.0);
+  @fnegs(gv, gv);
+  @fmaxs(g, g, -16.0); @fmaxs(v, v, -128.0);
+  @fmuls(fg, g, 2048.0);                             // [-16, 16] over the whole range of an i16: entry >> 3
+  @fabss(fv, v);
+  @fmuls(fv, fv, 256.0);                             // [0, 128] over the positive half
+  @fs2xp16(qv, fa);
+  @sar16(qv, qv, @as(u16, 3));
+  @map(gate_entry, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> q[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> t[i] }));
+  @map(up_entry, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> q[32 + i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> t[32 + i] }));
+  @fs2h(xv, gv);
+  @fmulh(xv, xv, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * N} -> t[i] }));
+  @fmulh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> t[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> x[4 + i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> x[36 + i] }));
+  @fmulh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> act[i] }), @get_dsd(mem4d_dsd, .{ .tensor_access = |c, e|{4, 8} -> t[4 * e + c] }), @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = N }));
+}

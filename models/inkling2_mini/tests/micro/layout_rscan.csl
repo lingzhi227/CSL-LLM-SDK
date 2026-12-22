@@ -1,0 +1,11 @@
+param S: u16 = 17;
+param P: u16 = 64;
+param APPS: u16 = 6; param LA: u16 = 2;              // a region of looped layers
+const memcpy = @import_module("<memcpy/get_params>", .{ .width = 1, .height = 1 });
+layout {
+  @set_rectangle(1, 1);
+  @set_tile_code(0, 0, "rscan_pe.csl", .{ .memcpy_params = memcpy.get_params(0), .S = S, .P = P, .APPS = APPS, .LA = LA });
+  @export_name("w", [*]u16, true); @export_name("pkt", [*]f16, true); @export_name("rel", [*]f16, true); @export_name("wts", [*]f16, true);
+  @export_name("tb", [*]f32, true); @export_name("acc", [*]f32, true); @export_name("ctl", [*]u32, true); @export_name("tm", [*]u32, true);
+  @export_name("f_init", fn()void); @export_name("f_run", fn()void);
+}

@@ -1,0 +1,11 @@
+# kept in the repository although the top-level rules leave such files out: run records
+!data/**/*.npz
+!data/raw/*.log
+# made or fetched here, not in git
+data/states/
+data/traces/
+prompts/
+states/
+weights/
+cluster.env
+gpu/wafer_draft/*.dist-info/

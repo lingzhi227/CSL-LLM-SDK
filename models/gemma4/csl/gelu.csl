@@ -1,0 +1,35 @@
+// gelu.csl: the feed-forward activations of a mid PE: [slice e 4][gate 4 | up 4] -> gelu(gate r) (up r) p_e, 16 f16 numbers. No fabric, no tasks. Module of csl/mid.csl;
+// tests/micro/gelu_pe.csl runs it on one PE.
+//
+// gelu(x) = x P(x), P(x) = (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))) / 2 (the tanh form of the model). P comes out of a table of 8,192 f16 entries for -5 .. 5, the bins' middles: at most 2.5e-4
+// off, an f16 number's own rounding (beyond 5 it is 0 or 1 to 3e-7). x is taken to fixed point for it, q = round(x 32768 / 5), which saturates; entry q >> 3, the middle of the table is entry 0.
+param tab: [*]u32;                   // 8192 f16
+
+const G: u16 = 16;
+var s32: [2 * G]f32 align(16) = @zeros([2 * G]f32);  // the sums times r, [e][gate 4 | up 4]
+var s16: [2 * G]f16 align(16) = @zeros([2 * G]f16);
+var fx: [2 + G]f32 align(16) = @zeros([2 + G]f32);
+var q: [G]i16 align(16) = @zeros([G]i16);
+var y: [G]f16 align(16) = @zeros([G]f16);
+var act: [G]f16 align(16) = @zeros([G]f16);          // [k][e][q]: channel 2 k + q of slice e
+const gates = @get_dsd(mem4d_dsd, .{ .tensor_access = |e, j|{4, 4} -> s32[8 * e + j] });
+const g16 = @get_dsd(mem4d_dsd, .{ .tensor_access = |e, j|{4, 4} -> s16[8 * e + j] });
+const u16_ = @get_dsd(mem4d_dsd, .{ .tensor_access = |e, j|{4, 4} -> s16[8 * e + 4 + j] });
+
+noinline fn make(sums: [*]f32, r: f32, weights: [*]f16) void {
+  const all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * G} -> s32[i] });
+  const f = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{G} -> fx[2 + i] });
+  const qv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{G} -> q[i] });
+  @fmuls(all, @get_dsd(mem1d_dsd, .{ .base_address = sums, .extent = 2 * G }), r);
+  @fmuls(f, gates, 6553.6);
+  @fs2xp16(qv, f);
+  @sar16(qv, qv, @as(u16, 3));
+  const mid = @ptrcast([*]u16, &tab[2048]);
+  const yb = @ptrcast([*]u16, &y);
+  for (@range(u16, G)) |i| { yb[i] = mid[@as(u16, q[i])]; }                   // (a negative index wraps: the address is right)
+  @fs2h(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * G} -> s16[i] }), all);
+  const yv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{G} -> y[i] });
+  @fmulh(yv, yv, g16);
+  @fmulh(yv, yv, u16_);
+  @fmulh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{G} -> act[i] }), @get_dsd(mem4d_dsd, .{ .tensor_access = |k, e, j|{2, 4, 2} -> y[4 * e + 2 * k + j] }), @get_dsd(mem1d_dsd, .{ .base_address = weights, .extent = G }));
+}

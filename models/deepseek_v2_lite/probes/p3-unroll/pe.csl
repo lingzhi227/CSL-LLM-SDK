@@ -1,0 +1,108 @@
+// One cache PE: D = 14 latent dims of up to 32 slots, 16 heads.
+//   c[i][j]  latents, dims major within the chunk (j = slot)        q[i][h] query on the latents        p[j][h] weights
+//   scores   S = sum over i of c[i][j] q[i][h]         values  A[i][h] = sum over j of c[i][j] p[j][h]
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const D: u16 = 14; const CM: u16 = 32; const NH: u16 = 16;
+const NH_I: i16 = 16; const CM_I: i16 = 32;
+
+var c: [D * CM]f16 align(16) = @zeros([D * CM]f16);
+var pad0: [4]u16 = @zeros([4]u16);
+var q: [D * NH]f16 align(16) = @zeros([D * NH]f16);
+var p: [CM * NH]f16 align(16) = @zeros([CM * NH]f16);
+var s16: [NH * CM]f16 align(16) = @zeros([NH * CM]f16);
+var a16: [D * NH]f16 align(16) = @zeros([D * NH]f16);
+var s32: [NH * CM]f32 align(16) = @zeros([NH * CM]f32);
+var a32: [D * NH]f32 align(16) = @zeros([D * NH]f32);
+var cycles = @zeros([32]u32);
+var c_ptr: [*]f16 = &c; var q_ptr: [*]f16 = &q; var p_ptr: [*]f16 = &p; var s16_ptr: [*]f16 = &s16; var a16_ptr: [*]f16 = &a16;
+var s32_ptr: [*]f32 = &s32; var a32_ptr: [*]f32 = &a32; var cycles_ptr: [*]u32 = &cycles;
+
+var t_buf = @zeros([tsc.tsc_size_words]u16);
+noinline fn now() u32 { tsc.get_timestamp(&t_buf); return @as(u32, t_buf[0]) | (@as(u32, t_buf[1]) << 16); }
+
+const dst = @get_dsr(dsr_dest, 2); const src = @get_dsr(dsr_src0, 2); const vec = @get_dsr(dsr_src1, 2);
+fn mac16(x: f16) void { @fmach(dst, src, vec, x); }
+fn mac32(x: f16) void { @fmachs(dst, src, vec, x); }
+fn v16(a: [*]f16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = a, .extent = n }); }
+fn v32(a: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = a, .extent = n }); }
+
+
+const CS: u16 = D;                                    // slot major here: c[j][i]
+fn off(p: [*]f16, i: u16) [*]f16 { return @ptrcast([*]f16, &p[i]); }
+comptime {
+  const sl = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> s16[i] });
+  @load_to_dsr(dst, sl, .{ .save_address = false });
+  @load_to_dsr(src, sl, .{ .save_address = false });
+  @load_to_dsr(vec, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> q[i] }), .{ .save_address = true });
+}
+fn map_dsd(n: u16) void {
+  var sp: [*]f16 = &s16;
+  var nd = v16(&c, D);
+  var j: u16 = 0;
+  while (j < n) : (j += 1) {
+    @set_dsr_base_addr(dst, sp); @set_dsr_base_addr(src, sp); @set_dsr_base_addr(vec, &q);
+    @map(mac16, nd);
+    sp = off(sp, NH);
+    nd = @increment_dsd_offset(nd, D, f16);
+  }
+}
+const dB = @get_dsr(dsr_dest, 4); const sB = @get_dsr(dsr_src0, 4); const vB = @get_dsr(dsr_src1, 4);
+comptime {
+  const sl = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> s16[i] });
+  @load_to_dsr(dB, sl, .{ .save_address = false });
+  @load_to_dsr(sB, sl, .{ .save_address = false });
+  @load_to_dsr(vB, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> q[i] }), .{ .save_address = true });
+}
+fn mac2(x: f16, y: f16) void { @fmach(dst, src, vec, x); @fmach(dB, sB, vB, y); }
+fn pairs(n: u16) void {                               // two slots at a time, their accumulations interleaved
+  var sp: [*]f16 = &s16;
+  var nd = v16(&c, D);
+  var j: u16 = 0;
+  while (j < n) : (j += 2) {
+    const sp2 = off(sp, NH);
+    @set_dsr_base_addr(dst, sp); @set_dsr_base_addr(src, sp); @set_dsr_base_addr(vec, &q);
+    @set_dsr_base_addr(dB, sp2); @set_dsr_base_addr(sB, sp2); @set_dsr_base_addr(vB, &q);
+    @map(mac2, nd, @increment_dsd_offset(nd, D, f16));
+    sp = off(sp2, NH);
+    nd = @increment_dsd_offset(nd, 2 * D, f16);
+  }
+}
+// the other way round: the vector runs over the slots, 32 at a time; c2[i][j] is dims major
+fn slots32() void {                                   // s[h][0..32) += q[i][h] c2[i][0..32): 16 x 14 operations of 32
+  var sp: [*]f16 = &s16;
+  var qd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> q[NH_I * i] });
+  for (@range(u16, NH)) |_| {
+    @set_dsr_base_addr(dL, sp); @set_dsr_base_addr(sL, sp); @set_dsr_base_addr(vL, &c);
+    @map(macL, qd);
+    sp = off(sp, CM);
+    qd = @increment_dsd_offset(qd, 1, f16);
+  }
+}
+const dL = @get_dsr(dsr_dest, 6); const sL = @get_dsr(dsr_src0, 6); const vL = @get_dsr(dsr_src1, 6);
+comptime {
+  const sl = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CM} -> s16[i] });
+  @load_to_dsr(dL, sl, .{ .save_address = false });
+  @load_to_dsr(sL, sl, .{ .save_address = false });
+  @load_to_dsr(vL, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CM} -> c[i] }), .{ .save_address = true });
+}
+fn macL(x: f16) void { @fmach(dL, sL, vL, x); }
+fn f_run() void {
+  tsc.enable_tsc();
+  var t = now(); cycles[0] = now() - t;
+  t = now(); map_dsd(1); cycles[1] = now() - t;
+  t = now(); map_dsd(16); cycles[2] = now() - t;
+  t = now(); pairs(2); cycles[3] = now() - t;
+  t = now(); pairs(16); cycles[4] = now() - t;
+  t = now(); slots32(); cycles[5] = now() - t;
+  t = now(); pairs(32); cycles[6] = now() - t;
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(c_ptr, "c"); @export_symbol(q_ptr, "q"); @export_symbol(p_ptr, "p");
+  @export_symbol(s16_ptr, "s16"); @export_symbol(a16_ptr, "a16"); @export_symbol(s32_ptr, "s32"); @export_symbol(a32_ptr, "a32");
+  @export_symbol(cycles_ptr, "cycles");
+  @export_symbol(f_run);
+}

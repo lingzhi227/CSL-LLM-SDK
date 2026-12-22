@@ -1,0 +1,40 @@
+talk-plain 1: 47 tokens in, 0 on the wafer, 55 out at 1679/s, stop: 'Here are three European rivers and the seas they flow into:\n\n1. **Danube** → Black Sea\n2. **Rhine** → North Sea\n3. **Volga** → Caspian Sea\n\nWould you '
+talk-plain 2: 120 tokens in, 101 on the wafer, 71 out at 1620/s, stop: 'The **Volga** is the longest of the three, at approximately **3,530 km** (2,190 miles). It is also the longest river entirely within Europe.\n\nFor comp'
+  ok     talk-plain 2: 19 tokens were read, the last answer and the new question
+talk-plain 3: 216 tokens in, 190 on the wafer, 47 out at 1947/s, stop: '```python\nrivers = {\n    "Volga": 3530,\n    "Danube": 2850,\n    "Rhine": 1230\n}\n```'
+  ok     talk-plain 3: 26 tokens were read, the last answer and the new question
+talk-plain 4: 288 tokens in, 262 on the wafer, 79 out at 1713/s, stop: '```python\nsorted_rivers = dict(sorted(rivers.items(), key=lambda x: x[1], reverse=True))\n```\n\nThis sorts the dictionary by value (length) in descendin'
+  ok     talk-plain 4: 26 tokens were read, the last answer and the new question
+  ok     talk-plain 4: says sorted
+talk-plain 5: 387 tokens in, 366 on the wafer, 23 out at 2093/s, stop: 'Your first question was:\n\n**"Name three rivers in Europe and the sea each one flows into."**'
+  ok     talk-plain 5: 21 tokens were read, the last answer and the new question
+  ok     talk-plain 5: says three rivers
+talk-think 1: 58 tokens in, 0 on the wafer, 225 out at 1814/s, stop: '## Working out the journey time\n\n**From 9:40 to 13:05**\n\nBreak it into easy steps:\n\n| Step | Time reached | Elapsed |\n|---|---|---|\n| Start | 9:40 | —'
+  ok     talk-think 1: says 25
+talk-think 2: 307 tokens in, 282 on the wafer, 127 out at 1823/s, stop: '## Moving time\n\n**Total stops:** 4 × 6 minutes = **24 minutes**\n\n**Total journey:** 3 hours 25 minutes = 205 minutes\n\n**Time moving:** 205 − 24 = **18'
+  ok     talk-think 2: 25 tokens were read, the last answer and the new question
+  ok     talk-think 2: says 1
+talk-think 3: 469 tokens in, 433 on the wafer, 290 out at 1846/s, stop: '## Average speed while moving\n\n**Moving time:** 181 minutes = 181 ÷ 60 = 3.01667 hours\n\n**Speed:** 420 ÷ (181/60) = 420 × 60 ÷ 181 = 25 200 ÷ 181 = 13'
+  ok     talk-think 3: 36 tokens were read, the last answer and the new question
+  ok     talk-think 3: says 139.2
+effort low: 14 characters of reasoning, 17 tokens, stop: '391'
+  ok     effort low: the model thought and finished
+  ok     effort low: says 391
+effort xhigh: 219 characters of reasoning, 137 tokens, stop: '17 × 23 = 17 × 20 + 17 × 3 = 340 + 51 = **391**'
+  ok     effort xhigh: the model thought and finished
+  ok     effort xhigh: says 391
+long 1: 27897 tokens in, 0 on the wafer, 66 out at 1570/s, stop: 'Based on the text provided, here are the rooms and their access codes:\n\n1.  **North laboratory**: 7319-KESTREL\n2.  **Archive room**: 2846-JUNIPER\n3.  '
+  ok     long 1: says 7319-KESTREL, 2846-JUNIPER, 9053-MARLIN
+long 2: 27992 tokens in, 27962 on the wafer, 5 out at 1175/s, stop: 'The archive room.'
+  ok     long 2: 30 tokens were read, the last answer and the new question
+  ok     long 2: says archive
+long 3: 28025 tokens in, 27996 on the wafer, 112 out at 1616/s, stop: "The `with` statement wraps a block of code with a context manager, ensuring that the manager's `__enter__()` method is called at the start and its `__"
+  ok     long 3: 29 tokens were read, the last answer and the new question
+  ok     long 3: says with
+tool: [{"index": 0, "id": "call_f19d09d8c14445ed", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Zurich\"}"}}] tool_calls
+  ok     a call of get_weather for Zurich
+tool answer: The current weather in Zurich is 4°C with snow.
+  ok     the answer uses the result
+  ok     after a client left, the next request is answered: '391'
+  ok     after a client left: says 391
+3 s; OK 

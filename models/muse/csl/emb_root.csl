@@ -1,0 +1,119 @@
+// emb_root.csl: the west edge of the embedding strip, one per row (docs/design.md section 8): root of the row reduce; sends the 32 values of the token on to the stream PE of its row in region 0,
+// on a color of its own through the region's cells, as a region would hand off a hidden vector. In the row of the tag's stream PE the tag follows as the 33rd word.
+//
+// With a bus (bus.on), the same values and then the hidden vector that comes back from the stream PE on a lane (csl/stream.csl) also go to the drafter's first strip (docs/drafter.md section 4): two packets of
+// 16 words (f16) per token, always in this order. The hidden vector also says that region 0 is two layers into this token: the PE in the tag's row reports that to the driver (bus.c_begun, one word). The bus is a chain down this column: every PE sends its own packet, then passes on those of the rows behind it.
+param memcpy_params;
+param TAG: bool;
+param vc; param vc_res;               // receiver of [token, tag]
+param ve; param ve_res;               // root of the row reduce
+param c_out: u16;
+param out_res;                        // .oq .ut .t
+param bus; param bus_res;             // .on .c_lane .c_in .c_out .c_begun .y0 (layout row of root PE 0) .gap (its distance to the row without a root PE) .rows; .iq_lane .iq_in .oq .oq_begun .ut .ut_lane .t .t_lane
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const cid = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = vc, .res = vc_res });
+const brd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = ve, .res = ve_res });
+
+const N: u16 = if (TAG) 33 else 32;
+var id = @zeros([2]u32);
+var y: [34]f32 align(8) = @zeros([34]f32);
+var have_id: bool = false;                           // the tag of the values under way is there (it arrives long before them)
+var have_y: bool = false;
+const t_out = @get_local_task_id(out_res.t);
+
+fn next() void { brd.start(&y); }
+task sum_in() void {
+  have_y = true;
+  out();
+  if (bus.on) {
+    @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = &own, .extent = 32 }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> y[i] }));
+    ready[0] = true;
+    bus_next();
+  }
+}
+task id_in() void { have_id = true; out(); }
+fn out() void {
+  if (!have_y or !have_id) { return; }
+  have_y = false; have_id = false;
+  if (TAG) { y[32] = @bitcast(f32, id[1]); }
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = N, .output_queue = @get_output_queue(out_res.oq) }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &y), .extent = N }),
+         .{ .async = true, .ut_id = @get_ut_id(out_res.ut), .activate = t_out });
+}
+task sent() void { out_done = true; again(); }
+fn again() void {                                     // the next token, when the last one is out of `y` and of `own`
+  if (!out_done or ready[0]) { return; }
+  out_done = false;
+  cid.arm(&id); next();
+}
+var out_done: bool = false;
+
+// ---- the bus ----
+const PW: u16 = 16;                                   // words of a packet
+var own: [32]f16 align(4) = @zeros([32]f16);          // the token's embedding
+var hid: [32]f16 align(4) = @zeros([32]f16);          // the hidden vector of the same position, or an earlier one whose turn has not come
+var ready = [2]bool{ false, false };                  // they are there and not sent yet
+var turn: u16 = 0;                                    // which of the two goes next
+var bus_busy: bool = false;
+var behind: u16 = 0;                                  // rows behind this one
+const layout_mod = @import_module("<layout>");
+fn rows_behind() u16 {
+  const at = layout_mod.get_y_coord();
+  const d = if (at > bus.y0) at - bus.y0 else bus.y0 - at;
+  return bus.rows - 1 - (if (d > bus.gap) d - 1 else d);
+}
+var passing: bool = false;
+const t_bus = @get_local_task_id(if (bus.on) bus_res.t else out_res.t);
+const t_lane = @get_local_task_id(if (bus.on) bus_res.t_lane else out_res.t);
+const bus_out = @get_output_queue(if (bus.on) bus_res.oq else 2);
+fn bus_next() void {
+  if (!bus.on or bus_busy or !ready[turn]) { return; }
+  bus_busy = true; passing = false;
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = PW, .output_queue = bus_out }), @get_dsd(mem1d_dsd, .{ .base_address = if (turn == 0) @ptrcast([*]u32, &own) else @ptrcast([*]u32, &hid), .extent = PW }),
+         .{ .async = true, .ut_id = @get_ut_id(if (bus.on) bus_res.ut else 2), .activate = t_bus });
+}
+task bus_sent() void {
+  if (!passing and behind > 0) {
+    passing = true;
+    @mov32(@set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = bus_out }), PW * behind), @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(if (bus.on) bus_res.iq_in else 2) }), PW * behind),
+           .{ .async = true, .ut_id = @get_ut_id(if (bus.on) bus_res.ut else 2), .activate = t_bus });
+    return;
+  }
+  ready[turn] = false;
+  if (turn == 1) { lane_arm(); }
+  turn ^= 1;
+  bus_busy = false;
+  bus_next();
+  again();
+}
+fn lane_arm() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &hid), .extent = PW }), @get_dsd(fabin_dsd, .{ .extent = PW, .input_queue = @get_input_queue(if (bus.on) bus_res.iq_lane else 2) }),
+         .{ .async = true, .ut_id = @get_ut_id(if (bus.on) bus_res.ut_lane else 2), .activate = t_lane });
+}
+var one = @zeros([1]u32);
+task lane_in() void {
+  ready[1] = true;
+  if (bus.on and TAG) {                               // one word into an empty queue: it does not wait
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(if (bus.on) bus_res.oq_begun else 2) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> one[i] }));
+  }
+  bus_next();
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void { if (!armed) { armed = true; if (bus.on) { behind = rows_behind(); lane_arm(); } cid.arm(&id); next(); } sys_mod.unblock_cmd_stream(); }
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(sum_in, @get_local_task_id(ve_res.done));
+  @bind_local_task(id_in, @get_local_task_id(vc_res.done));
+  @bind_local_task(sent, t_out);
+  @initialize_queue(@get_output_queue(out_res.oq), .{ .color = @get_color(c_out) });
+  if (bus.on) {
+    @bind_local_task(bus_sent, t_bus);
+    @bind_local_task(lane_in, t_lane);
+    @initialize_queue(@get_input_queue(bus_res.iq_lane), .{ .color = @get_color(bus.c_lane) });
+    @initialize_queue(@get_input_queue(bus_res.iq_in), .{ .color = @get_color(bus.c_in) });
+    @initialize_queue(bus_out, .{ .color = @get_color(bus.c_out) });
+    if (TAG) { @initialize_queue(@get_output_queue(bus_res.oq_begun), .{ .color = @get_color(bus.c_begun) }); }
+  }
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

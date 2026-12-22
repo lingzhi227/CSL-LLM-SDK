@@ -1,0 +1,277 @@
+// band.csl — band PE: between a mid PE (csl/mid.csl) and the KV pool (docs/design.md sections 6 and 7). One per query, k and v column, on the band row.
+//
+// kind 0: query column u = 2 h + e of a slice, 8 dims of head h: pairs (i, 4 + i);   1: k column, 16 dims: pairs (i, 8 + i);   2: v column, 16 dims
+// Per step (one attention layer at one position):
+//   [r_pre, tag, sums (8 or 16 f32)] from the mid PE;  x = sums (r_pre c[layer]);  kinds 0, 1: ss = sum of x^2 (f32, by halving);  window layers: the pairs of kinds 0, 1 rotated by the position;  f16
+//     (a rotation does not change the norm, so it does not matter that the official code normalises first and rotates then)
+//   gather chains of the slice, east: the query PEs of the second halves (u odd) are one chain, those of the first halves another; every PE sends its own words and then passes the upstream ones on, and the
+//     other chain runs through its router. The k PE passes the odd chain on and sends its first five words behind it, then the even chain and its other five (it has the most to compute, its words travel last);
+//     the v PE sends its first five words, what the k PE sends, its other five, the rest, into the trunk of the pool.
+//     The packet (csl/scan.csl T): twice [v PE 5 words | 5 words of every head, the last head first | k PE 5 words], the second halves first
+//     words of a query PE [q 4 words | ss],  of the k PE [k 8 words | ss | 0],  of the v PE [tag | 0 | v 8 words]
+//     k's words are in the order of the queries': pairs' firsts 0 .. 3, their seconds, firsts 4 .. 7, their seconds
+//   kind 0: acc[i][h] (16 x NH f32) of the slice and l[h] come back from the pool as router multicasts;  o = f16(acc[8 e + d][h] (2^-40 / l[h])), d = 0 .. 7, 4 words to the mid PE
+// The factor 2^40 is in every acc and not in l (csl/scan.csl).
+//
+// cos, sin of a position are computed when the position before it is done, off the critical path, and kept for 64 positions: going back finds them.
+// 1 / l: three Newton steps from a bit-trick start, when l arrives (before acc, whose rows are longer).
+// Host symbols: c32 (f32): inverse frequencies of the pairs [8], then c per layer;  ctl (u32): [position, u | layers << 8 | mask << 16] (mask: bit l: layer l is global), read by f_init(0);
+//   f_init(1): position 0; (2), (3): remember the position / go back to it;  dbg (f32): the last step's values sent into the chain, then their ss;
+//   stats: last step: 0 sums in, 1 own words ready, 2 acc in, 3 o out;  since the start: 4 l outside (0, 2^82), 5 tags with another position than this PE's
+param memcpy_params;
+param LOOP: bool;                   // the passes are not tied to launches (closed token loop)
+param STAMPS: bool;                 // time stamps in `stats` (about 25 cycles each), and dbg
+param NH: u16;
+param NLM: u16;                     // most layers of a pass
+param OUT: f32;                     // 2^-40
+param rope_c;                       // framework/csl/lib/rope_math.csl constants
+param kind: u16;
+param c;                            // colors: .down .up .ch_in .ch_in2 .ch_out .ret .l
+param res;                          // .iq_down .oq_up .iq_ch .iq_ch2 .oq_ch .iq_ret .iq_l, .ut_* and .t_* of each
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const Q: bool = kind == 0;
+const ROT: bool = kind <= 1;
+const S: u16 = if (Q) 8 else 16;                     // sums
+const FQ: u16 = S / 2;                               // frequencies
+const rope = @import_module("../../../framework/csl/lib/rope_math.csl", .{ .N = FQ, .c = rope_c });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const L_MAX: f32 = 4835703278458516698824704.0;      // 2^82
+
+var c32: [8 + NLM]f32 align(8) = @zeros([8 + NLM]f32);
+var ctl = @zeros([2]u32);
+var dbg = @zeros([S + 1]f32);
+var stats = @zeros([8]u32);
+var c32_ptr: [*]f32 = &c32; var ctl_ptr: [*]u32 = &ctl; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
+
+var inp: [2 + S]f32 align(8) = @zeros([2 + S]f32);   // r, tag, sums
+var x: [S]f32 align(16) = @zeros([S]f32);
+var y: [S + 2]f32 align(16) = @zeros([S + 2]f32);    // from element 2 on: two sources of one operation 4 words apart
+var cs: [S]f32 align(16) = @zeros([S]f32);           // [cos | cos], [-sin | sin]
+var sn: [S]f32 align(16) = @zeros([S]f32);
+const KEPT: u16 = 64;
+var ang: [if (ROT) KEPT * 2 * S else 1]f32 align(16) = @zeros([if (ROT) KEPT * 2 * S else 1]f32);         // [position mod 64][cs, sn]
+var ang_t = @constants([if (ROT) KEPT else 1]u32, @as(u32, 0xFFFFFFFF));                                // whose they are
+var own: [10]u32 align(16) = @zeros([10]u32);        // the own words
+var acc: [if (Q) 16 * NH else 1]f32 align(8) = @zeros([if (Q) 16 * NH else 1]f32);
+var lv = @zeros([NH]f32);
+var o16: [8]f16 align(8) = @zeros([8]f16);
+
+var t: u32 = 0;
+var u: u16 = 0; var nl: u16 = 0; var mask: u16 = 0;  // from ctl
+var up: u16 = 0;                                     // words from upstream
+var step: u16 = 0;
+var inv: f32 = 0.0;
+var have_acc: bool = false; var have_l: bool = false; var chain_out: bool = false; var up_out: bool = false;
+var ready: bool = false; var first_out: bool = false;        // k PE: own words computed; the odd chain has passed
+
+var t_words = @zeros([2]u32);
+noinline fn now() u32 {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+  return t_words[0];
+}
+fn stamp(comptime i: u16) void { if (STAMPS) { stats[i] = now(); } }
+fn words(p: [*]u32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+
+const iq_down = @get_input_queue(res.iq_down);
+const oq_up = @get_output_queue(res.oq_up);
+const iq_ch = @get_input_queue(res.iq_ch);
+const iq_ch2 = @get_input_queue(res.iq_ch2);
+const oq_ch = @get_output_queue(res.oq_ch);
+const iq_ret = @get_input_queue(res.iq_ret);
+const iq_l = @get_input_queue(res.iq_l);
+const t_down = @get_local_task_id(res.t_down);
+const t_up = @get_local_task_id(res.t_up);
+const t_seg = @get_local_task_id(res.t_seg);
+const t_fwd = @get_local_task_id(res.t_fwd);
+const t_acc = @get_local_task_id(res.t_acc);
+const t_l = @get_local_task_id(res.t_l);
+
+// Registers: loaded before the start, or by f_init where the operand depends on u; destination id = first source's id in one operation
+const xd = @get_dsr(dsr_dest, 2); const in0 = @get_dsr(dsr_src0, 2);                                                        // x = sums f
+const qd = @get_dsr(dsr_dest, 4); const q0 = @get_dsr(dsr_src0, 4); const q1 = @get_dsr(dsr_src1, 4);                          // y = x x
+const f8 = @get_dsr(dsr_dest, 6); const f80 = @get_dsr(dsr_src0, 6); const f81 = @get_dsr(dsr_src1, 6);                        // halving
+const f4 = @get_dsr(dsr_dest, 8); const f40 = @get_dsr(dsr_src0, 8); const f41 = @get_dsr(dsr_src1, 8);
+const rd = @get_dsr(dsr_dest, 10); const r0 = @get_dsr(dsr_src0, 10); const r1 = @get_dsr(dsr_src1, 10);                       // y = sn x, the halves of x changed over
+const zd = @get_dsr(dsr_dest, 12); const z0 = @get_dsr(dsr_src0, 12); const z1 = @get_dsr(dsr_src1, 12); const y1 = @get_dsr(dsr_src1, 14);          // x = x cs, x = x + y
+const s_a = @get_dsr(dsr_src1, 5); const s_b = @get_dsr(dsr_src1, 7);                                                            // five own words
+const oa = @get_dsr(dsr_dest, 5); const ob = @get_dsr(dsr_dest, 3);                                                             // .. into the queue
+const p1d = @get_dsr(dsr_dest, 7); const p1s = @get_dsr(dsr_src1, 9); const p2d = @get_dsr(dsr_dest, 9); const p2s = @get_dsr(dsr_src1, 11);          // upstream words, two streams
+const fixed = .{ .save_address = false };
+fn v(comptime a: [*]f32, comptime at: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, at);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[o + i] });
+}
+comptime {
+  const xv = v(&x, 0, S); const yv = v(&y, 2, S);
+  @load_to_dsr(xd, xv, fixed); @load_to_dsr(in0, v(&inp, 2, S), fixed);
+  if (ROT) {
+    @load_to_dsr(qd, yv, fixed); @load_to_dsr(q0, xv, fixed); @load_to_dsr(q1, xv, fixed);
+    if (!Q) { @load_to_dsr(f8, v(&y, 2, 8), fixed); @load_to_dsr(f80, v(&y, 2, 8), fixed); @load_to_dsr(f81, v(&y, 10, 8), fixed); }
+    @load_to_dsr(f4, v(&y, 2, 4), fixed); @load_to_dsr(f40, v(&y, 2, 4), fixed); @load_to_dsr(f41, v(&y, 6, 4), fixed);
+    @load_to_dsr(rd, yv, fixed); @load_to_dsr(r0, v(&sn, 0, S), fixed);                                                     // (r0, z1: the address is the position's)
+    @load_to_dsr_xdsr_sr(r1, @get_xdsr(9), .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |p, i|{2, FQ} -> x[@as(i16, FQ) - @as(i16, FQ) * p + i] }), fixed);
+    @load_to_dsr(zd, xv, fixed); @load_to_dsr(z0, xv, fixed); @load_to_dsr(z1, v(&cs, 0, S), fixed); @load_to_dsr(y1, yv, fixed);
+  }
+  @load_to_dsr(s_a, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{5} -> own[i] }), fixed);
+  @load_to_dsr(s_b, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{5} -> own[5 + i] }), fixed);
+}
+// A fabric descriptor in a register is good for one operation (a second one with the same register may find its length used up): loaded anew in every step, but ahead of the time when it is needed.
+fn streams() void {
+  const five = @get_dsd(fabout_dsd, .{ .extent = 5, .output_queue = oq_ch });
+  @load_to_dsr(oa, five);
+  if (!Q) { @load_to_dsr(ob, five); }
+  if (up == 0) { return; }
+  const out = @set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = oq_ch }), up);
+  const ut = @get_ut_id(res.ut_ch);
+  @load_to_dsr(p1d, out, .{ .async = true, .ut_id = ut, .activate = if (Q) t_fwd else t_seg });
+  @load_to_dsr(p1s, @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = iq_ch }), up), .{ .async = true, .ut_id = ut });
+  if (!Q) {
+    @load_to_dsr(p2d, out, .{ .async = true, .ut_id = ut, .activate = t_fwd });
+    @load_to_dsr(p2s, @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = if (kind == 1) iq_ch2 else iq_ch }), up), .{ .async = true, .ut_id = ut });
+  }
+}
+
+fn start_step() void {
+  have_acc = false; have_l = false; chain_out = false; up_out = !Q; ready = false; first_out = false;
+  @mov32(words(@ptrcast([*]u32, &inp), 2 + S), @get_dsd(fabin_dsd, .{ .extent = 2 + S, .input_queue = iq_down }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_down), .activate = t_down });
+  streams();
+  if (kind == 1) { @mov32(p1d, p1s); }
+  if (Q) {
+    @mov32(words(@ptrcast([*]u32, &acc), 16 * NH), @get_dsd(fabin_dsd, .{ .extent = 16 * NH, .input_queue = iq_ret }),
+           .{ .async = true, .ut_id = @get_ut_id(res.ut_ret), .activate = t_acc });
+    @mov32(words(@ptrcast([*]u32, &lv), NH), @get_dsd(fabin_dsd, .{ .extent = NH, .input_queue = iq_l }),
+           .{ .async = true, .ut_id = @get_ut_id(res.ut_l), .activate = t_l });
+  }
+}
+
+noinline fn other_position(tag: u32) void {          // positions to go back, or not the one this PE counts
+  t -= (tag >> 16 & 0xFC) >> 2;
+  if (tag & 0x3FFFF != t) { stats[5] += 1; }
+  if (ROT) { use_angles(); }
+}
+task sums_in() void {
+  stamp(0);
+  const tag = @bitcast(u32, inp[1]);
+  if (step == 0) { if (tag & 0xFFFFFF != t) { other_position(tag); } }
+  @fmuls(xd, in0, inp[0] * c32[8 + step]);
+  if (ROT) {
+    @fmuls(qd, q0, q1);                              // the sum of the squares, by halving
+    if (!Q) { @fadds(f8, f80, f81); }
+    @fadds(f4, f40, f41);
+    own[S / 2] = @bitcast(u32, (y[2] + y[4]) + (y[3] + y[5]));
+    if ((mask >> step) & 1 == 0) {                   // [a | b] -> [a cos - b sin | b cos + a sin]
+      @fmuls(rd, r0, r1);
+      @fmuls(zd, z0, z1);
+      @fadds(zd, z0, y1);
+    }
+  } else { own[0] = tag; }
+  @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &own[if (kind == 2) 2 else 0]), .extent = S }), if (kind == 1) k_words else x_all);
+  stamp(1);
+  if (kind == 1) { ready = true; own_out(); } else { @mov32(oa, s_a); if (up > 0) { @mov32(p1d, p1s); } else { chain_out = true; } }
+  if (STAMPS) { @fh2s(v(&dbg, 0, S), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &own[if (kind == 2) 2 else 0]), .extent = S })); dbg[S] = if (ROT) @bitcast(f32, own[S / 2]) else 0.0; }
+  if (Q and up == 0) { done(); }
+}
+const x_all = v(&x, 0, S);
+const k_words = @get_dsd(mem4d_dsd, .{ .tensor_access = |e, s, i|{2, 2, 4} -> x[if (kind == 1) 8 * s + 4 * e + i else i] });
+fn own_out() void {                                  // k PE: behind the odd chain
+  if (ready and first_out) { @mov32(oa, s_a); @mov32(p2d, p2s); }
+}
+task seg_out() void {                                // k, v: the first stream has passed
+  if (kind == 1) { first_out = true; own_out(); }
+  if (kind == 2) { @mov32(ob, s_b); @mov32(p2d, p2s); }
+}
+task fwd_out() void {
+  if (kind == 1) { @mov32(ob, s_b); }
+  chain_out = true;
+  done();
+}
+
+task l_in() void {
+  if (!Q) { return; }
+  const l = lv[u >> 1];
+  if (l > 0.0 and l < L_MAX) {} else { stats[4] += 1; }                  // (NaN too)
+  var r = @bitcast(f32, @as(u32, 0x7EF311C7) - @bitcast(u32, l));
+  for (@range(u16, 3)) |_| { r = r * (2.0 - l * r); }
+  inv = r * OUT;
+  have_l = true;
+  result();
+}
+task acc_in() void { stamp(2); have_acc = true; result(); }
+fn result() void {
+  if (!Q or !have_acc or !have_l) { return; }
+  const yv = v(&y, 2, 8);
+  @fmuls(yv, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &acc[(u & 1) * 8 * NH + (u >> 1)]), .extent = 8, .stride = @as(i16, NH) }), inv);
+  @fs2h(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> o16[i] }), yv);
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 4, .output_queue = oq_up }), words(@ptrcast([*]u32, &o16), 4), .{ .async = true, .ut_id = @get_ut_id(res.ut_up), .activate = t_up });
+  stamp(3);
+}
+task up_sent() void { up_out = true; done(); }
+
+fn done() void {
+  if (!chain_out or !up_out) { return; }
+  step += 1;
+  if (step < nl) { start_step(); return; }
+  step = 0;
+  t += 1;
+  start_step();                                      // armed first: cos and sin take ~1.2k cycles, off the critical path
+  if (ROT) { use_angles(); }
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+noinline fn use_angles() void {                      // cos and sin of position t: computed if they are not kept, and in the registers
+  const i = @as(u16, t) & (KEPT - 1);
+  const a = @ptrcast([*]f32, &ang[i * 2 * S]);
+  const b = @ptrcast([*]f32, &a[S]);
+  if (ang_t[i] != t) {
+    ang_t[i] = t;
+    rope.cos_sin(@as(f32, t), &c32, &cs, &sn);
+    @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = a, .extent = S }), v(&cs, 0, S));
+    @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = b, .extent = S }), v(&sn, 0, S));
+  }
+  @set_dsr_base_addr(z1, a);
+  @set_dsr_base_addr(r0, b);
+}
+
+var armed: bool = false;
+var t_kept: u32 = 0;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (op == 0) {
+    t = ctl[0];
+    u = @as(u16, ctl[1] & 0xFF); nl = @as(u16, ctl[1] & 0xFF00) >> 8; mask = @as(u16, ctl[1] >> 16);
+    up = if (Q) 5 * (u >> 1) else if (kind == 1) 5 * NH else 5 * NH + 5;
+  }
+  if (op == 1) { t = 0; }
+  if (op == 2) { t_kept = t; }
+  if (op == 3) { t = t_kept; }
+  if (ROT) { use_angles(); }
+  if (!armed) { armed = true; start_step(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(sums_in, t_down);
+  @bind_local_task(seg_out, t_seg);
+  @bind_local_task(fwd_out, t_fwd);
+  @initialize_queue(iq_down, .{ .color = @get_color(c.down) });
+  @initialize_queue(oq_ch, .{ .color = @get_color(c.ch_out) });
+  @initialize_queue(iq_ch, .{ .color = @get_color(c.ch_in) });
+  if (kind == 1) { @initialize_queue(iq_ch2, .{ .color = @get_color(c.ch_in2) }); }
+  if (Q) {
+    @bind_local_task(up_sent, t_up);
+    @bind_local_task(acc_in, t_acc);
+    @bind_local_task(l_in, t_l);
+    @initialize_queue(oq_up, .{ .color = @get_color(c.up) });
+    @initialize_queue(iq_ret, .{ .color = @get_color(c.ret) });
+    @initialize_queue(iq_l, .{ .color = @get_color(c.l) });
+  }
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

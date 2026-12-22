@@ -111,6 +111,7 @@ from gen.collectives import (CS3, SIM, ColorRegistry, CostModel, LineCollective,
                              Region, ResourceError, Route, Scope, best_segment, column_multicast,
                              column_reduce, csl_route, csl_struct, csl_value, merge_routes, multicast_resources,
                              reduce_resources, row_multicast, row_reduce, verify)
+from framework.gen.simulator import cslc_args  # noqa: E402  (gen.collectives has put the repository root on the path)
 from gen import mcfree as MCF  # noqa: E402
 
 # Block shapes (csl/mlp/cell.csl): A packet = scale + 16 f16 (8 words); B packet = scale + 32 f16
@@ -1302,9 +1303,7 @@ def compile_layout(p: SlicePlan, layout: Path, sdk: Path, fabric: Optional[str] 
     fabric: "762,1172" for the CS-3 fabric; default the smallest simulator fabric. channels: memcpy
     I/O channels (simulator builds: more channels = faster uploads; CS-3 runs use 1)."""
     out = layout.parent / "out"
-    cmd = [str(sdk / "cslc"), str(layout.relative_to(ROOT)), "--arch=wse3",
-           f"--fabric-dims={fabric or f'{p.PW + 7},{p.H + 3}'}",
-           "--fabric-offsets=4,1", "--memcpy", f"--channels={channels}", "-o", str(out.relative_to(ROOT))]
+    cmd = [str(sdk / "cslc"), str(layout.relative_to(ROOT)), *cslc_args(p.PW, p.H + 1, channels, fabric or ""), "-o", str(out.relative_to(ROOT))]
     cmd += cslc_params(p)
     t = time.time()
     with open(layout.parent / "compile.log", "w") as f:

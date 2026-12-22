@@ -1,0 +1,196 @@
+// dsoft.csl — softmax PE of the drafter: one per attention column of a head, behind its last row (docs/drafter.md section 6). ref/draft_attention.py is the same arithmetic in numpy.
+//
+// Per layer, all from the column reduce (this PE is its root and has no part of its own):
+//   1. the header [code | squares of the new key | of PM queries], code = valid slots + 128 new slot + 16384 (this column owns a new position) + 32768 P
+//      factors r = 1 / sqrt(ss + EPS HD), two Newton steps from a bit-trick start:  fq[p] = r log2 e,  rk = r sqrt(HD)
+//   2. per query p = 0 .. P - 1 the S scores -> y = S fq[p] (times rk for the new slot), the base-2 logarithm of the weight: |y| < 64, because q and k are normalised and the learned weights bound it
+//      (58.7 in layer 1); slots without a position: HIDE
+//      n = rne(y), g = f16(y - n);  k = max over the slots of n;  w[j] = 2^g 2^(n - k) in f16, exactly 0 below 2^-14;  l = 2^(k + 40) (sum over j of w)
+//      packet [rk | ks = (k + 64) << 7 | w | l] up the column
+// P = 0: [rk] goes up.
+// One query after the other, the next one's scores come in meanwhile. No common maximum between the columns: 2^k in f32 is far from the ends of the format.
+param memcpy_params;
+param LOOP: bool;
+param S: u16; param NL: u16; param PM: u16;
+param E2: f32;                      // EPS HD / 2
+param RK: f32;                      // sqrt(HD)
+param poly;                         // .c1 .. .c4: 2^g = 1 + g (c1 + g (c2 + g (c3 + g c4)))
+param cr; param cr_res;             // column reduce (root)
+param wm; param wm_res;             // weights (root)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const crm = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = cr, .res = cr_res });
+const wmm = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = wm, .res = wm_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+
+const LOG2E: f32 = 1.4426950408889634;
+const HIDE: f32 = -1000.0;
+const HW: u16 = PM + 2;                              // words of the header
+const PW: u16 = (S + 1) / 2 + 3;                     // words of a query's weights
+const PB: u16 = (PW + 3) / 4 * 4;
+const SB: u16 = (S + 1) / 2 * 2;
+const NF: u16 = PM + 1;                              // factors: the new key's, the queries'
+
+var hd: [HW + 1]f32 align(16) = @zeros([HW + 1]f32);
+var sc: [PM * SB]f32 align(16) = @zeros([PM * SB]f32);
+var wts: [PM * PB]u32 align(16) = @zeros([PM * PB]u32);
+
+var x: [NF]f32 align(16) = @zeros([NF]f32);
+var r: [NF + 2]f32 align(16) = @zeros([NF + 2]f32);  // from element 2 on: two f32 sources of one operation 4 words apart
+var t: [NF]f32 align(16) = @zeros([NF]f32);
+var rk: f32 = 1.0;
+
+var y: [S]f32 align(16) = @zeros([S]f32);
+var e: [S + 2]f32 align(16) = @zeros([S + 2]f32);    // from element 2 on
+var ns: [S]i16 align(16) = @zeros([S]i16);
+var g: [S + 4]f16 align(16) = @zeros([S + 4]f16);    // from element 4 on
+var z: [S]f16 align(16) = @zeros([S]f16);
+var top: [S]f16 align(16) = @zeros([S]f16);
+var w: [S]f16 align(16) = @zeros([S]f16);
+var c3v = [1]f16{ @as(f16, poly.c3) };
+
+var layer: u16 = 0;
+var in_hdr: bool = true;
+var P: u16 = 0; var m: u16 = 0; var new: u16 = 0; var own: bool = false;
+var c: u16 = 0; var made: u16 = 0; var sent: u16 = 0;          // queries: scores in, weights made, sent
+var sending: bool = false;
+
+fn f32_at(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn hi(p: [*]f32, n: u16) mem1d_dsd { return @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, p), .extent = n, .stride = 2 }), 1, u16); }
+
+fn factors() void {
+  const xa = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NF} -> x[i] });
+  const ra = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NF} -> r[2 + i] });
+  const ta = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NF} -> t[i] });
+  const xh = hi(&x, NF);
+  const rh = hi(@ptrcast([*]f32, &r[2]), NF);
+  @fmuls(xa, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NF} -> hd[1 + i] }), 0.5);
+  @fadds(xa, xa, E2);
+  @fmovs(ra, 0.0);
+  @slr16(rh, xh, @as(u16, 1));                       // the high half of r = 0x5EF7 - half of the high half of x
+  @xor16(rh, rh, @as(u16, 0xFFFF));
+  @add16(rh, rh, @as(u16, 0x5EF8));                  // (0x5EF7 - a = not a + 0x5EF8)
+  for (@range(u16, 2)) |_| {                         // r = r (1.5 - (x r) r)
+    @fmuls(ta, xa, ra);
+    @fmuls(ta, ta, ra);
+    @fsubs(ta, 1.5, ta);
+    @fmuls(ra, ra, ta);
+  }
+  rk = r[2] * RK;
+  @fmuls(ra, ra, LOG2E);                             // r[3 + p] = fq[p]
+}
+
+// maximum and sum over a vector by halving: the last n / 2 values go onto the first n / 2
+fn max_half(comptime n: u16) void {
+  if (n > 1) {
+    const a = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n / 2} -> top[i] });
+    @fmaxh(a, a, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n / 2} -> top[@as(i16, n - n / 2) + i] }));
+  }
+}
+fn add_half(comptime n: u16) void {
+  if (n > 1) {
+    const a = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n / 2} -> y[i] });
+    @fadds(a, a, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n / 2} -> y[@as(i16, n - n / 2) + i] }));
+  }
+}
+const S1 = S - S / 2; const S2 = S1 - S1 / 2; const S3 = S2 - S2 / 2; const S4 = S3 - S3 / 2; const S5 = S4 - S4 / 2; const S6 = S5 - S5 / 2;
+
+fn weigh(p: u16) void {                              // sc[p] -> wts[p]
+  const s = @ptrcast([*]f32, &sc[p * SB]);
+  const pk = @ptrcast([*]u32, &wts[p * PB]);
+  const out = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &pk[2]), .extent = S });
+  pk[0] = @bitcast(u32, rk);
+  if (m == 0) {                                      // (the first positions of a text: columns without any)
+    pk[1] = 0; pk[PW - 1] = 0;
+    @fmovh(out, 0.0);
+    return;
+  }
+  const ya = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{S} -> y[i] });
+  const ea = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{S} -> e[2 + i] });
+  const na = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{S} -> ns[i] });
+  const ga = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{S} -> g[4 + i] });
+  const za = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{S} -> z[i] });
+  const wa = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{S} -> w[i] });
+  if (own) { s[new] *= rk; }
+  @fmuls(ya, f32_at(s, S), r[3 + p]);
+  if (m < S) { @fmovs(f32_at(@ptrcast([*]f32, &y[m]), S - m), HIDE); }
+  @fs2xp16(na, ya);                                  // n = rne(y)
+  @xp162fs(ea, na);
+  @fsubs(ya, ya, ea);                                // y - n, |.| <= 1/2
+  @fs2h(ga, ya);
+  @xp162fh(za, na);
+  @fmovh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{S} -> top[i] }), za);
+  max_half(S); max_half(S1); max_half(S2); max_half(S3); max_half(S4); max_half(S5); max_half(S6);
+  const k = top[0];
+  @fsubh(za, za, k + @as(f16, -15.0));               // n - k + 15: the exponent field of 2^(n - k) in f16; 0 for everything below 2^-14
+  @fmaxh(za, za, @as(f16, 0.0));
+  @fh2xp16(na, za);
+  @sll16(na, na, @as(u16, 10));
+  @fmach(wa, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{S} -> c3v[0] }), ga, @as(f16, poly.c4));          // c3 + c4 g
+  @fmulh(wa, wa, ga);
+  @faddh(wa, wa, @as(f16, poly.c2)); @fmulh(wa, wa, ga);
+  @faddh(wa, wa, @as(f16, poly.c1)); @fmulh(wa, wa, ga);
+  @faddh(wa, wa, @as(f16, 1.0));
+  @fmulh(wa, wa, na);
+  @fmovh(out, wa);
+  const ki = @as(i16, k);
+  pk[1] = @as(u32, @as(u16, ki + 64) << 7);
+  @fh2s(ya, wa);
+  add_half(S); add_half(S1); add_half(S2); add_half(S3); add_half(S4); add_half(S5); add_half(S6);
+  var l = @ptrcast([*]i16, &y);
+  l[1] += (ki + 40) << 7;
+  pk[PW - 1] = @bitcast(u32, y[0]);
+}
+
+fn arm() void {                                      // what the column sends next
+  if (in_hdr) { crm.start_n(&hd, HW); } else { crm.start_n(@ptrcast([*]f32, &sc[c * SB]), S); }
+}
+task reduced() void {
+  if (in_hdr) {
+    const code = @as(u32, hd[0]);
+    m = @as(u16, code & 127); new = @as(u16, (code >> 7) & 127); own = (code >> 14) & 1 == 1; P = @as(u16, code >> 15);
+    c = 0; made = 0; sent = 0;
+    in_hdr = P == 0;
+    if (P > 0) { arm(); }
+    factors();
+    if (P == 0) { wts[0] = @bitcast(u32, rk); made = 1; send(); }
+    return;
+  }
+  const p = c;
+  c += 1;
+  if (c == P) { in_hdr = true; } else { arm(); }     // (the next layer's header: after the last packet has left)
+  weigh(p);
+  made += 1;
+  send();
+}
+fn send() void {
+  if (sending or sent == made) { return; }
+  sending = true;
+  wmm.send_n(@ptrcast([*]u32, &wts[sent * PB]), if (P > 0) PW else 1);
+}
+task weights_out() void {
+  sending = false;
+  sent += 1;
+  send();
+  if (sent < P) { return; }
+  arm();
+  layer += 1;
+  if (layer < NL) { return; }
+  layer = 0;
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) { armed = true; arm(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @comptime_assert(S < 128);
+  @bind_local_task(reduced, @get_local_task_id(cr_res.done));
+  @bind_local_task(weights_out, @get_local_task_id(wm_res.done));
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

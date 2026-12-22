@@ -1,0 +1,137 @@
+// wslice.csl: role of a band PE in a window layer: slice s (16 dims) of a KV head, between a mid PE and the window pool (docs/design.md section 6). Module of csl/band.csl.
+//
+// Per step (one window layer at one position):
+//   [tag, 64 sums] from the mid PE: q0, q1, k, v of the slice, 16 values each, without any norm factor
+//   their sums of squares (4) go to the norm root along the band row
+//   q0, q1, k are rotated by the position in the tag, pairs (i, 8 + i);  all 64 as f16 and the tag go to every page of the column: 33 words
+//   acc [2 query heads][16] comes back from the pool, and 1 / l [2] from the norm root: o = acc / l as f16, 16 words to the mid PE
+// The factors of the norms of q, k and v are applied in the softmax PEs: norm(x) = x / rms(x) and the scores are linear in q and k, the output in v.
+//
+// cos and sin of position t + 1 are computed when position t is done, off the critical path; those of the last 16 positions are kept for going back.
+// Order of the 32 values sent up: [k 4][head 2][part 2][c 2], value 2 k + c of the slice's dims 8 part .. (csl/cell.csl, attention B).
+// c32: inverse frequencies of the slice's 8 pairs.
+param send_up;                       // fn([*]u32, u16) void: words for the mid PE
+param finished;                      // fn() void: everything of the step has left
+param p;                             // the generator's parameters:
+const rope_c = p.rope_c;                        // framework/csl/lib/rope_math.csl constants
+const n_rd = p.n_rd; const n_rd_res = p.n_rd_res;          // sums of squares, along the band row to the norm root
+const c = p.c;                             // colors: .q .ret .l
+const res = p.res;                           // .iq_ret .iq_l .oq_q, .ut_* and .t_* of each
+
+const rope = @import_module("../../../framework/csl/lib/rope_math.csl", .{ .N = 8, .c = rope_c });
+const nrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = n_rd, .res = n_rd_res });
+
+const D: u16 = 16;
+const KEPT: u16 = 16;                // a power of two
+
+var c32: [8]f32 align(8) = @zeros([8]f32);
+var x: [4 * D]f32 align(8) = @zeros([4 * D]f32);
+var y: [3 * D]f32 align(8) = @zeros([3 * D]f32);
+var prod: [4 * D]f32 align(8) = @zeros([4 * D]f32);
+var norm: [4]f32 align(8) = @zeros([4]f32);
+var cs: [D]f32 align(8) = @zeros([D]f32);            // [cos | cos], [-sin | sin] of the step's position
+var sn: [D]f32 align(8) = @zeros([D]f32);
+var ang: [KEPT * 2 * D]f32 align(8) = @zeros([KEPT * 2 * D]f32);   // [position mod 16][cs, sn]
+var ang_of = @zeros([KEPT]u32);                      // position + 1 an entry is for
+var pkt = @zeros([33]u32);
+var acc: [2 * D]f32 align(8) = @zeros([2 * D]f32);
+var inv = @zeros([2]f32);
+var o16: [2 * D]f16 align(8) = @zeros([2 * D]f16);
+
+var have_acc: bool = false;
+var have_l: bool = false;
+var out: u16 = 0;                                    // what has left: packet, sums of squares
+
+fn v(comptime a: [*]f32, comptime at: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, at);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[o + i] });
+}
+fn words(p: [*]u32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn fin(comptime q: u16, comptime n: u16) fabin_dsd { return @get_dsd(fabin_dsd, .{ .extent = n, .input_queue = @get_input_queue(q) }); }
+fn fout(comptime q: u16, comptime n: u16) fabout_dsd { return @get_dsd(fabout_dsd, .{ .extent = n, .output_queue = @get_output_queue(q) }); }
+
+const t_ret = @get_local_task_id(res.t_ret);
+const t_l = @get_local_task_id(res.t_l);
+const t_q = @get_local_task_id(res.t_q);
+
+fn set_freq(p: [*]f32) void { @fmovs(v(&c32, 0, 8), @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = 8 })); }
+fn arm() void {                                      // the receives of a step
+  have_acc = false; have_l = false; out = 0;
+  @mov32(words(@ptrcast([*]u32, &acc), 2 * D), fin(res.iq_ret, 2 * D), .{ .async = true, .ut_id = @get_ut_id(res.ut_ret), .activate = t_ret });
+  @mov32(words(@ptrcast([*]u32, &inv), 2), fin(res.iq_l, 2), .{ .async = true, .ut_id = @get_ut_id(res.ut_l), .activate = t_l });
+}
+
+fn angles_of(p: u32) void {                          // cs, sn of position p into the table
+  rope.cos_sin(@as(f32, p), &c32, &cs, &sn);
+  const k = @as(u16, p) & (KEPT - 1);
+  const a = k * 2 * D;
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &ang[a]), .extent = D }), v(&cs, 0, D));
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &ang[a + D]), .extent = D }), v(&sn, 0, D));
+  ang_of[k] = p + 1;
+}
+fn use_angles(p: u32) u16 {                          // where cs and sn of the position are in ang
+  const k = @as(u16, p) & (KEPT - 1);
+  if (ang_of[k] != p + 1) { angles_of(p); }          // a jump: a new conversation, a test
+  return k * 2 * D;
+}
+
+const r_d = @get_dsr(dsr_dest, 4); const r_a = @get_dsr(dsr_src0, 4); const r_b = @get_dsr(dsr_src1, 4);
+const r_xd = @get_xdsr(10); const r_xa = @get_xdsr(11); const r_xb = @get_xdsr(9);
+const r_s0 = @get_sr(15); const r_s1 = @get_sr(14);
+fn half(comptime n: u16) void {                      // prod[i][0 .. n) += prod[i][n .. 2 n)
+  const lo = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{4, n} -> prod[16 * i + j] });
+  const nn = @as(i16, n);
+  @load_to_dsr_xdsr_sr(r_d, r_xd, .{}, lo);
+  @load_to_dsr_xdsr_sr(r_a, r_xa, .{}, lo);
+  @load_to_dsr_xdsr_sr(r_b, r_xb, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{4, n} -> prod[16 * i + j + nn] }));
+  @fadds(r_d, r_a, r_b);
+}
+
+fn go(inp: [*]u32, pos: u32) void {                  // inp: [tag, 64 sums]
+  const an = use_angles(pos);
+  const sums = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &inp[1]), .extent = 4 * D });
+  // [a | b] -> [a cos - b sin | b cos + a sin] of q0, q1, k
+  @load_to_dsr_xdsr_sr(r_a, r_xa, .{r_s0}, @get_dsd(mem4d_dsd, .{ .tensor_access = |r, p, i|{3, 2, 8} -> x[16 * r + 8 - 8 * p + i] }));
+  @set_dsr_base_addr(r_a, @ptrcast([*]f32, &inp[1 + 8]));                  // (its first value is b's)
+  @load_to_dsr_xdsr_sr(r_b, r_xb, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |r, i|{3, D} -> ang[i] }));
+  @set_dsr_base_addr(r_b, @ptrcast([*]f32, &ang[an + D]));
+  @load_to_dsr(r_d, v(&y, 0, 3 * D));
+  @fmuls(r_d, r_a, r_b);
+  @set_dsr_base_addr(r_b, @ptrcast([*]f32, &ang[an]));
+  @load_to_dsr(r_d, v(&x, 0, 3 * D)); @load_to_dsr(r_a, sums);
+  @fmuls(r_d, r_a, r_b);
+  @fadds(v(&x, 0, 3 * D), v(&x, 0, 3 * D), v(&y, 0, 3 * D));
+  @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &pkt), .extent = 3 * D }), v(&x, 0, 3 * D));
+  @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &pkt[3 * D / 2]), .extent = D }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &inp[1 + 3 * D]), .extent = D }));
+  pkt[32] = inp[0];
+  @mov32(fout(res.oq_q, 33), words(&pkt, 33), .{ .async = true, .ut_id = @get_ut_id(res.ut_q), .activate = t_q });
+  // the norms come after the packet: the cache PEs work on it for longer
+  @fmuls(v(&prod, 0, 4 * D), sums, sums);
+  half(8); half(4); half(2);
+  for (@range(u16, 4)) |i| { norm[i] = prod[16 * i] + prod[16 * i + 1]; }
+  nrd.start(&norm);
+}
+task q_sent() void { out += 1; done(); }
+task norm_sent() void { out += 1; done(); }
+task acc_in() void { have_acc = true; result(); }
+task l_in() void { have_l = true; result(); }
+fn result() void {
+  if (!have_acc or !have_l) { return; }
+  @fmuls(v(&acc, 0, D), v(&acc, 0, D), inv[0]);
+  @fmuls(v(&acc, D, D), v(&acc, D, D), inv[1]);
+  @fs2h(@get_dsd(mem4d_dsd, .{ .tensor_access = |h, p, k, j|{2, 2, 4, 2} -> o16[8 * k + 4 * h + 2 * p + j] }), v(&acc, 0, 2 * D));
+  send_up(@ptrcast([*]u32, &o16), D);
+}
+
+fn done() void { if (out == 2) { finished(); } }     // (the words for the mid PE are the caller's)
+fn after(pos: u32) void { angles_of(pos + 1); }      // off the critical path
+
+comptime {
+  @bind_local_task(acc_in, t_ret);
+  @bind_local_task(l_in, t_l);
+  @bind_local_task(q_sent, t_q);
+  @bind_local_task(norm_sent, @get_local_task_id(n_rd_res.done));
+  @initialize_queue(@get_input_queue(res.iq_ret), .{ .color = @get_color(c.ret) });
+  @initialize_queue(@get_input_queue(res.iq_l), .{ .color = @get_color(c.l) });
+  @initialize_queue(@get_output_queue(res.oq_q), .{ .color = @get_color(c.q) });
+}

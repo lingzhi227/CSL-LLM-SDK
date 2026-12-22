@@ -1,0 +1,104 @@
+// norm.csl: the stream column's PE in band row 0: the factors of every normalisation of the layer (docs/qsa.md section
+// 5, step 4).
+//   in:  sums over the columns [q 16 | k 2 | iq 4 | b 1 | t | place] (row reduction; the root has no share of its own;
+//     t and page << 16 | slot are whole numbers below 2^24)
+//   out: norm packet [t | place | r_b | lo | inv | r_iq 4 | r_q 16 | r_k 2] down the trunk to the softmax rows
+//   r = 1 / sqrt(sum / dims + eps): 2 Newton steps from a start made of the exponent and 7 bits (error 5e-6: r_q and
+//   the products with K end in f16); r_q also holds 1 / sqrt(256) and log2 e, so that score r_q is the base-2 logarithm
+//   of a weight
+// Host symbol c32 (f32) [4]: [lo | inv of the histogram | eps | -]
+param memcpy_params;
+param LOOP: bool;
+// c .down;  q .oq_d .ut_d .t_d
+param P;
+param c;
+param q;
+param s_rd;
+param s_rd_res;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const srd = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = s_rd, .res = s_rd_res });
+const NS: u16 = 25;
+const NR: u16 = 23;
+const NP: u16 = 27;
+var c32 = @constants([16]f32, 0.0); var stats = @zeros([8]u32);  // 0 sums here, 1 packet on its way, 7 f_run
+var c_ptr: [*]f32 = &c32; var stats_ptr: [*]u32 = &stats;
+var sq: [NS + 1]f32 align(16) = @zeros([NS + 1]f32);             // (two sources of an operation start 2 words apart)
+var y: [NR + 3]f32 align(16) = @zeros([NR + 3]f32);
+var z: [NR + 1]f32 align(16) = @zeros([NR + 1]f32);
+var np = @zeros([NP]f32);
+var tw = @zeros([2]u32);
+noinline fn now() void { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &tw)); }
+fn stamp(comptime k: u16) void { if (!LOOP) { now(); stats[k] = tw[0]; } }
+const t_d = @get_local_task_id(q.t_d);
+fn v(comptime p: [*]f32, comptime o: i16, comptime n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> p[o + i] });
+}
+
+// high halves of y (from 2 on) and of sq
+const yh_d = @get_dsr(dsr_dest, 4);
+const xh = @get_dsr(dsr_src0, 4);
+const yh_s2 = @get_dsr(dsr_src0, 5);
+const yh_d2 = @get_dsr(dsr_dest, 5);
+fn high(p: [*]f32) mem1d_dsd {
+  return @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, p), .extent = NR, .stride = 2 }),
+      1, u16);
+}
+
+task s_done() void {
+  stamp(0);
+  np[0] = @bitcast(f32, @as(u32, @as(i32, sq[23])));
+  np[1] = @bitcast(f32, @as(u32, @as(i32, sq[24])));
+  @fmuls(v(&sq, 0, 18), v(&sq, 0, 18), P.DQ);        // 1 / 256
+  @fmuls(v(&sq, 18, 5), v(&sq, 18, 5), P.DI);        // 1 / 128
+  @fadds(v(&sq, 0, NR), v(&sq, 0, NR), c32[2]);
+  @slr16(yh_d, xh, 1);                               // y = 2^-(e / 2): high half 0x5F37 - (high half >> 1), low half 0
+  @xor16(yh_d2, yh_s2, @as(u16, 0xFFFF)); @add16(yh_d2, yh_s2, @as(u16, 0x5F38));
+  @fmuls(v(&sq, 0, NR), v(&sq, 0, NR), 0.5);
+  step(); step();
+  np[2] = y[2 + 22];
+  np[3] = c32[0];
+  np[4] = c32[1];
+  @fmovs(v(&np, 5, 4), v(&y, 2 + 18, 4));
+  @fmuls(v(&np, 9, 16), v(&y, 2, 16), P.RQ);
+  @fmovs(v(&np, 25, 2), v(&y, 2 + 16, 2));
+  stamp(1);
+  @fmovs(@get_dsd(fabout_dsd, .{ .extent = NP, .output_queue = @get_output_queue(q.oq_d) }), v(&np, 0, NP),
+      .{ .async = true, .ut_id = @get_ut_id(q.ut_d), .activate = t_d });
+}
+
+fn step() void {
+  @fmuls(v(&z, 0, NR), v(&y, 2, NR), v(&y, 2, NR));
+  @fmuls(v(&z, 0, NR), v(&z, 0, NR), v(&sq, 0, NR));
+  @fsubs(v(&z, 0, NR), 1.5, v(&z, 0, NR));
+  @fmuls(v(&y, 2, NR), v(&y, 2, NR), v(&z, 0, NR));
+}
+
+task d_task() void { start_step(); }
+fn start_step() void { @fmovs(v(&y, 2, NR), 0.0); srd.start(&sq); }
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) {
+    armed = true;
+    const h = high(@ptrcast([*]f32, &y[2]));
+    @load_to_dsr(yh_d, h, .{ .save_address = false });
+    @load_to_dsr(yh_d2, h, .{ .save_address = false });
+    @load_to_dsr(yh_s2, h, .{ .save_address = false });
+    @load_to_dsr(xh, high(&sq), .{ .save_address = false });
+    start_step();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void { stamp(7); sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(s_done, @get_local_task_id(s_rd_res.done));
+  @bind_local_task(d_task, t_d);
+  @initialize_queue(@get_output_queue(q.oq_d), .{ .color = @get_color(c.down) });
+  @export_symbol(c_ptr, "c32");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

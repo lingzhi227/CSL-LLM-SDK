@@ -1,0 +1,16 @@
+{"what": "split_run parts", "front": "node-1", "server": "node-2", "device": "NVIDIA A100-SXM4-40GB", "job": "62600074", "gpu_aware_mpi": "0", "rows": [
+  {"part": "front: merge, rest of the layer, query to host memory, seen by the CPU", "median_us": 147.41, "p10_us": 146.23, "p90_us": 148.76, "p99_us": 150.13, "mean_us": 147.46},
+  {"part": "front: merge, rest of the layer, pipelined", "median_us": 134.45, "p10_us": 134.16, "p90_us": 134.79, "p99_us": 135.14, "mean_us": 134.45},
+  {"part": "front: own scan, pipelined", "positions": 5376, "median_us": 66.80, "p10_us": 66.56, "p90_us": 66.95, "p99_us": 67.16, "mean_us": 66.77},
+  {"part": "front: own scan, pipelined", "positions": 9024, "median_us": 73.23, "p10_us": 72.87, "p90_us": 73.73, "p99_us": 73.91, "mean_us": 73.25},
+  {"part": "front: own scan, pipelined", "positions": 44352, "median_us": 192.95, "p10_us": 192.22, "p90_us": 193.84, "p99_us": 194.12, "mean_us": 192.92},
+  {"part": "front: own scan, pipelined", "positions": 65536, "median_us": 310.40, "p10_us": 309.95, "p90_us": 310.97, "p99_us": 311.17, "mean_us": 310.39},
+  {"part": "front: own scan, pipelined", "positions": 130048, "median_us": 518.11, "p10_us": 517.37, "p90_us": 519.51, "p99_us": 521.38, "mean_us": 518.17},
+  {"part": "server: query in host memory to answer in host memory", "positions": 21184, "median_us": 126.82, "p10_us": 125.24, "p90_us": 128.49, "p99_us": 129.96, "mean_us": 126.81},
+  {"part": "server: query in host memory to answer in host memory", "positions": 56512, "median_us": 309.04, "p10_us": 306.75, "p90_us": 312.04, "p99_us": 314.89, "mean_us": 309.72},
+  {"part": "server: query in host memory to answer in host memory", "positions": 65536, "median_us": 321.53, "p10_us": 319.24, "p90_us": 325.19, "p99_us": 333.04, "mean_us": 322.16},
+  {"part": "server: query in host memory to answer in host memory", "positions": 85696, "median_us": 411.78, "p10_us": 409.31, "p90_us": 414.80, "p99_us": 417.29, "mean_us": 411.93},
+  {"part": "server: query in host memory to answer in host memory", "positions": 124672, "median_us": 521.89, "p10_us": 519.23, "p90_us": 525.03, "p99_us": 528.48, "mean_us": 522.07},
+  {"part": "server: query in host memory to answer in host memory", "positions": 130048, "median_us": 531.83, "p10_us": 529.01, "p90_us": 547.29, "p99_us": 551.46, "mean_us": 534.28},
+  {"part": "channel: query out, answer back, no GPU", "median_us": 10.71, "p10_us": 10.31, "p90_us": 11.40, "p99_us": 13.15, "mean_us": 10.84}
+]}

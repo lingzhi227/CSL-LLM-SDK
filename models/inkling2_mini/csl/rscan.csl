@@ -1,0 +1,84 @@
+// rscan.csl: what a cache PE of the ring holds and the sums it makes, for one query head h at a time; S slots j, 16 dims i. No fabric, no tasks. Module of csl/rcache.csl; tests/micro/rscan_pe.csl runs it on one PE.
+//
+//   scores(h)  T[j] = sum over i of K[i][j] q[h][i]
+//   bias(h)    B[j] = sum over i = 0, 1 of P[i][t - u_j] rel[h][i];  hide(h): slots that must not be seen get -1000
+//   values(h)  acc[i] = (sum over j of V[j][i] w[h][j]) g[h]                                  one f32 rounding per add, inputs in order
+// w (f16 bits): the tables, then the keys and values.
+//   keys and values, per application: K[dim][slot], then V[slot][dim]
+//   tables: the slice's two rows of a layer's relative-position table, per layer [distance of the page's newest position, 0 .. P - 1][row][2 S - 1]:
+// entry n of a run is the bias at the distance d0 + P ((S - 1 - n) mod S). Slot j of the page holds the position that is (newest slot - j) mod S turns of the ring old, so the S values for the slots 0 .. S - 1
+// lie side by side from n = S - 1 - newest on: that is why a run is almost twice as long as S.
+param S: u16;                        // slots of a page
+param P: u16;                        // pages of the ring
+param APPS: u16;                     // applications
+param LA: u16;                       // attention layers, each with a table of its own
+
+const D: u16 = 16;
+const KW: u16 = D * S;
+const RUN: u16 = 2 * S - 1;
+const S_I: i16 = @as(i16, S); const S2: i16 = 2 * S_I;
+const WH: u16 = 1 + (S + 1) / 2; const WH2: i16 = 2 * @as(i16, WH);            // words of a query head's weights
+const AT_KV: u16 = LA * P * 2 * RUN;
+var w: [AT_KV + APPS * 2 * KW]u16 align(16) = @zeros([AT_KV + APPS * 2 * KW]u16);
+var pkt: [80]f16 align(4) = @zeros([80]f16);         // [segment c][q0 4 | q1 4 | q2 4 | k 4 | v 4]
+var rel: [6]f16 align(4) = @zeros([6]f16);           // [h][i]
+var wts: [6 * WH]f16 align(4) = @zeros([6 * WH]f16); // [h][g f32 | w[j] f16]
+var tb: [6 * S]f32 align(16) = @zeros([6 * S]f32);   // [h][T[j] | B[j]]
+var acc: [3 * D]f32 align(16) = @zeros([3 * D]f32);
+fn keys(app: u16) [*]f16 { return @ptrcast([*]f16, &w[AT_KV + app * 2 * KW]); }
+
+const g_dst = @get_dsr(dsr_dest, 2); const g_acc = @get_dsr(dsr_src0, 2); const g_col = @get_dsr(dsr_src1, 2);
+fn mac(x: f16) void { @fmachs(g_dst, g_acc, g_col, x); }
+const fixed = .{ .save_address = false }; const walk = .{ .save_address = true };
+
+fn clear() void {                                    // before a step's packet comes
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{6 * S} -> tb[i] }), 0.0);
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3 * D} -> acc[i] }), 0.0);
+}
+fn store_k(app: u16, j: u16) void {                  // k of the packet into slot j
+  const K = keys(app);
+  @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &K[j]), .extent = D, .stride = S_I }), @get_dsd(mem4d_dsd, .{ .tensor_access = |c, m|{4, 4} -> pkt[12 + 20 * c + m] }));
+}
+fn store_v(app: u16, j: u16) void {
+  const K = keys(app);
+  @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &K[KW + D * j]), .extent = D }), @get_dsd(mem4d_dsd, .{ .tensor_access = |c, m|{4, 4} -> pkt[16 + 20 * c + m] }));
+}
+fn scores(comptime h: i16, app: u16) void {
+  const o = @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{S} -> tb[S2 * h + j] });
+  @load_to_dsr(g_dst, o, fixed); @load_to_dsr(g_acc, o, fixed);
+  @load_to_dsr(g_col, @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{S} -> wts[j] }), walk);
+  @set_dsr_base_addr(g_col, keys(app));
+  @map(mac, @get_dsd(mem4d_dsd, .{ .tensor_access = |c, m|{4, 4} -> pkt[4 * h + 20 * c + m] }));
+}
+fn table(layer: u16, d0: u16, newest: u16) u16 { return (layer * P + d0) * (2 * RUN) + (S - 1 - newest); }          // newest: the slot of the page's newest position, d0 its distance
+fn bias(comptime h: i16, at: u16) void {
+  const o = @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{S} -> tb[S2 * h + S_I + j] });
+  @load_to_dsr(g_dst, o, fixed); @load_to_dsr(g_acc, o, fixed);
+  @load_to_dsr(g_col, @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{S} -> wts[j] }), fixed);
+  @set_dsr_base_addr(g_col, @ptrcast([*]f16, &w[at]));
+  mac(rel[@as(u16, 2 * h)]);
+  @set_dsr_base_addr(g_col, @ptrcast([*]f16, &w[at + RUN]));
+  mac(rel[@as(u16, 2 * h + 1)]);
+}
+fn hide(comptime h: u16, newest: u16, n: u16) void { // the n slots after the newest one, around the end: never filled, or older than the window
+  if (n == 0) { return; }
+  var j = newest + 1;
+  if (j == S) { j = 0; }
+  const b = @ptrcast([*]f32, &tb[2 * S * h + S]);
+  if (n == 1) { b[j] = -1000.0; return; }            // (a full ring whose length is the window and one slot per page)
+  var k = S - j;
+  if (n < k) { k = n; }
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &b[j]), .extent = k }), -1000.0);
+  if (n > k) { @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = b, .extent = n - k }), -1000.0); }
+}
+fn values(comptime h: i16, app: u16) void {
+  const o = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> acc[16 * h + i] });
+  @load_to_dsr(g_dst, o, fixed); @load_to_dsr(g_acc, o, fixed);
+  @load_to_dsr(g_col, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> pkt[i] }), walk);
+  const K = keys(app);
+  @set_dsr_base_addr(g_col, @ptrcast([*]f16, &K[KW]));
+  @map(mac, @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{S} -> wts[WH2 * h + 2 + j] }));
+  const g = @ptrcast([*]f32, &wts[@as(u16, WH2 * h)]);
+  @fmuls(o, o, g[0]);
+}
+comptime { @comptime_assert(S < 128); }              // the largest stride is S (store_k); a descriptor's stride is cut off without a message from 256 on

@@ -1,0 +1,56 @@
+[
+ {
+  "effort": "low",
+  "answer": "391",
+  "reasoning": "17 * 23 = 391.",
+  "timings": {
+   "prompt_tokens": 39,
+   "cached_tokens": 0,
+   "prefill_s": 0.00305,
+   "decode_s": 0.00972,
+   "decode_tok_s": 1645.6,
+   "total_s": 0.0218
+  },
+  "context": {
+   "used": 55,
+   "max": 109392,
+   "left": 109337
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 39,
+   "completion_tokens": 17,
+   "total_tokens": 56,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  }
+ },
+ {
+  "effort": "xhigh",
+  "answer": "17 × 23 = 17 × 20 + 17 × 3 = 340 + 51 = **391**",
+  "reasoning": "The user asks: What is 17 * 23? Give the number at the end.\n\n17 * 23 = 391.\n\nLet me verify: 17 * 23 = 17 * 20 + 17 * 3 = 340 + 51 = 391.\n\nThey want the number at the end. So I should give a brief answer ending with 391.",
+  "timings": {
+   "prompt_tokens": 40,
+   "cached_tokens": 0,
+   "prefill_s": 0.0031,
+   "decode_s": 0.07155,
+   "decode_tok_s": 1900.8,
+   "total_s": 0.0846
+  },
+  "context": {
+   "used": 176,
+   "max": 109392,
+   "left": 109216
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 40,
+   "completion_tokens": 137,
+   "total_tokens": 177,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  }
+ }
+]

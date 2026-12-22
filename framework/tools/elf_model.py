@@ -9,7 +9,9 @@ ELFs, docs/embedding.md §10.5), so this is the D6 metric (ROADMAP: fewer PE cod
 The walk is framework/tools/mini_link.py's (loops, if / else chains, local consts, the header's const arrays) with
 the color configs kept: every `@set_tile_code` and `@set_color_config` statement is evaluated to its PE, and a
 PE's image key is (program, its parameter text with get_params normalized, edge column, the sorted color
-configs set on it). A condition the walker cannot evaluate is counted and reported (it then takes every
+configs set on it). Against three compiled wafers (16 channels) the count of the cell programs is exact (3,924, 6,238 and 18,601); the SDK adds
+136 programs of its own, and memcpy makes some tens more of the idle PEs and others. A wafer without KV pools had 5 % more cell images than
+the model says, for a reason not found. A condition the walker cannot evaluate is counted and reported (it then takes every
 branch, as mini_link does, so the count is an upper bound).
 
     python3 framework/tools/elf_model.py LAYOUT [--json OUT] [--top 20]
@@ -29,7 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mini_link import (IDENT, Header, key_of, literal, match, split_args,  # noqa: E402
+from mini_link import (IDENT, Header, array_of, key_of, literal, match, split_args,  # noqa: E402
                        statement_end, strip_comments, substitute, to_py)
 
 TILE = re.compile(r'@set_tile_code\(\s*(.*?)\s*,\s*(.*?)\s*,\s*"([^"]+)"\s*,\s*(\.\{.*\})\s*\)\s*;\s*$', re.S)
@@ -127,7 +129,10 @@ class Walker:
         c = self.code_cache.get(expr)
         if c is None:
             c = self.code_cache[expr] = compile(to_py(expr), "<expr>", "eval")
-        return eval(c, {"__builtins__": {}}, env)
+        try:
+            return eval(c, {"__builtins__": {}}, env)
+        except NameError as e:
+            raise ValueError(f"cannot evaluate `{expr}` in the layout: {e}") from None
 
     def intern(self, s: str) -> int:
         k = self.texts.get(s)
@@ -140,7 +145,7 @@ class Walker:
             kind = nd[0]
             if kind == "for":
                 _, var, args, body = nd
-                a = [self.ev(substitute(x, {}, self.h.arrays), env) for x in split_args(args)]
+                a = [self.ev(substitute(x, {}, env), env) for x in split_args(args)]
                 rng = range(a[0]) if len(a) == 1 else range(*a)
                 saved = (env.get(var), subst.get(var))
                 for v in rng:
@@ -173,20 +178,23 @@ class Walker:
                     self.walk(other, dict(env), dict(subst))
             elif kind == "const":
                 _, name, expr = nd
+                a = array_of(expr, env)
                 try:
-                    v = self.ev(expr, env)
+                    v = self.ev(expr, env) if a is None else None
                 except Exception:
                     v = None
-                if isinstance(v, (int, bool)):
+                if a is not None:
+                    env[name] = a                                   # looked up by `substitute` and by `ev`
+                elif isinstance(v, (int, bool)):
                     env[name] = v
                     subst[name] = literal(v)
                 else:
-                    subst[name] = substitute(expr, subst, self.h.arrays).strip()
+                    subst[name] = substitute(expr, subst, env).strip()
             elif kind == "tile":
                 _, xe, ye, prog, params, ids = nd
                 x, y = self.ev(xe, env), self.ev(ye, env)
                 if "[" in params or not ids.isdisjoint(subst):
-                    params = substitute(params, subst, self.h.arrays)
+                    params = substitute(params, subst, env)
                 if (x, y) in self.tiles:
                     self.retile += 1
                 self.tiles[(x, y)] = (prog, self.intern(self.canon.key(params)))
@@ -194,19 +202,11 @@ class Walker:
                 _, xe, ye, rest, ids = nd
                 x, y = self.ev(xe, env), self.ev(ye, env)
                 if "[" in rest or not ids.isdisjoint(subst):
-                    rest = substitute(rest, subst, self.h.arrays)
+                    rest = substitute(rest, subst, env)
                 if (x, y) not in self.tiles:            # cslc: "no @set_tile_code called for coordinates"
                     self.early += 1
                     self.early_example = self.early_example or (x, y, rest[:80])
                 self.colors[(x, y)].append(self.intern(rest))
-
-
-def cond_py(expr: str) -> str:
-    """CSL `if (C) A else B` (the whole expression) as a Python conditional, then tools/mini_link.to_py."""
-    c = re.match(r"\s*if\s*\((.*?)\)\s*(.+?)\s+else\s+(.+)$", expr, re.S)
-    if c and expr.strip().startswith("if"):
-        expr = f"(({c.group(2)}) if ({c.group(1)}) else ({c.group(3)}))"
-    return to_py(expr)
 
 
 class Canon:
@@ -226,7 +226,7 @@ class Canon:
             self.fns[m.group(1)] = (names, stmts)
             if len(stmts) == 1 and stmts[0].startswith("return") and ".{" not in stmts[0]:
                 try:
-                    self.env[m.group(1)] = eval(f"lambda {', '.join(names)}: {cond_py(stmts[0][6:].strip())}",
+                    self.env[m.group(1)] = eval(f"lambda {', '.join(names)}: {to_py(stmts[0][6:].strip())}",
                                                 {"__builtins__": {}, **header.env})
                 except SyntaxError:
                     pass
@@ -269,19 +269,19 @@ class Canon:
         if m and m.group(1) in self.fns and m.group(1) not in env:
             names, stmts = self.fns[m.group(1)]
             try:
-                args = [eval(compile(cond_py(a), "<arg>", "eval"), {"__builtins__": {}}, env)
+                args = [eval(compile(to_py(a), "<arg>", "eval"), {"__builtins__": {}}, env)
                         for a in split_args(m.group(2))]
                 loc = dict(env, **dict(zip(names, args)))
                 for st in stmts:
                     c = re.match(rf"const\s+({IDENT})\s*(?::\s*\w+\s*)?=\s*(.*)$", st, re.S)
                     if c:
-                        loc[c.group(1)] = eval(compile(cond_py(c.group(2)), "<c>", "eval"), {"__builtins__": {}}, loc)
+                        loc[c.group(1)] = eval(compile(to_py(c.group(2)), "<c>", "eval"), {"__builtins__": {}}, loc)
                     elif st.startswith("return"):
                         return self.value(st[6:], loc)
             except Exception:
                 return t
         try:
-            v = eval(compile(cond_py(t), "<v>", "eval"), {"__builtins__": {}}, env)
+            v = eval(compile(to_py(t), "<v>", "eval"), {"__builtins__": {}}, env)
             if isinstance(v, (bool, int, float)):
                 return literal(v) if not isinstance(v, float) else repr(v)
         except Exception:

@@ -1,0 +1,55 @@
+// which strides does a memory descriptor really take? a[i] = i; every form reads 4 elements, [200, 256, 511]
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+var a = @zeros([2048]u16); var o = @zeros([60]u16);
+var o_ptr: [*]u16 = &o;
+fn d(comptime i: u16, comptime k: u16) mem1d_dsd {
+  const at = @as(i16, 20 * i + 4 * k);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{4} -> o[at + j] });
+}
+
+fn m2(comptime i: u16, comptime s: i16) void {               // two long dimensions: a[s i + j], 2 x 2
+  @mov16(d(i, 4), @get_dsd(mem4d_dsd, .{ .tensor_access = |p, q|{2, 2} -> a[s * p + q] }));
+}
+
+noinline fn f0() void {
+  // stride 200
+  @mov16(d(0, 0), @get_dsd(mem1d_dsd, .{ .base_address = &a, .extent = 4, .stride = 200 }));
+  // (tensor_access: refused by the compiler above 127)
+  @mov16(d(0, 2), @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{4, 1} -> a[200 * i + j] }));
+  @mov16(d(0, 3), @get_dsd(mem4d_dsd, .{ .tensor_access = |j, i|{1, 4} -> a[200 * i + 2 * j] }));
+  m2(0, 200);
+
+}
+
+noinline fn f1() void {
+  // stride 256
+  @mov16(d(1, 0), @get_dsd(mem1d_dsd, .{ .base_address = &a, .extent = 4, .stride = 256 }));
+  // (tensor_access: refused by the compiler above 127)
+  @mov16(d(1, 2), @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{4, 1} -> a[256 * i + j] }));
+  @mov16(d(1, 3), @get_dsd(mem4d_dsd, .{ .tensor_access = |j, i|{1, 4} -> a[256 * i + 2 * j] }));
+  m2(1, 256);
+
+}
+
+noinline fn f2() void {
+  // stride 511
+  @mov16(d(2, 0), @get_dsd(mem1d_dsd, .{ .base_address = &a, .extent = 4, .stride = 511 }));
+  // (tensor_access: refused by the compiler above 127)
+  @mov16(d(2, 2), @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{4, 1} -> a[511 * i + j] }));
+  @mov16(d(2, 3), @get_dsd(mem4d_dsd, .{ .tensor_access = |j, i|{1, 4} -> a[511 * i + 2 * j] }));
+  m2(2, 511);
+}
+
+fn f_run() void {
+  var k: u16 = 0;
+  while (k < 2048) : (k += 1) {
+    a[k] = k;
+  }
+  f0();
+  f1();
+  f2();
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime { @export_symbol(o_ptr, "o"); @export_symbol(f_run); }

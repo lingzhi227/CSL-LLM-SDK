@@ -1,0 +1,147 @@
+// One cache PE: D = 14 latent dims of up to 32 slots, 16 heads.
+//   c[i][j]  latents, dims major within the chunk (j = slot)        q[i][h] query on the latents        p[j][h] weights
+//   scores   S = sum over i of c[i][j] q[i][h]         values  A[i][h] = sum over j of c[i][j] p[j][h]
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const D: u16 = 14; const CM: u16 = 32; const NH: u16 = 16;
+const NH_I: i16 = 16; const CM_I: i16 = 32;
+
+var c: [D * CM]f16 align(16) = @zeros([D * CM]f16);
+var pad0: [4]u16 = @zeros([4]u16);
+var q: [D * NH]f16 align(16) = @zeros([D * NH]f16);
+var p: [CM * NH]f16 align(16) = @zeros([CM * NH]f16);
+var s16: [NH * CM]f16 align(16) = @zeros([NH * CM]f16);
+var a16: [D * NH]f16 align(16) = @zeros([D * NH]f16);
+var s32: [NH * CM]f32 align(16) = @zeros([NH * CM]f32);
+var a32: [D * NH]f32 align(16) = @zeros([D * NH]f32);
+var cycles = @zeros([32]u32);
+var c_ptr: [*]f16 = &c; var q_ptr: [*]f16 = &q; var p_ptr: [*]f16 = &p; var s16_ptr: [*]f16 = &s16; var a16_ptr: [*]f16 = &a16;
+var s32_ptr: [*]f32 = &s32; var a32_ptr: [*]f32 = &a32; var cycles_ptr: [*]u32 = &cycles;
+
+var t_buf = @zeros([tsc.tsc_size_words]u16);
+noinline fn now() u32 { tsc.get_timestamp(&t_buf); return @as(u32, t_buf[0]) | (@as(u32, t_buf[1]) << 16); }
+
+const dst = @get_dsr(dsr_dest, 2); const src = @get_dsr(dsr_src0, 2); const vec = @get_dsr(dsr_src1, 2);
+fn mac16(x: f16) void { @fmach(dst, src, vec, x); }
+fn mac32(x: f16) void { @fmachs(dst, src, vec, x); }
+fn v16(a: [*]f16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = a, .extent = n }); }
+fn v32(a: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = a, .extent = n }); }
+
+// scores, vector over heads: s[j][:] += c[i][j] q[i][:], one slot after the other
+fn scores_heads16(n: u16) void {
+  @fmovh(v16(&s16, n * NH), 0.0);
+  var sd = v16(&s16, NH);
+  var cd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> c[CM_I * i] });
+  var j: u16 = 0;
+  while (j < n) : (j += 1) {
+    @load_to_dsr(dst, sd, .{ .save_address = false });
+    @load_to_dsr(src, sd, .{ .save_address = false });
+    @load_to_dsr(vec, v16(&q, NH), .{ .save_address = true });
+    @map(mac16, cd);
+    sd = @increment_dsd_offset(sd, NH, f16);
+    cd = @increment_dsd_offset(cd, 1, f16);
+  }
+}
+fn scores_heads32(n: u16) void {
+  @fmovs(v32(&s32, n * NH), 0.0);
+  var sd = v32(&s32, NH);
+  var cd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> c[CM_I * i] });
+  var j: u16 = 0;
+  while (j < n) : (j += 1) {
+    @load_to_dsr(dst, sd, .{ .save_address = false });
+    @load_to_dsr(src, sd, .{ .save_address = false });
+    @load_to_dsr(vec, v16(&q, NH), .{ .save_address = true });
+    @map(mac32, cd);
+    sd = @increment_dsd_offset(sd, NH, f32);
+    cd = @increment_dsd_offset(cd, 1, f16);
+  }
+}
+// scores, vector over the 32 slots of a full chunk: s[h][:] += q[i][h] c[i][:]
+fn scores_slots16() void {
+  @fmovh(v16(&s16, CM * NH), 0.0);
+  var sd = v16(&s16, CM);
+  var qd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> q[NH_I * i] });
+  for (@range(u16, NH)) |_| {
+    @load_to_dsr(dst, sd, .{ .save_address = false });
+    @load_to_dsr(src, sd, .{ .save_address = false });
+    @load_to_dsr(vec, v16(&c, CM), .{ .save_address = true });
+    @map(mac16, qd);
+    sd = @increment_dsd_offset(sd, @as(i16, CM), f16);
+    qd = @increment_dsd_offset(qd, 1, f16);
+  }
+}
+fn scores_slots32() void {
+  @fmovs(v32(&s32, CM * NH), 0.0);
+  var sd = v32(&s32, CM);
+  var qd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> q[NH_I * i] });
+  for (@range(u16, NH)) |_| {
+    @load_to_dsr(dst, sd, .{ .save_address = false });
+    @load_to_dsr(src, sd, .{ .save_address = false });
+    @load_to_dsr(vec, v16(&c, CM), .{ .save_address = true });
+    @map(mac32, qd);
+    sd = @increment_dsd_offset(sd, @as(i16, CM), f32);
+    qd = @increment_dsd_offset(qd, 1, f16);
+  }
+}
+// values: a[i][:] += c[i][j] p[j][:], one dim after the other, walking through the slots' weights
+fn values16(n: u16) void {
+  @fmovh(v16(&a16, D * NH), 0.0);
+  var ad = v16(&a16, NH);
+  var cd = v16(&c, n);
+  for (@range(u16, D)) |_| {
+    @load_to_dsr(dst, ad, .{ .save_address = false });
+    @load_to_dsr(src, ad, .{ .save_address = false });
+    @load_to_dsr(vec, v16(&p, NH), .{ .save_address = true });
+    @map(mac16, cd);
+    ad = @increment_dsd_offset(ad, NH, f16);
+    cd = @increment_dsd_offset(cd, @as(i16, CM), f16);
+  }
+}
+fn values32(n: u16) void {
+  @fmovs(v32(&a32, D * NH), 0.0);
+  var ad = v32(&a32, NH);
+  var cd = v16(&c, n);
+  for (@range(u16, D)) |_| {
+    @load_to_dsr(dst, ad, .{ .save_address = false });
+    @load_to_dsr(src, ad, .{ .save_address = false });
+    @load_to_dsr(vec, v16(&p, NH), .{ .save_address = true });
+    @map(mac32, cd);
+    ad = @increment_dsd_offset(ad, NH, f32);
+    cd = @increment_dsd_offset(cd, @as(i16, CM), f16);
+  }
+}
+
+fn f_run() void {
+  tsc.enable_tsc();
+  var t = now(); cycles[0] = now() - t;
+  t = now(); scores_heads16(1); cycles[1] = now() - t;
+  t = now(); scores_heads16(4); cycles[2] = now() - t;
+  t = now(); scores_heads16(32); cycles[3] = now() - t;
+  t = now(); scores_heads32(1); cycles[4] = now() - t;
+  t = now(); scores_heads32(4); cycles[5] = now() - t;
+  t = now(); scores_heads32(32); cycles[6] = now() - t;
+  t = now(); values16(1); cycles[7] = now() - t;
+  t = now(); values16(4); cycles[8] = now() - t;
+  t = now(); values16(32); cycles[9] = now() - t;
+  t = now(); values32(1); cycles[10] = now() - t;
+  t = now(); values32(4); cycles[11] = now() - t;
+  t = now(); values32(32); cycles[12] = now() - t;
+  t = now(); scores_slots32(); cycles[13] = now() - t;
+  t = now(); scores_slots16(); cycles[14] = now() - t;
+  // the f16 chunk result in f32: scores transposed to [j][h], values added to a running f32 sum
+  t = now();
+  @fh2s(@get_dsd(mem4d_dsd, .{ .tensor_access = |h, j|{NH, CM} -> s32[NH_I * j + h] }), v16(&s16, NH * CM));
+  cycles[15] = now() - t;
+  t = now(); @faddhs(v32(&a32, D * NH), v32(&a32, D * NH), v16(&a16, D * NH)); cycles[16] = now() - t;
+  t = now(); @fh2s(v32(&s32, NH * CM), v16(&s16, NH * CM)); cycles[17] = now() - t;
+  t = now(); @fmulh(v16(&a16, D * NH), v16(&a16, D * NH), v16(&q, D * NH)); cycles[18] = now() - t;
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(c_ptr, "c"); @export_symbol(q_ptr, "q"); @export_symbol(p_ptr, "p");
+  @export_symbol(s16_ptr, "s16"); @export_symbol(a16_ptr, "a16"); @export_symbol(s32_ptr, "s32"); @export_symbol(a32_ptr, "a32");
+  @export_symbol(cycles_ptr, "cycles");
+  @export_symbol(f_run);
+}

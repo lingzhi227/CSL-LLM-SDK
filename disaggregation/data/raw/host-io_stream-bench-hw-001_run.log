@@ -1,0 +1,9 @@
+[     0.2 s] starting SdkRuntime (artifact upload, program load)
+[   132.3 s] runtime ready
+[   132.4 s] echo round trip, PE x=0, 1 words: median 1.354 ms, min 1.211, p90 1.527
+[   132.4 s] echo round trip, PE x=0, 4 words: median 1.340 ms, min 1.211, p90 1.388
+[   132.5 s] echo round trip, PE x=0, 16 words: median 1.301 ms, min 1.197, p90 1.371
+[   132.6 s] echo round trip, PE x=699, 1 words: median 1.245 ms, min 1.119, p90 1.453
+[   132.6 s] echo round trip, PE x=699, 4 words: median 1.278 ms, min 1.170, p90 1.356
+[   132.7 s] echo round trip, PE x=699, 16 words: median 1.318 ms, min 1.196, p90 1.478
+[   132.8 s] H2D streaming into one PE: 146.4 MB/s

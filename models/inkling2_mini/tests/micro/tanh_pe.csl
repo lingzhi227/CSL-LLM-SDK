@@ -1,0 +1,23 @@
+// csl/lib/tanh16.csl on one PE: the gates of an expert block (32 numbers) and of an attention block (96)
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const th = @import_module("../../csl/lib/tanh16.csl", .{ .N = 96, .KF = 0.25 });
+var inp: [96]f32 align(16) = @zeros([96]f32);
+var out: [96]f32 align(16) = @zeros([96]f32);
+var tm = @zeros([2]u32);
+var inp_ptr: [*]f32 = &inp; var out_ptr: [*]f32 = &out; var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+noinline fn copy() void { @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{96} -> out[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{96} -> inp[i] })); }
+noinline fn run32() void { th.run(&out, 32); }
+noinline fn run96() void { th.run(&out, 96); }
+fn f_run() void {
+  copy();
+  const a = now(); run32(); tm[0] = now() - a;
+  copy();
+  const b = now(); run96(); tm[1] = now() - b;
+  sys_mod.unblock_cmd_stream();
+}
+comptime { @export_symbol(inp_ptr, "inp"); @export_symbol(out_ptr, "out"); @export_symbol(tm_ptr, "tm"); @export_symbol(f_init); @export_symbol(f_run); }

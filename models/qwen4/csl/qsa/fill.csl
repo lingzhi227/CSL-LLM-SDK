@@ -1,0 +1,25 @@
+// fill.csl: tests only: contents of a slice from a seed, different from element to element, slot to slot and PE to PE
+// (the twin makes the same ones: ref/qsa_engine.py Pool.fill)
+param SF: u16; param SG: u16;
+var sd: u16 = 0;
+fn next() u16 { sd = sd * 25173 + 13849; return sd; }
+fn some() u16 { return (next() & 0x87FF) | 0x3800; }                 // +- 0.5 .. 2 as f16
+fn expo() u16 { return (next() & 0x0303) + 0x0E0E; }                 // powers of two 1/2 .. 4, two bytes
+fn scale() u16 { return ((next() & 1) + 14) << 10; }                 // 1/2 or 1 as f16
+fn some32() u32 { return 0x3F000000 + (@as(u32, next()) << 8); }     // 0.5 .. 2 as f32
+fn u_(p: [*]u16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+// (@map calls a function without arguments once more than there are elements: every array starts from a seed of its
+// own)
+fn slice(s: u16, kv: [*]u16, ex: [*]u16, ix: [*]u16, is: [*]u16, part: [*]u16, raw: [*]u16) void {
+  sd = s; @map(next, u_(kv, SF * 64));
+  sd = s ^ 0x3333; @map(expo, u_(ex, SF * 2));
+  sd = s ^ 0x1111; @map(next, u_(ix, 8 * SG));
+  sd = s ^ 0x5555; @map(scale, u_(is, SG));
+  sd = s ^ 0x2222; @map(some, u_(part, 64));
+  sd = s ^ 0x6666; @map(some, u_(raw, 128));
+}
+
+fn factors(s: u16, rb: [*]u32, n: u16) void {
+  sd = s ^ 0x4444;
+  @map(some32, @get_dsd(mem1d_dsd, .{ .base_address = rb, .extent = n }));
+}

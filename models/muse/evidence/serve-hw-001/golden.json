@@ -1,0 +1,130 @@
+[
+ {
+  "name": "chat",
+  "prompt": 112,
+  "tokens": 512,
+  "equal": 512,
+  "near_tie": false,
+  "same_prompt": true,
+  "timings": {
+   "prompt_tokens": 112,
+   "cached_tokens": 0,
+   "prefill_s": 0.04119,
+   "decode_s": 0.75851,
+   "decode_tok_s": 673.7,
+   "total_s": 0.9532
+  }
+ },
+ {
+  "name": "code",
+  "prompt": 129,
+  "tokens": 512,
+  "equal": 512,
+  "near_tie": false,
+  "same_prompt": true,
+  "timings": {
+   "prompt_tokens": 129,
+   "cached_tokens": 0,
+   "prefill_s": 0.04708,
+   "decode_s": 0.79967,
+   "decode_tok_s": 639.0,
+   "total_s": 1.1253
+  }
+ },
+ {
+  "name": "json",
+  "prompt": 305,
+  "tokens": 512,
+  "equal": 512,
+  "near_tie": false,
+  "same_prompt": true,
+  "timings": {
+   "prompt_tokens": 305,
+   "cached_tokens": 0,
+   "prefill_s": 0.10846,
+   "decode_s": 0.67589,
+   "decode_tok_s": 756.0,
+   "total_s": 1.0508
+  }
+ },
+ {
+  "name": "math",
+  "prompt": 136,
+  "tokens": 512,
+  "equal": 378,
+  "near_tie": true,
+  "same_prompt": true,
+  "timings": {
+   "prompt_tokens": 136,
+   "cached_tokens": 0,
+   "prefill_s": 0.04951,
+   "decode_s": 0.71488,
+   "decode_tok_s": 714.8,
+   "total_s": 1.0562
+  }
+ },
+ {
+  "name": "tool",
+  "prompt": 744,
+  "tokens": 512,
+  "equal": 512,
+  "near_tie": false,
+  "same_prompt": true,
+  "timings": {
+   "prompt_tokens": 744,
+   "cached_tokens": 0,
+   "prefill_s": 0.2624,
+   "decode_s": 0.7931,
+   "decode_tok_s": 644.3,
+   "total_s": 1.3539
+  }
+ },
+ {
+  "name": "chinese",
+  "prompt": 104,
+  "tokens": 512,
+  "equal": 96,
+  "near_tie": true,
+  "same_prompt": true,
+  "timings": {
+   "prompt_tokens": 104,
+   "cached_tokens": 0,
+   "prefill_s": 0.03842,
+   "decode_s": 0.77144,
+   "decode_tok_s": 662.4,
+   "total_s": 1.0662
+  }
+ },
+ {
+  "name": "doc2k",
+  "prompt": 2475,
+  "tokens": 50,
+  "equal": 50,
+  "near_tie": false,
+  "same_prompt": true,
+  "timings": {
+   "prompt_tokens": 2475,
+   "cached_tokens": 0,
+   "prefill_s": 0.88347,
+   "decode_s": 0.05846,
+   "decode_tok_s": 838.2,
+   "total_s": 1.2489
+  }
+ },
+ {
+  "name": "doc8k",
+  "prompt": 7913,
+  "tokens": 50,
+  "equal": 50,
+  "near_tie": false,
+  "same_prompt": true,
+  "timings": {
+   "prompt_tokens": 7913,
+   "cached_tokens": 0,
+   "prefill_s": 2.88266,
+   "decode_s": 0.03391,
+   "decode_tok_s": 1445.1,
+   "total_s": 3.1901
+  }
+ }
+]

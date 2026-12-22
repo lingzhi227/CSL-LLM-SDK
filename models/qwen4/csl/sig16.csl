@@ -1,0 +1,86 @@
+// sig16.csl: sigmoid of N numbers with f16 vector operations only: 29 of them, each N / 4 cycles and about 3 to start.
+// No fabric, no tasks, no table.
+//
+//   y = max(-|x| log2 e, -24) = n + f, n = round(y);  p' = 2^(n + 11) (1 + f (c1 + f (c2 + f c3))): the constants carry
+//   the 2^11, 2^n is added to the exponent bits;  p = 2^-11 p' (gradual underflow) r = 1 / (1 + p): linear start, two
+//   Newton steps;  sigma(x) = r for x > 0, p r for x <= 0
+//   sigma()     out = sigma(x)
+//   sigma_up()  out = 2^11 sigma(x): a gate that is nearly shut keeps its 11 bits down to 6e-8 (the GDN's output gate,
+//     csl/mid.csl: 2^-17 and less behind a chat's <|im_end|>)
+// Mean error 1.5e-4, largest 1.2e-3 (next to 1); 7e-4 relative on average, also for the small ones of sigma_up. The
+// published model computes this sigmoid in BF16, whose own rounding is larger (and whose range is f32's: with a floor
+// at 2^-13 whole blocks were wrong by 1.5 %). ref/sig16.py is the twin, bit for bit.
+param N: u16;                        // length
+param x: [*]f16; param out: [*]f16;  // N numbers each; out must not overlap x
+
+const L2E: f16 = -1.4426950408889634;
+// 2^11 times a minimax polynomial on [-1/2, 1/2], rounded to f16
+const C0: f16 = 2048.0;
+const C1: f16 = 1420.0;
+const C2: f16 = 496.25;
+const C3: f16 = 114.4375;
+const DOWN: f16 = 0.00048828125;                         // 2^-11
+// a lane starts 4 words off the one before (modulo 8): the two sources of an operation never share a bank
+const LANE: u16 = ((N + 11) & ~@as(u16, 7)) + 4;
+var z: [7 * LANE]f16 align(16) = @zeros([7 * LANE]f16);  // lanes: 0 a, 1 f, 2 p, 3 d, 4 r, 5 w, 6 s
+var n16: [N + 4]i16 align(16) = @zeros([N + 4]i16);
+
+// Descriptors as constants of the module: loaded by one instruction. (The same descriptor returned by a function inside
+// `sigma` is built at run time, 6 to 18 cycles for every operation: instruction trace, 4 Dec.)
+fn lane(comptime i: i16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{N} -> z[i * @as(i16, LANE) + j] });
+}
+
+const a_ = lane(0);
+const f_ = lane(1);
+const p_ = lane(2);
+const d_ = lane(3);
+const r_ = lane(4);
+const w_ = lane(5);
+const s_ = lane(6);
+const nv = @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{N} -> n16[j] });
+const xv = @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{N} -> x[j] });
+const ov = @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{N} -> out[j] });
+// (a lane as integers: only at run time)
+fn bits(comptime i: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]i16, &z[i * LANE]), .extent = N });
+}
+
+noinline fn sigma() void { make(false); }                // x is not changed
+noinline fn sigma_up() void { make(true); }
+fn make(comptime up: bool) void {
+  @fabsh(a_, xv);
+  @fmulh(f_, a_, L2E);                                   // y (may overflow to -infinity)
+  @fmaxh(f_, f_, @as(f16, -24.0));
+  @fh2xp16(nv, f_);
+  @xp162fh(w_, nv);
+  @fsubh(f_, f_, w_);                                    // f
+  @fmulh(p_, f_, C3);
+  @faddh(p_, p_, C2);
+  @fmulh(p_, p_, f_);
+  @faddh(p_, p_, C1);
+  @fmulh(p_, p_, f_);
+  @faddh(p_, p_, C0);
+  @sll16(nv, nv, @as(u16, 10));
+  @add16(bits(2), bits(2), nv);                          // p'
+  if (up) {
+    @fmulh(d_, p_, DOWN);
+    @faddh(d_, d_, @as(f16, 1.0));
+  } else {
+    @fmulh(p_, p_, DOWN);
+    @faddh(d_, p_, @as(f16, 1.0));
+  }
+  @fmulh(r_, d_, @as(f16, -0.47058823529411764));
+  @faddh(r_, r_, @as(f16, 1.4117647058823528));
+  @fmulh(w_, d_, r_);
+  @fsubh(w_, @as(f16, 2.0), w_);
+  @fmulh(r_, r_, w_);
+  @fmulh(w_, d_, r_);
+  @fsubh(w_, @as(f16, 2.0), w_);
+  @fmulh(r_, r_, w_);                                    // r
+  @fnegh(s_, xv);  // 1 (2^11) where x > 0, else 0: the sign of -x spread over the word, and the bits of that number
+  @sar16(bits(6), bits(6), @as(u16, 15));
+  @and16(bits(6), bits(6), if (up) @as(u16, 0x6800) else @as(u16, 0x3C00));
+  @fmaxh(s_, s_, p_);
+  @fmulh(ov, r_, s_);
+}

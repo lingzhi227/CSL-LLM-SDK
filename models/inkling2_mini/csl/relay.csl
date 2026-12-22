@@ -1,0 +1,36 @@
+// relay.csl: a PE of a line whose PEs' words become one stream, hop by hop: no switches, no arbiter, every route fixed. Module of csl/edge.csl and csl/exit.csl.
+//
+//   start(p, n, up): the n words at p, then the `up` words that come from the PEs behind, go on to the PE in front; `done` is called when all have left, p is free then.
+//   Every PE of the line is started once per position, in any order: words that come early wait in the routers. n = 0: a PE that only passes on.
+// The own words go first: then the words from behind are there already when the task between the two parts has run, and the line takes the time of its words. With the own words last every PE adds that task, about 60 cycles.
+param c;                             // .up (there is a PE behind) .c_in (its color) .c_out
+param res;                           // .iq .oq .ut .t_own .t_up
+param done: fn() void;
+
+const oq = @get_output_queue(res.oq);
+const to = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = oq });
+var anchor = @zeros([1]u32);
+const mem = @get_dsd(mem1d_dsd, .{ .base_address = &anchor, .extent = 1 });
+const t_own = @get_local_task_id(res.t_own);
+const t_up = @get_local_task_id(if (c.up) res.t_up else res.t_own);
+var n_up: u16 = 0;
+
+fn start(p: [*]u32, n: u16, up: u16) void {
+  n_up = up;
+  if (n == 0) { pass(); return; }
+  @mov32(@set_dsd_length(to, n), @set_dsd_length(@set_dsd_base_addr(mem, p), n), .{ .async = true, .ut_id = @get_ut_id(res.ut), .activate = t_own });
+}
+fn pass() void {
+  if (c.up) {
+    @mov32(@set_dsd_length(to, n_up), @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(if (c.up) res.iq else 2) }), n_up),
+           .{ .async = true, .ut_id = @get_ut_id(res.ut), .activate = t_up });
+  } else { done(); }
+}
+task own_gone() void { pass(); }
+task up_gone() void { done(); }
+
+comptime {
+  @bind_local_task(own_gone, t_own);
+  @initialize_queue(oq, .{ .color = @get_color(c.c_out) });
+  if (c.up) { @bind_local_task(up_gone, t_up); @initialize_queue(@get_input_queue(res.iq), .{ .color = @get_color(c.c_in) }); }
+}

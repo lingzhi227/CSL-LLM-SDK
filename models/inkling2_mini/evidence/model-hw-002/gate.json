@@ -1,0 +1,50 @@
+{
+ "all": {
+  "tokens": 1865,
+  "first_choice": 1851,
+  "within_half": 14,
+  "failed": 0
+ },
+ "texts": {
+  "model-hw-001/chat_lisbon": {
+   "prompt": 34,
+   "tokens": 400,
+   "first_choice": 399,
+   "within_half": 1,
+   "failed": 0,
+   "failures": []
+  },
+  "model-hw-001/chinese_history": {
+   "prompt": 38,
+   "tokens": 299,
+   "first_choice": 296,
+   "within_half": 3,
+   "failed": 0,
+   "failures": []
+  },
+  "model-hw-001/code_lru": {
+   "prompt": 39,
+   "tokens": 400,
+   "first_choice": 397,
+   "within_half": 3,
+   "failed": 0,
+   "failures": []
+  },
+  "model-hw-001/json_tool": {
+   "prompt": 43,
+   "tokens": 366,
+   "first_choice": 365,
+   "within_half": 1,
+   "failed": 0,
+   "failures": []
+  },
+  "model-hw-001/math_trains": {
+   "prompt": 84,
+   "tokens": 400,
+   "first_choice": 394,
+   "within_half": 6,
+   "failed": 0,
+   "failures": []
+  }
+ }
+}

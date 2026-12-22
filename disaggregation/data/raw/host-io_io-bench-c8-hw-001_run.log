@@ -1,0 +1,14 @@
+[     0.2 s] starting SdkRuntime (artifact upload, program load)
+[   190.1 s] runtime ready
+[   194.1 s] full32 (one W x H transfer, 32-bit): 3.537 s, 202.0 MB/s
+[   201.5 s] full16 (one W x H transfer, 16-bit, same bytes): 7.223 s, 98.9 MB/s
+[   207.9 s] full32 column-major order: 6.166 s, 115.8 MB/s
+[   212.2 s] 8 row chunks, 32-bit: 4.155 s, 171.9 MB/s
+[   215.8 s] 8 row chunks, 32-bit, nonblock: 3.628 s, 196.9 MB/s
+[   215.9 s] 16 single-row transfers (W x 1), 32-bit: 0.096 s, 217.3 MB/s
+[   216.1 s] 16 single-column transfers (1 x H), 32-bit: 0.168 s, 212.4 MB/s
+[   221.2 s] d2h full32: 5.053 s, 141.4 MB/s
+[   221.2 s] small h2d (16 words x row of heads): median 0.70 ms (min 0.66, max 2.54)
+[   221.2 s] small d2h (16 words x row of heads): median 1.21 ms (min 1.06, max 4.99)
+[   221.2 s] launch f_noop: median 0.48 ms (min 0.47, max 0.67)
+[   230.3 s] passed=True

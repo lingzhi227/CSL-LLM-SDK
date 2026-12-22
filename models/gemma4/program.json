@@ -1,0 +1,11 @@
+{
+  "name": "Gemma 4 26B A4B",
+  "build": "sh models/gemma4/tools/build.sh",
+  "layout": "hw/gemma4/layout.csl",
+  "flags": "--arch=wse3 --fabric-dims=762,1172 --fabric-offsets=4,1 --memcpy --channels=16",
+  "compile_mem_gb": 64,
+  "compile_hours": 0.3,
+  "key": "39a1c6b1704731be807c24f00a9278bf",
+  "content": "0853584c3c11b41161a9449d0a506a9b9cdbd7a3a99f97109cf28fd92e7476ea",
+  "measured": "wafer-hw-004"
+}

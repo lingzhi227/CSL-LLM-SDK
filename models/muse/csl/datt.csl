@@ -1,0 +1,253 @@
+// datt.csl — attention PE of the drafter (docs/drafter.md section 6): one column of a head's ring, 8 dims of K and V of every layer. ref/draft_attention.py is the same arithmetic in numpy.
+//
+// A pass is a header and NL layers, all from the row PE on the row's multicast:
+//   [C | P << 4,  P0]                                            C new context positions P0 - C .. P0 - 1, then a block of P (P = 0: only store);  T = C + P
+//   [q 8 P | k 8 T | v 8 T, f16 | squares of q P, of k T, f32]   context positions first; the squares are sums over this row's 8 dims
+// Position t lives in column t mod A, slot (t div A) mod S; a pass has at most one new position per column (T <= A). The PE knows its column from its x coordinate, everything else from the header.
+// Per layer:
+//   1. store the new key (raw) and value;  a header on the column reduce to the softmax PE (csl/dsoft.csl): [code | squares of the new key | squares of PM queries], code from row 0: valid slots | new slot | owner | P
+//   2. per query: scores of all S slots in f16, dims in order, widened, column reduce
+//   3. weights from the softmax PE, per query [rk | ks | S x f16 | l f32]:  acc[p] = 2^ks 2^-24 (sum over the slots of V w), 8 dims, slots in order in f16
+//   4. [acc 8 P | l P] to the row PE, a chain along the row;  the new key is replaced by its normalised value
+// P = 0: step 1, and [rk] comes back.
+// Scores go first: the softmax PE is the slowest of the chain and shall not wait.
+//
+// Host symbols: kv (f16): per layer K[8][KS] V[S][8], KS = S rounded up to 4.  stats (u32): last layer: 0 packet in, 1 last scores made, 2 last weights in, 3 sums ready.
+param memcpy_params;
+param LOOP: bool;                   // the passes are not tied to launches (closed token loop)
+param STAMPS: bool;
+param A: u16; param X0: u16;        // attention columns, x of the first one
+param S: u16; param NL: u16; param PM: u16;
+param PRE: f16;                     // 2^-24
+param ao; param ao_res;             // the row's multicast (receiver)
+param ai; param ai_res;             // row reduce (chain, not the root)
+param cr; param cr_res;             // column reduce (chain, not the root)
+param wm; param wm_res;             // weights (receiver)
+param t_work: u16;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const layout_mod = @import_module("<layout>");
+const aom = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = ao, .res = ao_res });
+const aim = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = ai, .res = ai_res });
+const crm = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = cr, .res = cr_res });
+const wmm = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = wm, .res = wm_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+
+const D: u16 = 8;
+const KS: u16 = (S + 3) / 4 * 4;
+const LW: u16 = D * KS + D * S;                      // f16 of a layer
+const HW: u16 = PM + 2;                              // words of the header to the softmax PE
+const PW: u16 = (S + 1) / 2 + 3;                     // words of a query's weights
+const PB: u16 = (PW + 3) / 4 * 4;                    // and kept for them
+const SB: u16 = (S + 1) / 2 * 2;                     // f32 kept for a query's scores
+const FIRST: bool = !cr.fwd;                         // row 0
+
+var kv: [NL * LW]f16 align(16) = @zeros([NL * LW]f16);
+var stats = @zeros([4]u32);
+var kv_ptr: [*]f16 = &kv; var stats_ptr: [*]u32 = &stats;
+
+var head: [2]u32 align(16) = @zeros([2]u32);         // the pass's header
+var pkt: [23 * PM]u32 align(16) = @zeros([23 * PM]u32);        // a layer's packet
+var hd: [HW]f32 align(16) = @zeros([HW]f32);
+var s16: [KS]f16 align(16) = @zeros([KS]f16);
+var sc: [PM * SB]f32 align(16) = @zeros([PM * SB]f32);
+var wts: [PM * PB]u32 align(16) = @zeros([PM * PB]u32);
+var a16: [D]f16 align(16) = @zeros([D]f16);
+var acc: [9 * PM]f32 align(16) = @zeros([9 * PM]f32);
+var nk: [D]f32 align(16) = @zeros([D]f32);
+var zero = @zeros([1]f32);
+
+var started: bool = false;                           // a pass is under way: the next packet is a layer's
+var C: u16 = 0; var P: u16 = 0; var T: u16 = 0;
+var own: bool = false; var idx: u16 = 0; var slot: u16 = 0;        // the new position of this column: its number among the T, its slot
+var code: f32 = 0.0;
+var layer: u16 = 0;
+var keys: [*]f16 = &kv; var vals: [*]f16 = &kv;
+var scored: u16 = 0; var sent: u16 = 0; var arrived: u16 = 0; var summed: u16 = 0;
+var sending: bool = false; var hdr_out: bool = false; var ended: bool = false; var answered: bool = false;
+
+var t_words = @zeros([2]u32);
+noinline fn now() u32 {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+  return t_words[0];
+}
+fn stamp(comptime i: u16) void { if (STAMPS) { stats[i] = now(); } }
+fn off(p: [*]f16, i: u16) [*]f16 { return @ptrcast([*]f16, &p[i]); }
+fn h16(p: [*]f16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn f32_at(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+
+// ---- the header: who owns what ----
+const IA: f32 = 1.0 / @as(f32, A);
+const IS: f32 = 1.0 / @as(f32, S);
+fn begin_pass() void {
+  C = @as(u16, head[0] & 15);
+  P = @as(u16, (head[0] >> 4) & 15);
+  T = C + P;
+  const a = head[1] - @as(u32, C);                   // the first new position
+  const qa = @as(u16, (@as(f32, a) + 0.5) * IA);     // a div A (exact for a < 2^18: the product is off by less than 0.5 / A)
+  const ra = @as(u16, a & 0xFFFF) - qa * A;          // (modulo 2^16)
+  var i = layout_mod.get_x_coord() - X0;             // this column, then how far behind a's it is
+  var d = qa;                                        // (the first position from a on in this column) div A
+  if (i < ra) { i += A; d += 1; }
+  i -= ra;
+  own = i < T;
+  idx = i;
+  slot = d - @as(u16, (@as(f32, d) + 0.5) * IS) * S;
+  var m = if (own) d + 1 else d;                     // slots that hold a position
+  if (m > S) { m = S; }
+  code = 0.0;
+  if (FIRST) {
+    code = @as(f32, @as(u32, m) + (@as(u32, slot) << 7) + (@as(u32, P) << 15));
+    if (own) { code += 16384.0; }
+  }
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |j|{PM} -> hd[2 + j] }), 0.0);
+  layer = 0;
+  keys = &kv;
+}
+
+// ---- a layer ----
+fn next_packet() void {
+  if (started) { aom.arm_n(&pkt, 5 * P + 9 * T); } else { aom.arm_n(&head, 2); }
+}
+task packet_in() void {
+  if (!started) { started = true; begin_pass(); next_packet(); return; }
+  stamp(0);
+  vals = off(keys, D * KS);
+  scored = 0; sent = 0; arrived = 0; summed = 0;
+  hdr_out = false; ended = false; answered = P == 0;
+  const x = @ptrcast([*]f16, &pkt);
+  const sq = @ptrcast([*]f32, &pkt[4 * P + 8 * T]);
+  hd[0] = code;
+  hd[1] = 0.0;
+  if (own) {
+    const k = D * (P + idx);
+    hd[1] = sq[P + idx];
+    @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = off(keys, slot), .extent = D, .stride = KS }), h16(off(x, k), D));
+    @fmovh(h16(off(vals, D * slot), D), h16(off(x, k + D * T), D));
+  }
+  if (P > 0) { @fmovs(f32_at(@ptrcast([*]f32, &hd[2]), P), f32_at(sq, P)); }
+  sending = true;
+  crm.start_n(&hd, HW);
+  arm_weights();
+  if (P > 0) { @activate(t_w); }
+}
+fn arm_weights() void { wmm.arm_n(@ptrcast([*]u32, &wts[arrived * PB]), if (P > 0) PW else 1); }
+
+const t_w = @get_local_task_id(t_work);
+task work() void {                                   // one unit at a time: the receives are re-armed in between
+  if (scored < P) {
+    score();
+    scored += 1;
+    if (scored == P) { stamp(1); }
+    send_scores();
+    @activate(t_w);
+  } else if (summed < arrived and summed < P) {
+    sum();
+    summed += 1;
+    if (summed == P) { answer(); } else { @activate(t_w); }
+  }
+}
+
+// Registers: destination id = first source's id in one operation
+const sd = @get_dsr(dsr_dest, 2); const s0 = @get_dsr(dsr_src0, 2); const s1 = @get_dsr(dsr_src1, 2);             // a query's scores, walking over the dims of K
+const vd = @get_dsr(dsr_dest, 3); const v0 = @get_dsr(dsr_src0, 3); const v1 = @get_dsr(dsr_src1, 3);             // a16, walking over the slots of V
+const fixed = .{ .save_address = false };
+const walk = .{ .save_address = true };
+comptime {
+  const s = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KS} -> s16[i] });
+  @load_to_dsr(sd, s, fixed);
+  @load_to_dsr(s0, s, fixed);
+  @load_to_dsr(s1, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KS} -> kv[i] }), walk);
+  const v = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> a16[i] });
+  @load_to_dsr(vd, v, fixed);
+  @load_to_dsr(v0, v, fixed);
+  @load_to_dsr(v1, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> kv[i] }), walk);
+}
+fn mac_s(q: f16) void { @fmach(sd, s0, s1, q); }
+fn mac_v(w: f16) void { @fmach(vd, v0, v1, w); }
+fn score() void {                                    // (the places behind slot S - 1 are zeros)
+  @fmovh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KS} -> s16[i] }), 0.0);
+  @set_dsr_base_addr(s1, keys);
+  @map(mac_s, h16(off(@ptrcast([*]f16, &pkt), D * scored), D));
+  @fh2s(f32_at(@ptrcast([*]f32, &sc[scored * SB]), S), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{S} -> s16[i] }));
+}
+fn sum() void {
+  const w = @ptrcast([*]u32, &wts[summed * PB]);
+  const to = @ptrcast([*]f32, &acc[summed * D]);
+  @fmovh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> a16[i] }), 0.0);
+  @set_dsr_base_addr(v1, vals);
+  @map(mac_v, h16(@ptrcast([*]f16, &w[2]), S));
+  @fmachs(f32_at(to, D), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> zero[0] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> a16[i] }), PRE);
+  const hi = @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, to), .extent = D, .stride = 2 }), 1, u16);
+  @add16(hi, hi, @as(u16, w[1]));
+  acc[P * D + summed] = @bitcast(f32, w[PW - 1]);
+}
+fn answer() void {
+  stamp(3);
+  aim.start_n(&acc, 9 * P);
+  keep_new();
+}
+fn keep_new() void {                                 // the new key, normalised, replaces the raw one
+  if (own) {
+    const k = @get_dsd(mem1d_dsd, .{ .base_address = off(keys, slot), .extent = D, .stride = KS });
+    const f = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> nk[i] });
+    @fh2s(f, k);
+    @fmuls(f, f, @bitcast(f32, wts[0]));
+    @fs2h(k, f);
+  }
+  ended = true;
+  end_layer();
+}
+
+fn send_scores() void {                              // one reduce at a time
+  if (!sending and sent < scored) {
+    sending = true;
+    crm.start_n(@ptrcast([*]f32, &sc[sent * SB]), S);
+  }
+}
+task scores_out() void {                             // the header, then the queries
+  sending = false;
+  if (!hdr_out) { hdr_out = true; } else { sent += 1; }
+  send_scores();
+  end_layer();
+}
+task weights_in() void {
+  arrived += 1;
+  if (P == 0) { keep_new(); return; }
+  if (arrived < P) { arm_weights(); } else { stamp(2); }
+  @activate(t_w);
+}
+task answer_out() void { answered = true; end_layer(); }
+
+fn end_layer() void {
+  if (!ended or !answered or !hdr_out or sent < P) { return; }
+  ended = false;
+  layer += 1;
+  keys = off(keys, LW);
+  if (layer < NL) { next_packet(); return; }
+  started = false;
+  next_packet();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (STAMPS) { tsc.enable_tsc(); }
+  if (!armed) { armed = true; next_packet(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @comptime_assert(S < 128 and PM < 8 and NL * LW < 32768);
+  @bind_local_task(work, t_w);
+  @bind_local_task(packet_in, @get_local_task_id(ao_res.done));
+  @bind_local_task(scores_out, @get_local_task_id(cr_res.done));
+  @bind_local_task(weights_in, @get_local_task_id(wm_res.done));
+  @bind_local_task(answer_out, @get_local_task_id(ai_res.done));
+  @export_symbol(kv_ptr, "kv");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

@@ -1,0 +1,14 @@
+// dsink.csl: end of a lane in tests of the target's side of the drafter (gen/draft_stub.py): keeps what comes, for the host.
+// Host symbols: ring (u32): csl/lane_in.csl; got (u32): packets of each kind.
+param memcpy_params;
+param lane; param bus;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const in = @import_module("lane_in.csl", .{ .RING = 16, .lane = lane, .bus = bus, .notify = note });
+var got = @zeros([3]u32);
+var got_ptr: [*]u32 = &got;
+var ring_ptr: [*]u32 = &in.ring;
+fn note() void { for (@range(u16, 3)) |k| { got[k] = @as(u32, in.got[k]); } }
+var armed: bool = false;
+fn f_init(op: i16) void { if (!armed) { armed = true; in.start(); } sys_mod.unblock_cmd_stream(); }
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime { @export_symbol(ring_ptr, "ring"); @export_symbol(got_ptr, "got"); @export_symbol(f_init); @export_symbol(f_run); }

@@ -1,0 +1,127 @@
+// logits.csl: the vocabulary head's weights in a PE and their products: 64 hidden values of NT tokens, BITS = 8, 6, 5
+// or 4 bits each (docs/vocab.md). No fabric, no tasks.
+// Module of csl/vocab/head.csl; tests/micro/vocab_pe.csl runs it on one PE at the production size. Twin:
+// ref/strip_engine.py.
+//
+// A weight is (u - 2^(BITS - 1)) s: code u = 0 .. 2^BITS - 1, one f16 scale s per token and PE. A code in the low 10
+// bits of an f16 is the (subnormal) number u 2^-24, exact on the CS-3: unpacking is masks and
+// shifts, without a conversion. The offset is one number for all tokens, the start value of the sums (it comes with x,
+// csl/vocab/hroot.csl).
+// The tokens go in NB batches of n = NT / NB, one after the other: fewer sums have to be kept. One value of a batch is
+// a contiguous run of L words, so no descriptor has a stride:
+//   8 bits  L = n / 2     token t in byte t / L of word t mod L                                     a mask and a shift
+//     for n tokens
+//   5 bits  L = n / 3     token t in field t / L (bits 4..0, 9..5, 14..10)                          two masks, a shift.
+//     The middle field stays where it is: its tokens' sums are 32 times larger
+//   4 bits  L = n / 4     token t in nibble t / L                                                   four masks, a
+//     shift. The second and fourth nibble stay in bits 7..4: 16 times larger
+//   6 bits  L = 3 n / 8   tokens 0 .. L - 1 in bits 5..0, L .. 2 L - 1 in bits 11..6; the top nibbles p, q, r of the
+//   three thirds make the other two: p | q0 q1 << 4,  q2 q3 | r << 2 The factors are in the stored scales (s / 16, s /
+//   32) and in the start values.
+// Scales are stored times a power of two (host), so that the f16 is a normal number. The logits keep that factor and
+// the 2^-24: it is the same for all tokens and changes no maximum.
+// The words w: scales [NT], then the codes [batch NB][value 64][L].
+param NT: u16;
+param NB: u16;
+param BITS: u16;
+param w: [*]u16;
+
+const D: u16 = 64;
+const n: u16 = NT / NB;
+const L: u16 = if (BITS == 6) 3 * (n / 8) else n / (16 / BITS);
+const AT: u16 = NT;                                  // the codes
+const F: f32 = if (BITS == 5) 32.0 else 16.0;        // of the fields that stay where they are
+
+const SC: u16 = if (BITS == 6) n + L else n;
+var col: [SC]f16 align(16) = @zeros([SC]f16);        // one value of the batch's tokens; also scratch
+
+fn c_at(comptime from: u16, comptime k: u16) mem1d_dsd {
+  const o = @as(i16, from);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{k} -> col[o + i] });
+}
+
+fn f32_at(p: [*]f32, k: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = k }); }
+
+const a_s = @get_dsr(dsr_src0, 4); const a_d = @get_dsr(dsr_dest, 4);
+const b_s = @get_dsr(dsr_src0, 6); const b_d = @get_dsr(dsr_dest, 6);
+const c_s = @get_dsr(dsr_src0, 8); const c_d = @get_dsr(dsr_dest, 8);
+const g_dst = @get_dsr(dsr_dest, 2);
+const g_acc = @get_dsr(dsr_src0, 2);
+const g_col = @get_dsr(dsr_src1, 2);
+fn value(x: f16) void {                              // the three source registers walk through the values
+  if (BITS == 8) {
+    @and16(a_d, a_s, @as(u16, 0x00FF));
+    @slr16(b_d, b_s, @as(u16, 8));
+  } else if (BITS == 5) {
+    @and16(a_d, a_s, @as(u16, 0x001F));
+    @and16(b_d, b_s, @as(u16, 0x03E0));
+    @slr16(c_d, c_s, @as(u16, 10));
+  } else if (BITS == 4) {
+    @and16(a_d, a_s, @as(u16, 0x000F));
+    @and16(b_d, b_s, @as(u16, 0x00F0));
+    @slr16(c_d, c_s, @as(u16, 8));
+    @and16(c_at(3 * L, L), c_at(2 * L, L), @as(u16, 0x00F0));
+    @and16(c_at(2 * L, L), c_at(2 * L, L), @as(u16, 0x000F));
+  } else {
+    // the two thirds that are put together, the top nibbles
+    const T = L / 3;
+    const G = 2 * L;
+    const H = G + T;
+    const P = n;
+    @and16(a_d, a_s, @as(u16, 0x003F));
+    @slr16(b_d, b_s, @as(u16, 6));
+    @and16(c_at(L, L), c_at(L, L), @as(u16, 0x003F));
+    @slr16(c_d, c_s, @as(u16, 12));
+    @and16(c_at(G, T), c_at(P + T, T), @as(u16, 3));
+    @sll16(c_at(G, T), c_at(G, T), @as(u16, 4));
+    @or16(c_at(G, T), c_at(G, T), c_at(P, T));
+    @slr16(c_at(H, T), c_at(P + T, T), @as(u16, 2));
+    @sll16(c_at(P + 2 * T, T), c_at(P + 2 * T, T), @as(u16, 2));
+    @or16(c_at(H, T), c_at(H, T), c_at(P + 2 * T, T));
+  }
+  @fmachs(g_dst, g_acc, g_col, x);
+}
+
+fn part(acc: [*]f32, k: u16, v: f32) void { @fmovs(f32_at(@ptrcast([*]f32, &acc[k * L]), L), v); }
+noinline fn begin(acc: [*]f32, start: f32) void {
+  if (BITS == 8 or BITS == 6) { @fmovs(f32_at(acc, n), start); }
+  else {
+    part(acc, 0, start);
+    part(acc, 1, start * F);
+    part(acc, 2, start);
+    if (BITS == 4) { part(acc, 3, start * F); }
+  }
+}
+
+// values from .. from + k - 1 of batch b
+noinline fn products(acc: [*]f32, x: [*]f16, b: u16, from: u16, k: u16) void {
+  const codes = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &w[AT + (b * D + from) * L]), .extent = L });
+  @load_to_dsr(a_s, codes, .{ .save_address = true });
+  @load_to_dsr(b_s, codes, .{ .save_address = true });
+  if (BITS != 8) {
+    @load_to_dsr(c_s, codes, .{ .save_address = true });
+    @load_to_dsr(c_d, c_at(if (BITS == 6) n else 2 * L, L), .{ .save_address = false });
+  }
+  @load_to_dsr(a_d, c_at(0, L), .{ .save_address = false });
+  @load_to_dsr(b_d, c_at(L, L), .{ .save_address = false });
+  @load_to_dsr(g_dst, f32_at(acc, n), .{ .save_address = false });
+  @load_to_dsr(g_acc, f32_at(acc, n), .{ .save_address = false });
+  @load_to_dsr(g_col, c_at(0, n), .{ .save_address = false });
+  @map(value, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &x[from]), .extent = k }));
+}
+
+noinline fn finish(acc: [*]f32, b: u16) void {       // each token's scale
+  const H = n / 2;
+  const t = @ptrcast([*]f32, &col);
+  var k: u16 = 0;
+  while (k < n) : (k += H) {                         // in two halves: col holds n / 2 f32
+    const a = f32_at(@ptrcast([*]f32, &acc[k]), H);
+    @fh2s(f32_at(t, H), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &w[b * n + k]), .extent = H }));
+    @fmuls(a, a, f32_at(t, H));
+  }
+}
+
+comptime {
+  @comptime_assert(BITS == 8 or BITS == 6 or BITS == 5 or BITS == 4);
+  @comptime_assert(NT % NB == 0 and n % 2 == 0 and (if (BITS == 6) n % 8 == 0 else n % (16 / BITS) == 0));
+}

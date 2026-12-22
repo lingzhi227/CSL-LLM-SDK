@@ -1,0 +1,47 @@
+// stub_ids.csl: test only, stands in for a hash PE of the n-gram table: takes the driver's [token, tag] stream and
+// keeps the token of every position, as the hash PEs must (a position may come again), and drops M's messages.
+// Host symbols: vlook (u32): token by position mod N;  stats (u32): tokens seen, the largest step back of the position.
+param memcpy_params;
+param N: u16; param c_id: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+var id = @zeros([2]u32);
+var tok = @zeros([N]u32);
+var stats = @zeros([4]u32);
+var newest: u32 = 0;
+var tok_ptr: [*]u32 = &tok; var stats_ptr: [*]u32 = &stats;
+const iq = @get_input_queue(2);
+fn arm() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> id[i] }),
+      @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = iq }),
+      .{ .async = true, .ut_id = @get_ut_id(2), .activate = @get_local_task_id(8) });
+}
+
+task got() void {
+  // a message for the drafting layer M: the hash PEs drop it (design.md section 6)
+  if ((id[1] & 0x80000000) != 0) { arm(); return; }
+  tok[@as(u16, id[1]) & (N - 1)] = id[0];
+  stats[0] += 1;
+  // (0: a new conversation)
+  if (id[1] != 0 and id[1] < newest and newest - id[1] > stats[1]) { stats[1] = newest - id[1]; }
+  newest = id[1];
+  arm();
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) {
+    armed = true;
+    arm();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(got, @get_local_task_id(8));
+  @initialize_queue(iq, .{ .color = @get_color(c_id) });
+  @export_symbol(tok_ptr, "vlook");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

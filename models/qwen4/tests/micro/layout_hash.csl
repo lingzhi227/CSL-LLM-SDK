@@ -1,0 +1,13 @@
+const memcpy = @import_module("<memcpy/get_params>", .{ .width = 1, .height = 1 });
+const M = [9]u16{ 55177, 60174, 5518, 65333, 560, 4682, 15271, 63211, 1874 };
+const P = [16]u32{ 10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223, 10000229,
+    10000247, 10000253, 10000261, 10000271, 10000303, 10000339 };
+layout {
+  @set_rectangle(1, 1);
+  @set_tile_code(0, 0, "hash_pe.csl", .{ .memcpy_params = memcpy.get_params(0), .M = M, .P = P, .EOT = 248044 });
+  @export_name("toks", [*]u32, true);
+  @export_name("out", [*]u32, true);
+  @export_name("tm", [*]u32, true);
+  @export_name("f_init", fn()void);
+  @export_name("f_run", fn()void);
+}

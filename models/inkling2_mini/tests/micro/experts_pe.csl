@@ -1,0 +1,40 @@
+// the expert kernels of a cell (csl/nvfp4.csl or csl/mxfp8.csl, csl/lib/products.csl) on data from the host; cycles of every step
+param memcpy_params;
+param FMT: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const EX: u16 = 16;
+const NA: u16 = if (FMT == 4) 36 else 66; const NB: u16 = if (FMT == 4) 24 else 36;
+var w: [EX * (NA + NB)]u16 align(4) = @zeros([EX * (NA + NB)]u16);
+var ids = @zeros([2]u32);
+const k = @import_module(if (FMT == 4) "../../csl/nvfp4.csl" else "../../csl/mxfp8.csl", .{ .EX = EX, .ids = &ids, .w = &w });
+const pr = @import_module("../../csl/lib/products.csl");
+var xs = @zeros([16]f16); var ps = @zeros([32]f16);
+var acc: [64]f32 align(16) = @zeros([64]f32); var out: [16]f32 align(8) = @zeros([16]f32);
+var tm = @zeros([8]u32);
+var w_ptr: [*]u16 = &w; var ids_ptr: [*]u32 = &ids; var xs_ptr: [*]f16 = &xs; var ps_ptr: [*]f16 = &ps; var acc_ptr: [*]f32 = &acc; var out_ptr: [*]f32 = &out; var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> acc[i] }), 0.0);
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> out[i] }), 0.0);
+  tm[0] = now();
+  k.expand_a(0, 0);
+  tm[6] = now();
+  k.expand_a(0, 1);
+  tm[1] = now();
+  pr.run(&acc, 64, &k.tile, &xs, 16);
+  tm[2] = now();
+  k.scale_a(&acc);
+  tm[3] = now();
+  k.expand_b(EX * NA);
+  tm[4] = now();
+  pr.run(&out, 16, &k.tile, &ps, 32);
+  tm[5] = now();
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(w_ptr, "w"); @export_symbol(ids_ptr, "ids"); @export_symbol(xs_ptr, "xs"); @export_symbol(ps_ptr, "ps"); @export_symbol(acc_ptr, "acc"); @export_symbol(out_ptr, "out");
+  @export_symbol(tm_ptr, "tm"); @export_symbol(f_init); @export_symbol(f_run);
+}

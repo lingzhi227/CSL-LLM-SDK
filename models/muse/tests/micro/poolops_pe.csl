@@ -1,0 +1,198 @@
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const NH: u16 = 16; const D: u16 = 16; const CM: u16 = 16; const N: u16 = NH * CM;
+
+var inp: [800]u32 align(16) = @zeros([800]u32);               // T[10][16] words (q pairs, sums of squares), then K[16][16] f16, then y[256] f32
+var out: [1600]u32 align(16) = @zeros([1600]u32);
+var cycles = @zeros([64]u32);
+var inp_ptr: [*]u32 = &inp; var out_ptr: [*]u32 = &out; var cycles_ptr: [*]u32 = &cycles;
+
+var T: [20 * NH]f16 align(16) = @zeros([20 * NH]f16);
+var inK: [N]f16 align(16) = @zeros([N]f16);
+var q: [D * NH]f16 align(16) = @zeros([D * NH]f16);
+var K: [CM * D]f16 align(16) = @zeros([CM * D]f16);
+var s16: [N]f16 align(16) = @zeros([N]f16);
+var s32: [N]f32 align(16) = @zeros([N]f32);
+var a16: [N]f16 align(16) = @zeros([N]f16);
+var part: [N]f32 align(16) = @zeros([N]f32);
+var acc: [N]f32 align(16) = @zeros([N]f32);
+var pad: [8]u16 align(16) = @zeros([8]u16);
+var y: [N]f32 align(16) = @zeros([N]f32);
+var e: [N + 2]f32 align(16) = @zeros([N + 2]f32);
+var n16: [N]i16 align(16) = @zeros([N]i16);
+var g: [N]f16 align(16) = @zeros([N]f16);
+var nh: [N]f16 align(16) = @zeros([N]f16);
+var ks: [NH]i16 align(16) = @zeros([NH]i16);
+var fq: [NH]f32 align(16) = @zeros([NH]f32);
+var kk: [NH]f16 align(16) = @zeros([NH]f16);
+var zf = @zeros([1]f32);
+
+var t_buf = @zeros([tsc.tsc_size_words]u16);
+noinline fn now() u32 { tsc.get_timestamp(&t_buf); return @as(u32, t_buf[0]) | (@as(u32, t_buf[1]) << 16); }
+fn v(comptime a: anytype) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> a[i] }); }
+fn hi(p: [*]f32) mem1d_dsd { return @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, p), .extent = N, .stride = 2 }), 1, u16); }
+
+noinline fn deint4() void {                                    // one operation, 4 loops: q[8 e + 2 w + b][h] = T16[((5 e + w) 16 + h) 2 + b]
+  @fmovh(@get_dsd(mem4d_dsd, .{ .tensor_access = |e_, w, b, h|{2, 4, 2, NH} -> q[(8 * e_ + 2 * w + b) * 16 + h] }),
+         @get_dsd(mem4d_dsd, .{ .tensor_access = |e_, w, b, h|{2, 4, 2, NH} -> T[((5 * e_ + w) * 16 + h) * 2 + b] }));
+}
+fn half(comptime b: i16) void {
+  @fmovh(@get_dsd(mem4d_dsd, .{ .tensor_access = |e_, w, h|{2, 4, NH} -> q[(8 * e_ + 2 * w + b) * 16 + h] }),
+         @get_dsd(mem4d_dsd, .{ .tensor_access = |e_, w, h|{2, 4, NH} -> T[((5 * e_ + w) * 16 + h) * 2 + b] }));
+}
+noinline fn deint2() void { half(0); half(1); }                // two operations (b), stride 2 sources
+const sd = @get_dsr(dsr_dest, 2); const s0 = @get_dsr(dsr_src0, 2); const s1 = @get_dsr(dsr_src1, 2);
+fn mac(x: f16) void { @fmach(sd, s0, s1, x); }
+fn off(p: [*]f16, i: u16) [*]f16 { return @ptrcast([*]f16, &p[i]); }
+noinline fn scores1(m: u16) void {                             // contiguous heads
+  @fmovh(v(&s16), 0.0);
+  @load_to_dsr(sd, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> s16[i] }), .{ .save_address = false });
+  @load_to_dsr(s0, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> s16[i] }), .{ .save_address = false });
+  @load_to_dsr(s1, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> q[i] }), .{ .save_address = true });
+  var sp: [*]f16 = &s16;
+  var nd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> K[i] });
+  var j: u16 = 0;
+  while (j < m) : (j += 1) {
+    @set_dsr_base_addr(sd, sp); @set_dsr_base_addr(s0, sp); @set_dsr_base_addr(s1, &q);
+    @map(mac, nd);
+    sp = off(sp, NH); nd = @increment_dsd_offset(nd, D, f16);
+  }
+}
+var t2: [2 * N]f16 align(16) = @zeros([2 * N]f16);
+noinline fn scores2(m: u16) void {                             // the query vector has stride 2
+  @load_to_dsr(sd, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> s16[i] }), .{ .save_address = false });
+  @load_to_dsr(s0, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> s16[i] }), .{ .save_address = false });
+  @load_to_dsr(s1, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> t2[2 * i] }), .{ .save_address = true });
+  var sp: [*]f16 = &s16;
+  var nd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> K[i] });
+  var j: u16 = 0;
+  while (j < m) : (j += 1) {
+    @set_dsr_base_addr(sd, sp); @set_dsr_base_addr(s0, sp); @set_dsr_base_addr(s1, &t2);
+    @map(mac, nd);
+    sp = off(sp, NH); nd = @increment_dsd_offset(nd, D, f16);
+  }
+}
+noinline fn scores3(m: u16) void {                             // loop over the slots inside, dims outside (K dims-major would be needed: here K[i][j] is read with stride D)
+  @load_to_dsr(s1, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> q[i] }), .{ .save_address = false });
+  var qp: [*]f16 = &q;
+  var nd = @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{CM} -> K[16 * j] });
+  nd = @set_dsd_length(nd, m);
+  @load_to_dsr(sd, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> s16[i] }), .{ .save_address = true });
+  @load_to_dsr(s0, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> s16[i] }), .{ .save_address = true });
+  for (@range(u16, D)) |_| {
+    @set_dsr_base_addr(sd, &s16); @set_dsr_base_addr(s0, &s16); @set_dsr_base_addr(s1, qp);
+    @map(mac, nd);
+    qp = off(qp, NH); nd = @increment_dsd_offset(nd, 1, f16);
+  }
+}
+var q4: [N + 4]f16 align(16) = @zeros([N + 4]f16);              // the query 4 words off: two sources of one operation in different banks
+var part2: [N + 2]f32 align(16) = @zeros([N + 2]f32);
+noinline fn scores4(m: u16) void {
+  @load_to_dsr(sd, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> s16[i] }), .{ .save_address = false });
+  @load_to_dsr(s0, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> s16[i] }), .{ .save_address = false });
+  @load_to_dsr(s1, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> q4[4 + i] }), .{ .save_address = true });
+  var sp: [*]f16 = &s16;
+  var nd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> K[i] });
+  var j: u16 = 0;
+  while (j < m) : (j += 1) {
+    @set_dsr_base_addr(sd, sp); @set_dsr_base_addr(s0, sp); @set_dsr_base_addr(s1, off(&q4, 4));
+    @map(mac, nd);
+    sp = off(sp, NH); nd = @increment_dsd_offset(nd, D, f16);
+  }
+}
+noinline fn scores5(m: u16) void {                             // the same, dims outside
+  @load_to_dsr(s1, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> q4[4 + i] }), .{ .save_address = false });
+  var qp: [*]f16 = off(&q4, 4);
+  var nd = @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{CM} -> K[16 * j] });
+  nd = @set_dsd_length(nd, m);
+  @load_to_dsr(sd, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> s16[i] }), .{ .save_address = true });
+  @load_to_dsr(s0, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> s16[i] }), .{ .save_address = true });
+  for (@range(u16, D)) |_| {
+    @set_dsr_base_addr(sd, &s16); @set_dsr_base_addr(s0, &s16); @set_dsr_base_addr(s1, qp);
+    @map(mac, nd);
+    qp = off(qp, NH); nd = @increment_dsd_offset(nd, 1, f16);
+  }
+}
+const pd = @get_dsr(dsr_dest, 4); const p0 = @get_dsr(dsr_src0, 4); const p1 = @get_dsr(dsr_src1, 4);
+noinline fn widen_scaled() void {                              // part = 0 + a16 * 2^-24
+  @load_to_dsr(pd, v(&part), .{ .save_address = false });
+  @load_to_dsr(p0, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> zf[0] }), .{ .save_address = false });
+  @load_to_dsr(p1, v(&a16), .{ .save_address = false });
+  @fmachs(pd, p0, p1, 5.9604645e-8);
+}
+
+fn f_run() void {
+  tsc.enable_tsc();
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &T), .extent = 160 }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{160} -> inp[i] }));
+  @fmovh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> K[i] }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &inp[160]), .extent = N }));
+  var c: u16 = 1;
+  var t = now(); cycles[0] = now() - t;
+  t = now(); deint4(); cycles[1] = now() - t;
+  t = now(); deint2(); cycles[2] = now() - t;
+  t = now(); scores1(1); cycles[3] = now() - t;
+  t = now(); scores1(16); cycles[4] = now() - t;
+  @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &out[0]), .extent = N }), v(&q));
+  @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &out[128]), .extent = N }), v(&s16));
+  t = now(); scores2(1); cycles[5] = now() - t;
+  t = now(); scores2(16); cycles[6] = now() - t;
+  @fmovh(v(&s16), 0.0);
+  t = now(); scores3(1); cycles[7] = now() - t;
+  @fmovh(v(&s16), 0.0);
+  t = now(); scores3(16); cycles[8] = now() - t;
+  @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &out[256]), .extent = N }), v(&s16));
+  t = now(); @fmovh(v(&s16), 0.0); cycles[9] = now() - t;
+  t = now(); @fh2s(v(&s32), v(&s16)); cycles[10] = now() - t;
+  @fmovh(v(&a16), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> K[i] }));
+  t = now(); widen_scaled(); cycles[11] = now() - t;
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &out[512]), .extent = N }), v(&part));
+  t = now(); @add16(hi(&part), hi(&part), @get_dsd(mem4d_dsd, .{ .tensor_access = |i, h|{CM, NH} -> ks[h] })); cycles[12] = now() - t;
+  t = now(); @fadds(v(&acc), v(&acc), v(&part)); cycles[13] = now() - t;
+  // softmax pieces, 256 values
+  t = now(); @fmuls(v(&y), v(&y), @get_dsd(mem4d_dsd, .{ .tensor_access = |i, h|{CM, NH} -> fq[h] })); cycles[14] = now() - t;
+  t = now(); @fs2xp16(v(&n16), v(&y)); cycles[15] = now() - t;
+  const ev = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> e[i] });
+  t = now(); @xp162fs(ev, v(&n16)); cycles[16] = now() - t;
+  t = now(); @fsubs(v(&y), v(&y), ev); cycles[17] = now() - t;
+  t = now(); @fs2h(v(&g), v(&y)); cycles[18] = now() - t;
+  t = now(); @xp162fh(v(&nh), v(&n16)); cycles[19] = now() - t;
+  t = now(); @fsubh(v(&nh), v(&nh), @get_dsd(mem4d_dsd, .{ .tensor_access = |i, h|{CM, NH} -> kk[h] })); cycles[20] = now() - t;
+  t = now(); @fmaxh(v(&nh), v(&nh), @as(f16, 0.0)); cycles[21] = now() - t;
+  t = now(); @fh2xp16(v(&n16), v(&nh)); cycles[22] = now() - t;
+  t = now(); @sll16(v(&n16), v(&n16), @as(u16, 10)); cycles[23] = now() - t;
+  t = now(); @fmulh(v(&g), v(&g), v(&nh)); cycles[24] = now() - t;
+  t = now(); @faddh(v(&g), v(&g), @as(f16, 1.0)); cycles[25] = now() - t;
+  t = now(); @faddhs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> fq[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> fq[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> g[i] })); cycles[26] = now() - t;
+  t = now(); @fmulh(v(&g), v(&g), @as(f16, 1.0)); cycles[27] = now() - t;
+  const f16v = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> fq[i] });
+  const e16 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> e[2 + i] });
+  t = now(); @fmuls(f16v, f16v, e16); cycles[28] = now() - t;
+  t = now(); @fmuls(f16v, f16v, 0.5); cycles[29] = now() - t;
+  t = now(); @fsubs(f16v, 1.5, f16v); cycles[30] = now() - t;
+  @fmovh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> q4[4 + i] }), v(&q));
+  @fmovh(v(&s16), 0.0);
+  t = now(); scores4(16); cycles[31] = now() - t;
+  @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &out[384]), .extent = N }), v(&s16));
+  @fmovh(v(&s16), 0.0);
+  t = now(); scores5(16); cycles[32] = now() - t;
+  @fmovh(v(&s16), 0.0);
+  t = now(); scores4(1); cycles[33] = now() - t;
+  const p2 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> part2[2 + i] });
+  t = now(); @fadds(v(&acc), v(&acc), p2); cycles[34] = now() - t;
+  t = now(); @fsubs(v(&y), v(&y), p2); cycles[35] = now() - t;
+  t = now(); @fmuls(v(&y), v(&y), p2); cycles[36] = now() - t;
+  const g4 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> q4[4 + i] });
+  t = now(); @fmulh(v(&g), v(&g), g4); cycles[37] = now() - t;
+  t = now(); @faddh(v(&g), v(&g), g4); cycles[38] = now() - t;
+  t = now(); @fh2s(p2, v(&g)); cycles[39] = now() - t;
+  t = now(); @fh2s(v(&part), g4); cycles[40] = now() - t;
+  t = now(); @mov32(v(&part), p2); cycles[41] = now() - t;
+  t = now(); @fmovs(v(&part), 0.0); cycles[42] = now() - t;
+  t = now(); @fmach(v(&g), v(&g), g4, @as(f16, 0.5)); cycles[43] = now() - t;
+  t = now(); @fmuls(f16v, f16v, f16v); cycles[44] = now() - t;
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(inp_ptr, "inp"); @export_symbol(out_ptr, "out"); @export_symbol(cycles_ptr, "cycles");
+  @export_symbol(f_run);
+}

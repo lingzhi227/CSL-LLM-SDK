@@ -1,0 +1,485 @@
+// soft.csl: the two softmax PEs of a page, S0 (r.s = 0, KV head 0 above it) and S1 (KV head 1 below it), and the middle
+// one of the S0 row, which sums up and decides (r.centre).  docs/qsa.md sections 3, 5
+//
+// Start of a step: the norm packet [t | page, slot | r_b | lo | inv | r_iq 4 | r_q 16 | r_k 2] comes along the S0 row,
+// whose routers also pass it to the S1 row (the middle PE has it from its trunk and sends it on).
+//   Both send [t | page, slot | r_b | lo | inv | r_iq 4 | r_k | r_q 8 f16] down their column. r_q holds every constant
+//     of the scores: the slices' sums are the base-2 logarithms of the weights.
+// Selection (more than BUD complete blocks): the half's histogram comes up the line (f32 counts); S1 passes its own on
+//   to S0; the sum over the pages goes to the middle PE, which answers with a decision [op | a | b] along both rows and
+//   down all columns:  op 1: count again inside the boundary bin, lo = a, inv = b;  op 0: the threshold a.  Then the
+//   half's bitmap of chosen slots comes up the line; S0 and S1 exchange theirs, and both send the list [n | slots] down
+//   their column, oldest first (at most 40: the rest is cut; the fullest page ever seen had 12).
+// Attention, per chunk: the sums of the half's 32 slices [head 8][position 16] -> weights (wts.csl) [k' << 7, 8 | p 8 x
+// 16 f16] down the column, l += their sums.
+// End: [l of head 0 | l of head 1] over the S0 row to the middle PE and up its trunk.
+//
+// Host symbols: ctl (u32) [column]; lim (f32, middle PE) [largest boundary bin that is not counted again, width of a
+// bin of round 1]; stats.
+param memcpy_params;
+param LOOP: bool;
+param P;                             // .BUD, .KB bias, .KTOP, .BW words of a page's bitmap
+param poly;                          // .c1 .c2 .c3
+param r;                             // .s, .centre
+param c;                             // colours .h_in .h_out .v_in .x_in .x_out .m .up
+param q;
+param l_rd; param l_rd_res;          // S0: row reduce (histograms, l)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const lrd = @import_module(if (r.s == 0) "../../../../framework/csl/lib/collectives.csl" else "none.csl",
+    .{ .cfg = l_rd, .res = l_rd_res });
+
+const NH: u16 = 8;
+const CP: u16 = 16;
+const CN: u16 = NH * CP;
+const NB: u16 = 64;
+const NP: u16 = 27;
+const WW: u16 = 4 + CN / 2;
+const ML: u16 = 14;
+const LW: u16 = 21;
+const k = @import_module("wts.csl", .{ .KB = P.KB, .KTOP = P.KTOP, .poly = poly });
+const S0: bool = r.s == 0;
+
+const l_: [*]f32 = &k.l;
+const y: [*]f32 = &k.y;
+const w: [*]f16 = &k.w;
+var ctl = @zeros([1]u32);
+var lim = @constants([2]f32, 0.0);
+// 0 norm packet, 1 the own half's histogram, 2 decision, 3 blocks known, 4 first chunk in, 5 its weights ready, 6 l
+// ready, 7 f_run, 8 both halves' histograms, 9 (middle) histogram of all pages, 10 own half's bitmap
+// (12 + c: the scores of chunk c in, 16 + c: its weights sent, c = 0 .. 3)
+var stats = @zeros([if (LOOP) 1 else 28]u32);
+var ctl_ptr: [*]u32 = &ctl;
+var lim_ptr: [*]f32 = &lim;
+var stats_ptr: [*]u32 = &stats;
+
+var np = @zeros([NP + 1]u32);
+var m1 = @zeros([ML]u32);
+var dec = @zeros([2 * 4]u32); var dk: u16 = 0;        // decisions; the one under way
+var h_own: [NB]f32 align(16) = @zeros([NB]f32);
+const BW: u16 = P.BW;
+// bitmaps of chosen slots: the own half's groups, the other's
+var bm: [2 * BW + 2]u16 align(16) = @zeros([2 * BW + 2]u16);
+var lst = @zeros([LW]u32);                           // list of chosen slots [n, slot 41] (u16)
+var x_l = @zeros([8]f32);
+var lsum: [NB]f32 align(16) = @zeros([NB]f32);       // what goes into the row reduce
+
+var tw = @zeros([2]u32);
+noinline fn now() void { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &tw)); }
+fn stamp(comptime i: u16) void { if (!LOOP) { now(); stats[i] = tw[0]; } }
+fn stamp_c(comptime i: u16, c: u16) void { if (!LOOP) { if (c < 4) { now(); stats[i + c] = tw[0]; } } }
+fn fi(comptime iq: u16, comptime n: u16) fabin_dsd {
+  return @get_dsd(fabin_dsd, .{ .extent = n, .input_queue = @get_input_queue(iq) });
+}
+
+fn fo(comptime oq: u16, comptime n: u16) fabout_dsd {
+  return @get_dsd(fabout_dsd, .{ .extent = n, .output_queue = @get_output_queue(oq) });
+}
+
+fn w_(comptime p: [*]u32, comptime o: i16, comptime n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> p[o + i] });
+}
+
+fn f_(comptime p: [*]f32, comptime o: i16, comptime n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> p[o + i] });
+}
+
+const t_h = @get_local_task_id(q.t_h);
+const t_v = @get_local_task_id(q.t_v);
+const t_x = @get_local_task_id(q.t_x);
+const t_xo = @get_local_task_id(q.t_xo);
+const t_mo = @get_local_task_id(q.t_mo);
+const t_ho = @get_local_task_id(q.t_ho);
+const t_w = @get_local_task_id(q.t_w);
+const t_up = @get_local_task_id(q.t_up);
+const u_h = @get_ut_id(q.ut_h);
+const u_v = @get_ut_id(q.ut_v);
+const u_x = @get_ut_id(q.ut_x);
+const u_xo = @get_ut_id(q.ut_xo);
+const u_m = @get_ut_id(q.ut_mo);
+
+// ---- down the column: one message at a time, in the order of the calls; a number stands for a message. To the other
+// half: a bitmap, l (S1: its histogram, as it comes) ----
+// weights, decision: + buffer
+const WTS: u16 = 0;
+const M1_: u16 = 2;
+const DEC: u16 = 3;
+const LIST: u16 = 5;
+var mq = @zeros([8]u16);
+var m_in_: u16 = 0;
+var m_out_: u16 = 0;
+var m_busy: bool = false;
+noinline fn m_send(kind: u16) void {
+  mq[m_in_ & 7] = kind;
+  m_in_ += 1;
+  if (!m_busy) {
+    m_pump();
+  }
+}
+
+fn m_go(comptime n: u16, d: mem1d_dsd) void {
+  @mov32(fo(q.oq_m, n), d, .{ .async = true, .ut_id = u_m, .activate = t_mo });
+}
+
+noinline fn m_pump() void {
+  if (m_out_ == m_in_) { m_busy = false; return; }
+  m_busy = true;
+  const m = mq[m_out_ & 7];
+  m_out_ += 1;
+  if (m < M1_) {
+    m_go(WW, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, if (m == WTS) &w[0] else &w[2 * WW]),
+        .extent = WW }));
+  }
+  else if (m < DEC) { m_go(ML, w_(&m1, 0, ML)); }
+  else if (m < LIST) { if (m == DEC) { m_go(3, w_(&dec, 0, 3)); } else { m_go(3, w_(&dec, 4, 3)); } }
+  else { m_go(LW, w_(&lst, 0, LW)); }
+}
+
+task m_sent() void { m_pump(); @activate(t_w); }
+task x_sent() void {}
+fn bits(comptime o: i16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{BW} -> bm[o + i] }); }
+
+// ---------------------------------------------------------------- the step
+var sel: bool = false;
+var tail: u16 = 0;
+var n_list: u16 = 0;
+var nc: u16 = 0;
+var done: u16 = 0;
+var got: u16 = 0;
+var v_armed: u16 = 0;
+var ready: bool = false;
+var l_ready: bool = false;
+var x_have_l: bool = false;
+var hs: u16 = 0;                                     // what the row brings next: 0 norm packet, 1 decision
+// what comes up the line: 0 histogram, 1 bitmap, 2 chunks;  from the other half: 0 histogram, 1 bitmap, 2 l
+var vs: u16 = 0; var xs: u16 = 0;
+var halves: u16 = 0;
+fn arm_np() void { @mov32(w_(&np, 0, NP), fi(q.iq_h, NP), .{ .async = true, .ut_id = u_h, .activate = t_h }); }
+fn arm_dec() void {
+  if (!r.centre) {
+    if (dk == 0) {
+      @mov32(w_(&dec, 0, 3), fi(q.iq_h, 3), .{ .async = true, .ut_id = u_h, .activate = t_h });
+    } else {
+      @mov32(w_(&dec, 4, 3), fi(q.iq_h, 3), .{ .async = true, .ut_id = u_h, .activate = t_h });
+    }
+  }
+}
+
+fn arm_hist() void {
+  vs = 0;
+  if (S0) { @fmovs(f_(&h_own, 0, NB), fi(q.iq_v, NB), .{ .async = true, .ut_id = u_v, .activate = t_v }); }
+  if (!S0) { @fmovs(fo(q.oq_x, NB), fi(q.iq_v, NB), .{ .async = true, .ut_id = u_v, .activate = t_v }); }
+}
+
+noinline fn begin() void {                           // the norm packet is here
+  stamp(0);
+  if (r.centre) { h_send(w_(&np, 0, NP), NP); }
+  const t = np[0];
+  const slot = @as(u16, np[1] & 0xFFFF);
+  const qp = @as(u16, t & 3);
+  const m = @as(u16, np[1] >> 16);
+  const col = @as(u16, ctl[0]);
+  const own = m == col; sel = ((t + 1) >> 2) > @as(u32, P.BUD);
+  tail = if (own and qp < 3) qp + 1 else 0;
+  @mov32(w_(&m1, 0, 9), w_(&np, 0, 9));
+  m1[9] = np[25 + r.s];
+  @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &m1[10]), .extent = NH }),
+      @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &np[9 + 8 * r.s]), .extent = NH }));
+  m_send(M1_);
+  if (sel) {
+    halves = 0;
+    above = 0.0;
+    round = 1;
+    hs = 1;
+    arm_hist();
+    arm_dec();
+  }
+  else {
+    n_list = slot + (if (col < m or (own and qp == 3)) @as(u16, 1) else 0);
+    if (S0) { arm_l(); }
+    blocks();
+  }
+}
+
+fn arm_l() void { xs = 2; @fmovs(f_(&x_l, 0, 8), fi(q.iq_x, 8), .{ .async = true, .ut_id = u_x, .activate = t_x }); }
+noinline fn blocks() void {                          // the attended blocks are known
+  stamp(3);
+  nc = (4 * n_list + tail + CP - 1) >> 4;
+  ready = true;
+  k.clear();
+  vs = 2;
+  if (nc == 0) { l_done(); } else { arm_v(); }
+}
+
+task h_in() void { if (hs == 0) { begin(); } else { decided(); } }
+fn h_send(d: mem1d_dsd, comptime n: u16) void {
+  if (r.centre) {
+    @mov32(fo(q.oq_h, n), d, .{ .async = true, .ut_id = u_h, .activate = t_ho });
+  }
+}
+
+task h_sent() void {}
+task v_got() void {                                  // something has come up the line
+  if (vs == 2) { chunk_in(); return; }
+  // S0: the own half's histogram: the other's is added as it comes;  S1: its histogram has been passed on
+  if (vs == 0) {
+    stamp(1);
+    if (S0) {
+      xs = 0;
+      @fadds(f_(&lsum, 0, NB), f_(&h_own, 0, NB), fi(q.iq_x, NB), .{ .async = true, .ut_id = u_x, .activate = t_x });
+    }
+  } else {
+    stamp(10);
+    @mov16(fo(q.oq_x, BW), bits(0), .{ .async = true, .ut_id = u_xo, .activate = t_xo });
+    halves |= 1;
+    lists();
+  }
+}
+
+task x_got() void {
+  if (xs == 1) {
+    halves |= 2;
+    lists();
+    return;
+  }
+  if (S0) {
+    if (xs == 0) {
+      stamp(8);
+      l_kind = 0;
+      lrd.start_n(&lsum, NB);
+    } else if (xs == 2) {
+      x_have_l = true;
+      l_row();
+    }
+  }
+}
+
+// position of the lowest set bit of a 16-bit word: de Bruijn sequence
+const tab = [16]u16{ 0, 1, 2, 5, 3, 9, 6, 11, 15, 4, 8, 10, 14, 7, 13, 12 };
+var low = tab;
+noinline fn lists() void {                           // both bitmaps are here: the page's list, oldest slot first
+  if (halves != 3) { return; }
+  halves = 0;
+  const l = @ptrcast([*]u16, &lst);
+  var n: u16 = 0;
+  var w: u16 = 0;
+  while (w < BW) : (w += 1) {
+    var b = bm[w] | bm[OTHER + w];
+    while (b != 0) {
+      const one = b & (0 - b);
+      if (n < 40) { n += 1; l[n] = 16 * w + low[(one * 0x09AF) >> 12]; }
+      b = b & (b - 1);
+    }
+  }
+  l[0] = n; n_list = n;
+  m_send(LIST);
+  if (S0) { arm_l(); }
+  blocks();
+}
+
+const OTHER: u16 = (BW + 1) & 0xFFFE;
+var l_kind: u16 = 0;
+task row_done() void {
+  if (S0) {
+    if (l_kind == 0) {
+      if (r.centre) {
+        stamp(9);
+        decide();
+      }
+      return;
+    }
+    if (r.centre) { @fmovs(fo(q.oq_up, 16), f_(&lsum, 0, 16), .{ .async = true, .ut_id = u_h, .activate = t_up }); }
+    if (!r.centre) { start_step(); }
+  }
+}
+
+task up_sent() void { start_step(); }
+
+// ---------------------------------------------------------------- the middle PE decides
+var above: f32 = 0.0;
+var round: u16 = 1;
+var lo: f32 = 0.0;
+var inv: f32 = 0.0;
+var wd: f32 = 0.0;
+var tf: [NB]f32 align(16) = @zeros([NB]f32);
+fn recip(x: f32) f32 {                               // four Newton steps from a bit-trick start
+  var v = @bitcast(f32, @as(u32, 0x7EF31000) - @bitcast(u32, x));
+  for (@range(u16, 4)) |_| { const e = 2.0 - x * v; v = v * e; }
+  return v;
+}
+
+noinline fn decide() void {
+  if (r.centre) {
+    if (round == 1) {
+      lo = @bitcast(f32, np[3]);
+      inv = @bitcast(f32, np[4]);
+      wd = lim[1];
+    }
+    const K: f32 = @as(f32, P.BUD);
+    // sums of 8 neighbouring bins, then the bin in which the K-th largest score lies
+    @fadds(@get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{8, 4} -> tf[8 * i + j] }),
+        @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{8, 4} -> lsum[8 * i + j] }),
+        @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{8, 4} -> lsum[8 * i + j + 4] }));
+    var cum = above;
+    var g: u16 = 56;
+    var p: [*]f32 = @ptrcast([*]f32, &tf[56]);
+    while (true) {
+      const s = cum + ((p[0] + p[2]) + (p[1] + p[3]));
+      if (s >= K or g == 0) { break; }
+      cum = s;
+      g -= 8;
+      p = @ptrcast([*]f32, &tf[g]);
+    }
+    var j = g + 7; var b: f32 = 0.0;
+    while (true) {
+      b = lsum[j];
+      const s = cum + b;
+      if (s >= K or j == g) { break; }
+      cum = s; j -= 1;
+    }
+    const jf = @as(f32, j);
+    const du = @ptrcast([*]u32, &dec[4 * dk]); const d = @ptrcast([*]f32, du);
+    // fewer blocks above lo than the budget: all of them (of those with a score of 0 none)
+    if (cum + b < K) { du[0] = 0; d[1] = if (lo > 1.0e-30) lo else 1.0e-30; }
+    else if (b > lim[0] and round == 1) {            // too many in the bin: the next histogram divides it
+      round = 2; above = cum;
+      const wn = wd * 0.015625;
+      const e = lo + (jf - 0.5) * wd;
+      lo = e + 0.5 * wn;
+      wd = wn;
+      inv = inv * 64.0;
+      du[0] = 1;
+      d[1] = lo;
+      d[2] = inv;
+    } else {  // as far below the bin's upper edge as the missing blocks are a share of the bin's
+      const miss = (K - cum) * recip(b);
+      const e = lo + (jf + 0.5) * wd;
+      du[0] = 0; d[1] = e - miss * wd;
+    }
+    if (dk == 0) { h_send(w_(&dec, 0, 3), 3); } else { h_send(w_(&dec, 4, 3), 3); }
+    decided();
+  }
+}
+
+noinline fn decided() void {                         // a decision is here: down the column
+  stamp(2);
+  m_send(DEC + dk);
+  // another histogram
+  if (dec[4 * dk] != 0) {
+    dk = 1 - dk;
+    arm_hist();
+    arm_dec();
+    return;
+  }
+  vs = 1; xs = 1;
+  @mov16(bits(0), fi(q.iq_v, BW), .{ .async = true, .ut_id = u_v, .activate = t_v });
+  @mov16(bits(@as(i16, OTHER)), fi(q.iq_x, BW), .{ .async = true, .ut_id = u_x, .activate = t_x });
+}
+
+// ---------------------------------------------------------------- scores -> weights, chunk by chunk
+fn arm_chunk(comptime o: i16) void {
+  @fmovs(f_(y, o, CN), fi(q.iq_v, CN), .{ .async = true, .ut_id = u_v, .activate = t_v });
+}
+
+// two buffers: the next chunk comes in while one is worked on. (One receive at a time: an operation on a busy
+// microthread would stop the PE)
+noinline fn arm_v() void {
+  if (v_armed >= nc or v_armed >= done + 2 or v_armed > got) { return; }
+  const b = v_armed & 1; v_armed += 1;
+  if (b == 0) { arm_chunk(0); } else { arm_chunk(@as(i16, CN)); }
+}
+
+fn chunk_in() void {
+  if (got == 0) { stamp(4); } stamp_c(12, got);
+  got += 1;
+  arm_v();
+  @activate(t_w);
+}
+
+task work() void {
+  // (a packet's buffer is free when the one after it has started: nothing may be waiting)
+  if (!ready or done >= got or m_in_ != m_out_) { return; }
+  const b = done & 1;
+  const n = 4 * n_list + tail - CP * done;           // positions from this chunk on
+  if (n < CP) { k.cut(b, n); }
+  if (b == 1) { k.weigh(1); } else { k.weigh(0); }
+  if (done == 0) { stamp(5); }
+  m_send(WTS + b); stamp_c(16, done);
+  done += 1;
+  if (done == nc) {
+    l_done();
+  } else {
+    arm_v();
+    @activate(t_w);
+  }
+}
+
+// ---------------------------------------------------------------- l, and the end of the step
+noinline fn l_done() void {
+  stamp(6);
+  l_ready = true;
+  if (S0) { l_row(); }
+  if (!S0) { @fmovs(fo(q.oq_x, 8), f_(l_, 0, 8), .{ .async = true, .ut_id = u_xo, .activate = t_up }); }
+}
+
+noinline fn l_row() void {
+  if (S0) {
+    if (!l_ready or !x_have_l) { return; }
+    @fmovs(f_(&lsum, 0, 8), f_(l_, 0, 8));
+    @fmovs(f_(&lsum, 8, 8), f_(&x_l, 0, 8));
+    l_kind = 1; lrd.start_n(&lsum, 16);
+  }
+}
+
+noinline fn start_step() void {
+  ready = false;
+  l_ready = false;
+  x_have_l = false;
+  done = 0;
+  got = 0;
+  v_armed = 0;
+  nc = 0;
+  dk = 0;
+  hs = 0;
+  arm_np();
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) {
+    armed = true;
+    k.init();
+    start_step();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void { stamp(7); sys_mod.unblock_cmd_stream(); }
+
+comptime {
+  @bind_local_task(v_got, t_v);
+  @bind_local_task(x_got, t_x);
+  @bind_local_task(x_sent, t_xo);
+  @bind_local_task(m_sent, t_mo);
+  @bind_local_task(work, t_w);
+  @bind_local_task(h_in, t_h); @bind_local_task(up_sent, t_up);
+  @initialize_queue(@get_input_queue(q.iq_v), .{ .color = @get_color(c.v_in) });
+  @initialize_queue(@get_input_queue(q.iq_x), .{ .color = @get_color(c.x_in) });
+  @initialize_queue(@get_input_queue(q.iq_h), .{ .color = @get_color(c.h_in) });
+  @initialize_queue(@get_output_queue(q.oq_x), .{ .color = @get_color(c.x_out) });
+  @initialize_queue(@get_output_queue(q.oq_m), .{ .color = @get_color(c.m) });
+  if (S0) { @bind_local_task(row_done, @get_local_task_id(l_rd_res.done)); }
+  if (r.centre) {
+    @bind_local_task(h_sent, t_ho);
+    @initialize_queue(@get_output_queue(q.oq_h), .{ .color = @get_color(c.h_out) });
+    @initialize_queue(@get_output_queue(q.oq_up), .{ .color = @get_color(c.up) });
+  }
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(lim_ptr, "lim");
+  if (!LOOP) {
+    @export_symbol(stats_ptr, "stats");
+  }
+  @export_symbol(f_init); @export_symbol(f_run);
+}

@@ -1,0 +1,43 @@
+// csl/scan.csl on one PE: one or two chunks of a page, with the cycles of every step (run_scan.py)
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const NH: u16 = 16; const CM: u16 = 16;
+const sc = @import_module("../../csl/scan.csl", .{ .NH = NH, .CM = CM, .PRE = 5.9604645e-8 });
+const WP: u16 = (NH + CM * NH) / 2;                  // words of a chunk's weights without the key's factor
+const PK: u16 = 10 * (NH + 2);
+const KW: u16 = 2 * CM * 8;
+var inp: [PK + 2 * KW + 2 * WP]u32 align(16) = @zeros([PK + 2 * KW + 2 * WP]u32);       // T, K [2 CM][16], V, weights of both chunks
+var cfg = @zeros([2]u32);                            // slots of the chunks
+var hdr: [NH]f32 align(16) = @zeros([NH]f32);
+var s: [2 * CM * NH]f32 align(16) = @zeros([2 * CM * NH]f32);
+var tm = @zeros([12]u32);
+var inp_ptr: [*]u32 = &inp; var cfg_ptr: [*]u32 = &cfg; var s_ptr: [*]f32 = &s; var acc_ptr: [*]f32 = &sc.acc; var tm_ptr: [*]u32 = &tm; var hdr_ptr: [*]f32 = &hdr;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn words(p: [*]u32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn wide(c: u16, m: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &s[c * CM * NH]), .extent = m * NH }); }
+fn f_run() void {
+  tsc.enable_tsc();
+  const m0 = @as(u16, cfg[0]); const m1 = @as(u16, cfg[1]);
+  @mov32(words(@ptrcast([*]u32, &sc.T), PK), words(&inp, PK));
+  @mov32(words(@ptrcast([*]u32, sc.weights(0)), WP), words(@ptrcast([*]u32, &inp[PK + 2 * KW]), WP));
+  @mov32(words(@ptrcast([*]u32, sc.weights(1)), WP), words(@ptrcast([*]u32, &inp[PK + 2 * KW + WP]), WP));
+  const K = @ptrcast([*]f16, &inp[PK]); const V = @ptrcast([*]f16, &inp[PK + KW]);
+  sc.init();
+  tm[0] = now(); @fadds(@get_dsd(mem1d_dsd, .{ .tensor_access = |h|{NH} -> hdr[h] }), sc.sq_0, sc.sq_1); sc.untangle();
+  tm[1] = now(); sc.scores(K, m0); @fh2s(wide(0, m0), sc.raw(m0));
+  tm[2] = now(); sc.clear_scores(m0);
+  if (m1 > 0) { sc.scores(@ptrcast([*]f16, &K[m0 * 16]), m1); @fh2s(wide(1, m1), sc.raw(m1)); sc.clear_scores(m1); }
+  tm[3] = now(); sc.sums(V, m0, 0); sc.finish(0, 0, true);
+  tm[7] = now(); sc.finish(1, 0, true);
+  tm[4] = now(); sc.clear_values();
+  tm[5] = now();
+  if (m1 > 0) { sc.sums(@ptrcast([*]f16, &V[m0 * 16]), m1, 1); sc.finish(0, 1, false); sc.finish(1, 1, false); }
+  tm[6] = now(); sc.clear_values();
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(inp_ptr, "inp"); @export_symbol(cfg_ptr, "cfg"); @export_symbol(s_ptr, "s"); @export_symbol(acc_ptr, "acc"); @export_symbol(hdr_ptr, "hdr"); @export_symbol(tm_ptr, "tm");
+  @export_symbol(f_run);
+}

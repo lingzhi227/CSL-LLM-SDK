@@ -1,0 +1,135 @@
+{
+ "run": "wafer-hw-002",
+ "commit": "cf71749",
+ "date": "2026-12-04 UTC",
+ "what": "whole model, 27 layers, closed token loop, time stamps on; first run on a CS-3. Stopped by hand: stalled at b_08000 after going back to the checkpoint (docs/lessons.md). Numbers above 8,088 positions are invalid: wrong rotary scores",
+ "prompts": {
+  "a_chat_lisbon": {
+   "prompt_tokens": 25,
+   "generated": 619,
+   "plain_tok_s": 1743.1,
+   "median_cycles": 430045.5,
+   "prompt_parts": [
+    {
+     "tokens": 24,
+     "cycles": 2844173,
+     "tokens_per_s": 6320.3
+    }
+   ],
+   "guesses": {
+    "tok_s": 1947.6,
+    "fed": 646,
+    "right": 105,
+    "same_tokens": true
+   }
+  },
+  "a_chinese_history": {
+   "prompt_tokens": 25,
+   "generated": 180,
+   "plain_tok_s": 1769.8,
+   "median_cycles": 423249.0,
+   "prompt_parts": [
+    {
+     "tokens": 24,
+     "cycles": 2843809,
+     "tokens_per_s": 6321.1
+    }
+   ],
+   "guesses": {
+    "tok_s": 1865.1,
+    "fed": 139,
+    "right": 17,
+    "same_tokens": true
+   }
+  },
+  "a_code_lru": {
+   "prompt_tokens": 31,
+   "generated": 700,
+   "plain_tok_s": 1738.6,
+   "median_cycles": 430405.0,
+   "prompt_parts": [
+    {
+     "tokens": 30,
+     "cycles": 3472747,
+     "tokens_per_s": 6470.4
+    }
+   ],
+   "guesses": {
+    "tok_s": 2311.3,
+    "fed": 998,
+    "right": 273,
+    "same_tokens": true
+   }
+  },
+  "a_json_tool": {
+   "prompt_tokens": 36,
+   "generated": 166,
+   "plain_tok_s": 1768.0,
+   "median_cycles": 423334.0,
+   "prompt_parts": [
+    {
+     "tokens": 35,
+     "cycles": 3997353,
+     "tokens_per_s": 6558.1
+    }
+   ],
+   "guesses": {
+    "tok_s": 2394.4,
+    "fed": 193,
+    "right": 66,
+    "same_tokens": true
+   }
+  },
+  "a_math_trains": {
+   "prompt_tokens": 80,
+   "generated": 174,
+   "plain_tok_s": 1759.1,
+   "median_cycles": 427108.0,
+   "prompt_parts": [
+    {
+     "tokens": 79,
+     "cycles": 8647795,
+     "tokens_per_s": 6842.3
+    }
+   ],
+   "guesses": {
+    "tok_s": 2355.1,
+    "fed": 228,
+    "right": 67,
+    "same_tokens": true
+   }
+  },
+  "b_08000": {
+   "prompt_tokens": 8000,
+   "generated": 700,
+   "plain_tok_s": 1527.0,
+   "median_cycles": 490331.0,
+   "prompt_parts": [
+    {
+     "tokens": 4096,
+     "cycles": 463718100,
+     "tokens_per_s": 6615.9
+    },
+    {
+     "tokens": 3903,
+     "cycles": 470513950,
+     "tokens_per_s": 6213.1
+    }
+   ],
+   "guesses": null
+  }
+ },
+ "gate_short": {
+  "tokens": 1839,
+  "against_exact_weights": {
+   "equal": 1805,
+   "ties": 27,
+   "fails": 7
+  },
+  "against_int8c_weights": {
+   "equal": 1833,
+   "ties": 5,
+   "fails": 1
+  }
+ }
+}

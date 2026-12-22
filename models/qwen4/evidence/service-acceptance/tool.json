@@ -1,0 +1,71 @@
+[
+ {
+  "role": "assistant",
+  "content": "",
+  "reasoning": "",
+  "tool_calls": [
+   {
+    "index": 0,
+    "id": "call_f19d09d8c14445ed",
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "arguments": "{\"city\": \"Zurich\"}"
+    }
+   }
+  ]
+ },
+ {
+  "timings": {
+   "prompt_tokens": 175,
+   "cached_tokens": 0,
+   "prefill_s": 0.00896,
+   "decode_s": 0.01639,
+   "decode_tok_s": 1647.3,
+   "total_s": 0.0378
+  },
+  "context": {
+   "used": 202,
+   "max": 109392,
+   "left": 109190
+  },
+  "finish": "tool_calls",
+  "usage": {
+   "prompt_tokens": 175,
+   "completion_tokens": 28,
+   "total_tokens": 203,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  }
+ },
+ {
+  "role": "assistant",
+  "content": "The current weather in Zurich is 4°C with snow.",
+  "reasoning": ""
+ },
+ {
+  "timings": {
+   "prompt_tokens": 228,
+   "cached_tokens": 202,
+   "prefill_s": 0.00249,
+   "decode_s": 0.00787,
+   "decode_tok_s": 1525.1,
+   "total_s": 0.0199
+  },
+  "context": {
+   "used": 240,
+   "max": 109392,
+   "left": 109152
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 228,
+   "completion_tokens": 13,
+   "total_tokens": 241,
+   "prompt_tokens_details": {
+    "cached_tokens": 202
+   }
+  }
+ }
+]

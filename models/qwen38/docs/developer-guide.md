@@ -156,7 +156,7 @@ directory on ALCF and starts a detached job there. The job:
 2. reuses a cached artifact with that key if there is one; waits if another run is building the same key; or
    compiles and adds the artifact to the cache;
 3. for a run (not `--compile-only`), takes a CS-3 slot and runs the test with `--mode hw --artifact ...`, under a
-   watchdog that stops the client if its log stalls (time waiting in the cluster queue does not count).
+   watchdog that stops the client if its log stalls (time waiting in the cluster queue does not count, the program load has its own limit).
 
 `--reuse-only` fails instead of compiling (use it for a test-only change), `--no-reuse` forces a build, `status`
 shows a run, `fetch` copies its result files to `runs/NAME/`, `rerun` runs the test again on the same artifact.
@@ -173,7 +173,9 @@ paths they show.)
 
 **The release's identity** is in `program.json`. The release `rc3` was compiled in its own repository, where its key was
 `3e9bf3e12a6464cc3d63a6d087d84ed1`. Here five shared modules moved to `framework/csl/lib/`, which changes import paths and so the key, but not the
-program: the layout is byte-identical and the `content` digest (the program without its files' places) is the same.
+program: the layout is byte-identical and the `content` digest (the program without its files' places) is the same. Compiled from a checkout of this
+repository (2026-12-03, 2.5 hours on a shared cluster), all 16,057 PE programs load the same bytes as the released ones, and the files that place them
+on the wafer are equal (`framework/tools/compare_artifacts.py` compares the programs).
 
 ## 6. Running on the CS-3
 
@@ -181,7 +183,7 @@ program: the layout is byte-identical and the `content` digest (the program with
 
 ```sh
 python3 framework/tools/alcf_job.py submit rc3-sunny-001 --layout models/qwen38/debug/ib/wafer/layout.csl \
-    --flags=--params=MEMCPYH2D_DATA_1_ID:10 --compile-mem 48 --watchdog 1800 --deadline 3600 \
+    --flags=--params=MEMCPYH2D_DATA_1_ID:10 --compile-mem 48 --load-limit 2700 --watchdog 600 --deadline 3600 \
     --include models/qwen38/debug/ib/mtp-w/plan.json --include models/qwen38/debug/ib-cache/emb-ab7b8a75b319e15e/spec.json \
     --test "models/qwen38/host/generate.py --model $QWEN38_MODEL \
             --workload models/qwen38/host/workloads/sunny_morning.json --device wafer \
@@ -192,8 +194,8 @@ python3 framework/tools/alcf_job.py fetch rc3-sunny-001
 
 A job gets the committed tree, the layout's directory and what `--include` names: here the two generated files that the host reads at the load.
 
-Set the watchdog above the program load (about 20 minutes: 170 s plus 0.06 s for each of the 16,057 programs): the client prints nothing while the cluster loads the
-program. `tests/session_hw.py` runs the session test (turns, idle hold, stop, on-chip resets, `--long` to the
+The program load takes about 20 minutes (170 s plus 0.06 s for each of the 16,057 programs) and the client prints nothing during it: `--load-limit` is its limit, and
+`--watchdog` counts only after it. `tests/session_hw.py` runs the session test (turns, idle hold, stop, on-chip resets, `--long` to the
 context limit). On a user node with the SDK client, the same commands run directly with `--mode hw --artifact
 cs_*.tar.gz`.
 

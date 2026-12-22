@@ -1,0 +1,19 @@
+// I/O benchmark PE: buffers for host transfers and an empty host-callable function, to measure memcpy bandwidth,
+// launch latency and round trips through the SDK host path (host_roundtrip.py, runs io-bench-c1/c8-hw-001 and w2-001).
+param memcpy_params;
+param N: u16;                        // u32 words per PE in `buf` (buf16 holds 2N u16)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+var buf = @zeros([N]u32);
+var buf16 = @zeros([2 * N]u16);
+var buf_ptr: [*]u32 = &buf;
+var buf16_ptr: [*]u16 = &buf16;
+
+fn f_noop() void { sys_mod.unblock_cmd_stream(); }
+
+comptime {
+  @export_symbol(buf_ptr, "buf");
+  @export_symbol(buf16_ptr, "buf16");
+  @export_symbol(f_noop);
+}

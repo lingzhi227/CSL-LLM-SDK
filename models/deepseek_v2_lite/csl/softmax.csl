@@ -1,0 +1,321 @@
+// softmax.csl — softmax PE of a page: one per page, in the middle of its column (docs/design.md section 6).
+//
+// Per step: one word along the row (positions to go back, as at the cache PEs), which also starts the step. The PE counts positions itself (csl/fill.csl), so it
+// knows how many slots its page has filled and whether it holds the new position. Then per chunk of slots (csl/chunks.csl), one after the other while the
+// cache PEs compute the next one's scores:
+//   1. y[j][h], 16 per slot: the sum over the cache PEs (this PE is the root of the two arms); y is the base-2 logarithm of the weight, a common constant left out.
+//      The last chunk of the page with the new position brings 17 values more, S_c[16] and ss: r = 1 / sqrt(ss CN + EPS) is the new latent's RMSNorm factor, and
+//      y[newest] += r S_c.
+//   2. n = rne(y), g = f16(y - n);  k[h] = max over j of n;  p'[j][h] = 2^(n - k) 2^g, as f16 (n - k is kept above -60)
+//   3. weights packet to the cache PEs: [k' << 7, 16 x u16 | p' (| r)],  k' = k + bias, not below 0 nor above KTOP; p' of the new position times f16(r) (csl/cache.csl)
+//   4. l[h] += (sum over j of p'[j][h]) 2^k'
+// and at the end a row reduce of l over the pages of the page row, root column chained to the band.
+// 2^g is at most 2^(1/2). The bias is data, per layer and head (nkb, uploaded by the host: host/device.py). Its factor 2^bias is common to all pages and cancels at the band; it only
+// has to keep the sums inside f32's range: a head's largest score may lie between about 24 - bias and KTOP - bias. Beyond KTOP the weights are wrong, but nothing
+// becomes infinite or NaN, which would stay in the cache for ever; the band counts such steps. k' >= 0 matters: the exponent is added as an
+// integer (an exact zero stays harmless only if the exponent grows).
+// 2^g on |g| <= 1/2: polynomial of degree 4 in f16 arithmetic. Maxima and sums run over the slots in order.
+//
+// Speed: the vectors of a chunk (16 values per slot) are used by about 25 operations in a row. Their descriptors are loaded into registers once per chunk, for the first
+// chunk while the PE waits for its scores; every operation is then one instruction.
+//
+// Host symbols: ctl (u32): [position, page row << 16 | pool column]; f_init as csl/cache.csl. stats: last active step: 0 scores in, 1 weights issued,
+//   2 l issued; 4: largest k seen (i16), 5: smallest k of a page that holds the step's largest (not used yet).
+// Completion: l has left; then the next step is armed; NL steps are a pass.
+param memcpy_params;
+param LOOP: bool;                   // the passes are not tied to launches (closed token loop)
+param NL: u16;
+param SF: u16;                      // slots per page
+param poly;                         // .c1 .. .c4 f16 coefficients of 2^f - 1 (gen/pool.py)
+param KB: i16;                      // the bias of every head before the host has sent others
+param KTOP: i16;                    // largest k'
+param CN: f32;                      // 1 / number of latent dims
+param EPS: f32;
+param fl_par;
+param q_mc; param q_mc_res;         // the row's word (receiver)
+param tap; param tap_res;           // as csl/cache.csl, one word
+param s_rd; param s_rd_res;         // page reduce (root, two arms)
+param p_mc; param p_mc_res;         // weights (root)
+param l_rd; param l_rd_res;         // row reduce of l
+param ch; param ch_res;             // root-column chain (as csl/cache.csl)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const qmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = q_mc, .res = q_mc_res });
+const srd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = s_rd, .res = s_rd_res });
+const pmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = p_mc, .res = p_mc_res });
+const lrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = l_rd, .res = l_rd_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const fl = @import_module("fill.csl", fl_par);
+const chunks = @import_module("chunks.csl");
+
+const NH: u16 = 16;
+const N: u16 = NH * chunks.CM;                       // scores of a chunk
+const SW: u16 = N + NH + 2;
+const PW: u16 = NH / 2 + N / 2;                      // words of its weights
+
+var ctl = @zeros([2]u32);
+var dbg = @zeros([NH]f32);                           // l of the last active step
+var stats = @zeros([8]u32);
+var ctl_ptr: [*]u32 = &ctl; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
+
+var word = @zeros([1]u32);
+var y0: [SW]f32 align(16) = @zeros([SW]f32);         // one chunk comes in while the one before is worked on (chunk i in y<i mod 2>)
+var y1: [SW]f32 align(16) = @zeros([SW]f32);
+var e: [N]f32 align(16) = @zeros([N]f32);
+var g: [N + 4]f16 align(16) = @zeros([N + 4]f16);    // from element 4 on: two sources of one operation never share a memory bank
+var q: [N]f16 align(16) = @zeros([N]f16);
+var n16: [N]i16 align(16) = @zeros([N]i16);
+var mx: [NH]f32 align(16) = @zeros([NH]f32);         // k
+var l: [NH]f32 align(16) = @zeros([NH]f32);
+var lc: [NH]f32 align(16) = @zeros([NH]f32);         // l of a chunk
+const MC: u16 = chunks.most(SF);
+var nkb: [NL * NH]f32 align(8) = @constants([NL * NH]f32, @as(f32, -KB));        // minus the biases, [layer][head]
+var nkb_ptr: [*]f32 = &nkb;
+var packet: [MC * PW + 1]u32 align(8) = @zeros([MC * PW + 1]u32);
+
+var step: u16 = 0;
+var n: u16 = 0;                                      // filled slots, chunk length, chunks
+var own: bool = false;
+var more: bool = false;
+var cl: u16 = 0;
+var nc: u16 = 0;
+var rest: u16 = 0;                                   // slots of the last chunk
+var c: u16 = 0;                                      // chunks: in, sent (weights)
+var sent: u16 = 0;
+
+var t_words = @zeros([2]u32);
+noinline fn now() u32 {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+  return t_words[0];
+}
+fn at(p: [*]f32, i: u16) [*]f32 { return @ptrcast([*]f32, &p[i]); }
+fn v(p: [*]f32, len: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = len }); }
+fn h(p: [*]f16, len: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = len }); }
+fn hi(p: [*]f32, len: u16) mem1d_dsd {
+  return @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, p), .extent = len, .stride = 2 }), 1, u16);
+}
+
+fn rsqrt(x: f32) f32 {                               // 4 Newton steps from a bit-trick start
+  var y = @bitcast(f32, @as(u32, 0x5F3759DF) - (@bitcast(u32, x) >> 1));
+  const half = x * 0.5;
+  for (@range(u16, 4)) |_| {
+    const yy = y * y;
+    const hyy = half * yy;
+    const d = 1.5 - hyy;
+    y = y * d;
+  }
+  return y;
+}
+
+const t_tap = @get_local_task_id(if (tap.on) tap_res.done else q_mc_res.done);
+fn pass_on() void {
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(if (tap.on) tap_res.oq else 2) }),
+         @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(if (tap.on) tap_res.iq else 2) }),
+         .{ .async = true, .ut_id = @get_ut_id(if (tap.on) tap_res.ut else 2), .activate = t_tap });
+}
+task tapped() void { if (tap.on) { pass_on(); } }
+
+fn start_step() void { qmc.arm(&word); }
+
+fn slots_in(i: u16) u16 { return if (i + 1 < nc) cl else rest; }
+fn raw(i: u16) bool { return own and i + 1 == nc; }
+fn arm(comptime odd: bool, i: u16) void {
+  srd.start_n(if (odd) &y1 else &y0, NH * slots_in(i) + (if (raw(i)) NH + 1 else 0));
+}
+
+task begin() void {
+  if (step == 0) {
+    var back = @as(u16, word[0] & 0xFF);
+    while (back > 0) : (back -= 1) { fl.back(); }
+  }
+  if (fl.row >= fl.active) { step_done(); return; }
+  more = fl.row + 1 < fl.active;
+  n = fl.filled();
+  own = fl.owns();
+  c = 0; sent = 0; sending = false; l_out = false;
+  if (n == 0) { nc = 0; @fmovs(v(&l, NH), 0.0); lrd.start(&l); return; }
+  if (n <= chunks.ONE) { cl = n; nc = 1; rest = n; } else { cl = chunks.len(n); nc = chunks.count(n); rest = n - (nc - 1) * cl; }
+  arm(false, 0);
+  ready(&y0, NH * slots_in(0));                      // (while the scores are computed)
+}
+
+task reduced() void {
+  const i = c;
+  c += 1;
+  stats[0] = now();
+  if ((i & 1) == 1) {                                // the next chunk is armed before the work on chunk i, which then overlaps its scores
+    if (c < nc) { arm(false, c); }
+    weigh(true, i);
+  } else {
+    if (c < nc) { arm(true, c); }
+    weigh(false, i);
+  }
+  if (c == nc) { stats[2] = now(); lrd.start(&l); }
+}
+
+// Registers of a chunk's vectors (dest id = src0 id in one operation; even ids where a 32-bit scalar takes part)
+const yd = @get_dsr(dsr_dest, 2); const y0s = @get_dsr(dsr_src0, 2); const y1s = @get_dsr(dsr_src1, 2);
+const ed = @get_dsr(dsr_dest, 4); const e0s = @get_dsr(dsr_src0, 4); const e1s = @get_dsr(dsr_src1, 4);
+const nd = @get_dsr(dsr_dest, 6); const n0s = @get_dsr(dsr_src0, 6); const n1s = @get_dsr(dsr_src1, 6);
+const qd = @get_dsr(dsr_dest, 8); const q0s = @get_dsr(dsr_src0, 8); const g1s = @get_dsr(dsr_src1, 8);
+const hd = @get_dsr(dsr_dest, 10); const h0s = @get_dsr(dsr_src0, 10);
+const wd = @get_dsr(dsr_dest, 12); const w0s = @get_dsr(dsr_src0, 12); const w1s = @get_dsr(dsr_src1, 12);   // one slot at a time, walking
+const q3d = @get_dsr(dsr_dest, 14); const c3s = @get_dsr(dsr_src0, 14);      // q again, and a constant vector
+const C3 = [1]f16 { @as(f16, poly.c3) };
+var c3v = C3;
+const fixed = .{ .save_address = false };
+const walk = .{ .save_address = true };
+fn ready(yp: [*]f32, len: u16) void {
+  const yv = v(yp, len);
+  @load_to_dsr(yd, yv, fixed); @load_to_dsr(y0s, yv, fixed); @load_to_dsr(y1s, yv, fixed);
+  const ev = v(&e, len);
+  @load_to_dsr(ed, ev, fixed); @load_to_dsr(e0s, ev, fixed); @load_to_dsr(e1s, ev, fixed);
+  const nv = @get_dsd(mem1d_dsd, .{ .base_address = &n16, .extent = len });
+  @load_to_dsr(nd, nv, fixed); @load_to_dsr(n0s, nv, fixed); @load_to_dsr(n1s, nv, fixed);
+  @load_to_dsr(qd, h(&q, len), fixed); @load_to_dsr(q0s, h(&q, len), fixed); @load_to_dsr(g1s, h(@ptrcast([*]f16, &g[4]), len), fixed);
+  @load_to_dsr(q3d, h(&q, len), fixed); @load_to_dsr(c3s, @set_dsd_length(@get_dsd(mem1d_dsd, .{ .tensor_access = |x|{N} -> c3v[0] }), len), fixed);
+  @load_to_dsr(hd, hi(&e, len), fixed); @load_to_dsr(h0s, hi(&e, len), fixed);
+  @load_to_dsr(wd, v(yp, NH), walk); @load_to_dsr(w0s, v(&e, NH), walk);
+}
+const mxv = @get_dsd(mem1d_dsd, .{ .tensor_access = |x|{NH} -> mx[x] });
+
+fn weigh(comptime odd: bool, i: u16) void {
+  const m = slots_in(i);
+  const len = NH * m;
+  const yp: [*]f32 = if (odd) &y1 else &y0;
+  const pk: [*]u32 = @ptrcast([*]u32, &packet[i * PW]);
+  if (i > 0) { ready(yp, len); }
+  var r: f32 = 0.0;
+  if (raw(i)) {                                      // the new position: rotary part in place, latent part and sum of squares behind it
+    const ss = yp[len + NH];
+    r = rsqrt(ss * CN + EPS);
+    const s = v(at(yp, len), NH);
+    @fmuls(s, s, r);
+    const last = v(at(yp, len - NH), NH);
+    @fadds(last, last, s);
+    pk[NH / 2 + len / 2] = @bitcast(u32, r);
+  }
+  @fs2xp16(nd, y1s);                                 // n = rne(y)
+  @xp162fs(ed, n1s);
+  @fsubs(yd, y0s, e1s);                              // y - n, |.| <= 1/2
+  @fs2h(h(@ptrcast([*]f16, &g[4]), len), y1s);
+  @fmovs(mxv, @get_dsd(mem1d_dsd, .{ .tensor_access = |x|{NH} -> e[x] }));      // k = max over the slots
+  @load_to_dsr(w1s, v(@ptrcast([*]f32, &e[NH]), NH), walk);
+  var j: u16 = 1;
+  while (j < m) : (j += 1) { @fmaxs(mxv, mxv, w1s); }
+  j = 0;
+  while (j < m) : (j += 1) { @fsubs(wd, w0s, mxv); } // n - k, slot by slot
+  @fmaxs(yd, y0s, -60.0);
+  @fs2xp16(nd, y1s);
+  @sll16(nd, n0s, @as(u16, 7));
+  @fmach(q3d, c3s, g1s, @as(f16, poly.c4));          // c3 + c4 g
+  @fmulh(qd, q0s, g1s);
+  @faddh(qd, q0s, @as(f16, poly.c2)); @fmulh(qd, q0s, g1s);
+  @faddh(qd, q0s, @as(f16, poly.c1)); @fmulh(qd, q0s, g1s);
+  @faddh(qd, q0s, @as(f16, 1.0));
+  @fh2s(ed, q0s);
+  @add16(hd, h0s, n1s);
+  @fs2h(h(@ptrcast([*]f16, &pk[NH / 2]), len), e1s);
+  if (raw(i)) {                                      // its latent is still raw at the cache PEs: the factor goes into its weights
+    const pl = h(@ptrcast([*]f16, &pk[NH / 2 + len / 2 - NH / 2]), NH);
+    @fmulh(pl, pl, @as(f16, r));
+  }
+  @fsubs(mxv, v(at(&nkb, step * NH), NH), mxv);      // -(k + bias), then between -KTOP and 0 (there is no minimum in CSL)
+  @fmaxs(mxv, mxv, @as(f32, -KTOP));
+  @fnegs(mxv, mxv);
+  @fmaxs(mxv, mxv, 0.0);
+  const kv = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]i16, pk), .extent = NH });
+  @fs2xp16(kv, mxv);
+  @sll16(kv, kv, @as(u16, 7));
+  send_weights();
+  stats[1] = now();
+  const lp: [*]f32 = if (i == 0) &l else &lc;
+  const lv = v(lp, NH);
+  @fmovs(lv, @get_dsd(mem1d_dsd, .{ .tensor_access = |x|{NH} -> e[x] }));
+  @load_to_dsr(w1s, v(@ptrcast([*]f32, &e[NH]), NH), walk);
+  j = 1;
+  while (j < m) : (j += 1) { @fadds(lv, lv, w1s); }
+  @add16(hi(lp, NH), hi(lp, NH), kv);
+  if (i > 0) { @fadds(v(&l, NH), v(&l, NH), v(&lc, NH)); }
+}
+
+// The packets leave one after the other, in the order of the chunks; l leaves when it is complete.
+var sending: bool = false;
+var l_out: bool = false;
+fn send_weights() void {                             // chunks 0 .. c - 1 are ready (c counts the chunk being worked on)
+  if (sending or sent >= c) { return; }
+  sending = true;
+  pmc.send_n(@ptrcast([*]u32, &packet[sent * PW]), NH / 2 + slots_in(sent) * NH / 2 + (if (raw(sent)) @as(u16, 1) else 0));
+}
+task weights_out() void { sending = false; sent += 1; send_weights(); both_out(); }
+
+const ut_ch = @get_ut_id(if (ch.on) ch_res.ut else 2);
+const iq_ch = @get_input_queue(if (ch.on) ch_res.iq else 2);
+const oq_ch = @get_output_queue(if (ch.on) ch_res.oq else 2);
+const t_ch = @get_local_task_id(if (ch.on) ch_res.done else l_rd_res.done);
+task l_done() void {
+  @fmovs(v(&dbg, NH), v(&l, NH));
+  if (!ch.on) { l_out = true; both_out(); return; }
+  const out = @get_dsd(fabout_dsd, .{ .extent = NH, .output_queue = oq_ch });
+  if (more) {
+    @fadds(out, v(&l, NH), @get_dsd(fabin_dsd, .{ .extent = NH, .input_queue = iq_ch }), .{ .async = true, .ut_id = ut_ch, .activate = t_ch });
+  } else {
+    @fmovs(out, v(&l, NH), .{ .async = true, .ut_id = ut_ch, .activate = t_ch });
+  }
+}
+task chain_out() void { l_out = true; both_out(); }
+
+fn both_out() void {
+  if (!l_out or sent < nc) { return; }
+  l_out = false;
+  step_done();
+}
+
+fn step_done() void {
+  step += 1;
+  if (step < NL) { start_step(); return; }
+  step = 0;
+  fl.next();
+  start_step();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (op == 0) {
+    fl.row = @as(u16, ctl[1] >> 16);
+    fl.col = @as(u16, ctl[1] & 0xFFFF);
+    fl.set(ctl[0]);
+  }
+  if (op == 1) { fl.set(0); }
+  if (op == 2) { fl.save(); }
+  if (op == 3) { fl.load(); }
+  if (!armed) { armed = true; if (tap.on) { pass_on(); } start_step(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(begin, @get_local_task_id(q_mc_res.done));
+  @bind_local_task(reduced, @get_local_task_id(s_rd_res.done));
+  @bind_local_task(weights_out, @get_local_task_id(p_mc_res.done));
+  @bind_local_task(l_done, @get_local_task_id(l_rd_res.done));
+  if (tap.on) {
+    @bind_local_task(tapped, t_tap);
+    @initialize_queue(@get_input_queue(tap_res.iq), .{ .color = @get_color(tap.c_in) });
+    @initialize_queue(@get_output_queue(tap_res.oq), .{ .color = @get_color(tap.c_out) });
+  }
+  if (ch.on) {
+    @bind_local_task(chain_out, t_ch);
+    @initialize_queue(iq_ch, .{ .color = @get_color(ch.c_in) });
+    @initialize_queue(oq_ch, .{ .color = @get_color(ch.c_out) });
+  }
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(nkb_ptr, "nkb");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

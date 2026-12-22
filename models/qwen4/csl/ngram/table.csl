@@ -1,0 +1,53 @@
+// table.csl: a PE of the n-gram table (docs/ngram.md). Holds ROWS rows of BW words. Every request of every token passes
+// by; the one with this PE's number is answered with the row, to the west.
+// The answers of a row of PEs share one colour, and a WSE-3 router takes a colour from one side only. So every PE of
+// the band sets its router for the token when it sees the band's request: the one that answers to its own ramp
+// (position 1), the others to the east (position 0). Nothing of the token before is on its way any more: requests are
+// thousands of cycles apart, and the band's root takes the words at once, whatever stands in front of it
+// (csl/ngram/root.csl). Words that come before a router is set wait.
+// Host symbols: rows (u32) [ROWS][BW]; me (u32): [the PE's number, its band]; cnt (u32): requests seen, answered.
+param memcpy_params;
+param BW: u16; param ROWS: u16;
+param c_req: u16; param c_ans: u16;
+param EDGE: bool;                    // the PE farthest from the collector: nothing comes from the east
+param iq: u16;
+param oq: u16;
+param ut: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+var rows: [@as(u32, BW) * ROWS]u32 = @zeros([@as(u32, BW) * ROWS]u32);
+var me = @constants([2]u32, 0xFFFFFFFF);
+const tile_config = @import_module("<tile_config>");
+var cnt = @zeros([2]u32);
+var rows_ptr: [*]u32 = &rows;
+var me_ptr: [*]u32 = &me;
+var cnt_ptr: [*]u32 = &cnt;
+
+const q_in = @get_input_queue(iq); const q_out = @get_output_queue(oq);
+const t_req = @get_data_task_id(q_in);
+task request(x: u32) void {
+  cnt[0] += 1;
+  if ((x & 15) != me[1]) { return; }
+  const mine = (x >> 15) == me[0];
+  if (!EDGE) { tile_config.switch_config.set_current_switch_position(@get_color(c_ans), if (mine) @as(u16, 1) else 0); }
+  if (!mine) { return; }
+  cnt[1] += 1;
+  const slot = @as(u16, x >> 4) & 0x7FF;
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = BW, .output_queue = q_out }),
+      @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &rows[@as(u32, slot) * BW]), .extent = BW }),
+      .{ .async = true, .ut_id = @get_ut_id(ut) });
+}
+
+fn f_init(op: i16) void { sys_mod.unblock_cmd_stream(); }
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @export_symbol(f_run);
+  @comptime_assert(ROWS <= 2048);
+  @initialize_queue(q_in, .{ .color = @get_color(c_req) });
+  @initialize_queue(q_out, .{ .color = @get_color(c_ans) });
+  @bind_data_task(request, t_req);
+  @export_symbol(rows_ptr, "rows");
+  @export_symbol(me_ptr, "me");
+  @export_symbol(cnt_ptr, "cnt");
+  @export_symbol(f_init);
+}

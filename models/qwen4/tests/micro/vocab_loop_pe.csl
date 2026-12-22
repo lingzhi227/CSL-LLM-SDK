@@ -1,0 +1,237 @@
+// test only: the model of the token loop on one PE (tests/micro/run_vocab_loop.py), with M also the drafting layer M
+//   (docs/design.md section 6). state(p) = ((state(p - 1) << 2) ^ token ^ (p % 13 = 5 ? p >> 2 : 0)) & 1023,  next
+//   token = T[state],  state in V versions by position, like the regions So tokens repeat long stretches (proposals are
+//   right) and break off again (wrong). A token is taken every STAGE cycles, a message to M at once; a result leaves
+//   DELAY cycles after its token came, an answer of M mdelay (MDELAY at first) cycles after its question.
+// M: [token, tag], tag bit 31, p = bits 19 .. 0. From the main state of position p (kept in a ring of 8 when the result
+//   of p leaves: as M keeps the streams that come out of layer 39) or, with bit 30, from its own state of the last pass
+//   with an answer, it makes the state of position p + 1 and drafts T[state]; wrong where the host says so (wrong[(p +
+//   2) % 64]). With bit 29 the draft goes out as an answer and the state is kept.
+// Results go out on two colours as [logit, token] of two pick columns, and before each a word of its kind on a third: 0
+// result, 1 answer (as the gate does).
+// Host symbols: t (u32): T;  mp (u32): [position whose logits are no numbers];  wrong (u32) [64];  seen (u32):
+//   [positions taken, most under way, largest step back, messages to M, M found the streams it needed overwritten,
+//   answers];  mlog (u32): M's messages [token, tag], a ring of 1,024
+param memcpy_params;
+param V: u16;
+param STAGE: u32;
+param DELAY: u32;
+param MDELAY: u32;
+param M: bool;
+param c_id: u16;
+param c_n: u16;
+param c_s: u16;
+param c_k: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+var T = @zeros([1024]u32);
+var mp = @zeros([1]u32);
+var seen = @zeros([6]u32);
+var st = @zeros([V]u16);
+var wrong = @zeros([64]u32);
+var mdelay = @constants([1]u32, MDELAY); var mdelay_ptr: [*]u32 = &mdelay;  // M's time, the host may change it
+var hm = @zeros([8]u16);
+var hmpos = @constants([8]u32, 0xFFFFFFFF);
+var ms: u16 = 0;
+var mlog = @zeros([2048]u32);
+var T_ptr: [*]u32 = &T;
+var mp_ptr: [*]u32 = &mp;
+var seen_ptr: [*]u32 = &seen;
+var wrong_ptr: [*]u32 = &wrong;
+var mlog_ptr: [*]u32 = &mlog;
+const Q: u16 = 64;                                   // more than positions under way, or the test itself loses results
+// results
+var out = @zeros([4 * Q]u32);
+var due = @zeros([Q]u32);
+var pos = @zeros([Q]u32);
+var made: u16 = 0;
+var gone: u16 = 0;
+// answers
+var aout = @zeros([2 * Q]u32);
+var adue = @zeros([Q]u32);
+var amade: u16 = 0;
+var agone: u16 = 0;
+var busy: bool = false;
+var taken: bool = false;
+var took: u32 = 0;
+var newest: u32 = 0;
+var kind = @zeros([1]u32);
+var last_kind: u32 = 0;
+var zero = @zeros([2]u32);                           // the other pick column of an answer: logit 0.0 against 2.0
+var id = @zeros([2]u32); var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn arm() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> id[i] }),
+      @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(2) }),
+      .{ .async = true, .ut_id = @get_ut_id(2), .activate = @get_local_task_id(8) });
+}
+
+fn rest13(p: u32) u16 {
+  var r = @as(u16, p);
+  while (r >= 1300) {
+    r -= 1300;
+  }
+  while (r >= 13) {
+    r -= 13;
+  }
+  return r;
+}
+
+fn step(s: u16, x: u32, p: u32) u16 {
+  var n = (s << 2) ^ @as(u16, x);
+  if (rest13(p) == 5) { n = n ^ (@as(u16, p) >> 2); }
+  return n & 1023;
+}
+
+const hi: u32 = 0x40000000; const lo: u32 = 0x3F000000;                     // 2.0, 0.5
+task got() void {
+  const p = id[1] & 0xFFFFF;
+  // (M is a region of its own: its messages do not wait for the first region's stage)
+  if (M and (id[1] & 0x80000000) != 0) {
+    seen[3] += 1;
+    const l = 2 * (@as(u16, seen[3] - 1) & 1023);
+    mlog[l] = id[0];
+    mlog[l + 1] = id[1];
+    var s: u16 = ms;
+    if ((id[1] & 0x40000000) == 0) { s = hm[@as(u16, p) & 7]; if (hmpos[@as(u16, p) & 7] != p) { seen[4] += 1; } }
+    s = step(s, id[0], p + 1);
+    var d = T[s];
+    if (wrong[@as(u16, p + 2) & 63] != 0) { d = (d + 1) & 31; }
+    if ((id[1] & 0x20000000) != 0) {
+      ms = s; seen[5] += 1;
+      const k = amade & (Q - 1);
+      aout[2 * k] = hi;
+      aout[2 * k + 1] = d;
+      adue[k] = now() + mdelay[0];
+      amade += 1;
+    }
+    arm();
+    @activate(@get_local_task_id(11));
+    return;
+  }
+  took = now(); taken = true;
+  seen[0] += 1;
+  const k = made & (Q - 1);
+  if (p != 0 and p < newest and newest - p > seen[2]) { seen[2] = newest - p; }
+  newest = p;
+  const q = @as(u16, p);
+  const s = step(if (p == 0) 0 else st[(q + V - 1) & (V - 1)], id[0], p);
+  st[q & (V - 1)] = s;
+  const x = T[s]; const o = @ptrcast([*]u32, &out[4 * k]);
+  // north wins
+  if ((q & 3) == 0) {
+    o[0] = hi;
+    o[1] = x;
+    o[2] = lo;
+    o[3] = 0;
+  }
+  // south
+  else if ((q & 3) == 1) {
+    o[0] = lo;
+    o[1] = 0;
+    o[2] = hi;
+    o[3] = x;
+  }
+  // equal: the lower id, south
+  else if ((q & 3) == 2) {
+    o[0] = hi;
+    o[1] = x + 1;
+    o[2] = hi;
+    o[3] = x;
+  }
+  // equal, negative: the lower id, north
+  else {
+    o[0] = 0xC0000000;
+    o[1] = x;
+    o[2] = 0xC0000000;
+    o[3] = x + 1;
+  }
+  if (p == mp[0]) { o[0] = 0x7FC00000; o[2] = 0x7FC00000; }
+  due[k] = took + DELAY; pos[k] = p;
+  made += 1;
+  if (@as(u32, made - gone) > seen[1]) { seen[1] = @as(u32, made - gone); }
+  @activate(@get_local_task_id(11));
+}
+
+fn ready(d: u32) bool { return now() - d < 0x80000000; }
+fn send(p: [*]u32, q: [*]u32, k: u32) void {         // a kind word, then the two columns' [logit, token]
+  busy = true;
+  last_kind = k;
+  kind[0] = k;
+  if (M) {
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(4) }),
+        @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> kind[i] }));
+  }
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 2, .output_queue = @get_output_queue(2) }),
+      @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = 2 }));
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 2, .output_queue = @get_output_queue(3) }),
+      @get_dsd(mem1d_dsd, .{ .base_address = q, .extent = 2 }),
+      .{ .async = true, .ut_id = @get_ut_id(3), .activate = @get_local_task_id(9) });
+}
+
+task wait() void {
+  var again = false;
+  if (taken) {
+    if (now() - took >= STAGE) {
+      taken = false;
+      arm();
+    } else {
+      again = true;
+    }
+  }
+  if (!busy and (made != gone or amade != agone)) {
+    const k = gone & (Q - 1); const a = agone & (Q - 1);
+    const r = made != gone and ready(due[k]);
+    const m = amade != agone and ready(adue[a]);
+    if (r and (!m or due[k] - adue[a] >= 0x80000000 or due[k] == adue[a])) {  // the one that was ready first
+      // M keeps the streams of layer 39 as they pass
+      const q = @as(u16, pos[k]) & 7;
+      hm[q] = st[@as(u16, pos[k]) & (V - 1)];
+      hmpos[q] = pos[k];
+      send(@ptrcast([*]u32, &out[4 * k]), @ptrcast([*]u32, &out[4 * k + 2]), 0);
+    } else if (m) {
+      send(@ptrcast([*]u32, &aout[2 * a]), &zero, 1);
+    } else { again = true; }
+  }
+  if (again) { @activate(@get_local_task_id(11)); }
+}
+
+task sent() void {
+  busy = false;
+  if (last_kind == 0) {
+    gone += 1;
+  } else {
+    agone += 1;
+  }
+  @activate(@get_local_task_id(11));
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) {
+    armed = true;
+    tsc.enable_tsc();
+    arm();
+  }
+  newest = 0;
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(got, @get_local_task_id(8));
+  @bind_local_task(sent, @get_local_task_id(9));
+  @bind_local_task(wait, @get_local_task_id(11));
+  @initialize_queue(@get_input_queue(2), .{ .color = @get_color(c_id) });
+  @initialize_queue(@get_output_queue(2), .{ .color = @get_color(c_n) });
+  @initialize_queue(@get_output_queue(3), .{ .color = @get_color(c_s) });
+  if (M) { @initialize_queue(@get_output_queue(4), .{ .color = @get_color(c_k) }); }
+  @export_symbol(T_ptr, "t");
+  @export_symbol(mp_ptr, "mp");
+  @export_symbol(seen_ptr, "seen");
+  @export_symbol(wrong_ptr, "wrong");
+  @export_symbol(mlog_ptr, "mlog");
+  @export_symbol(mdelay_ptr, "mdelay");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

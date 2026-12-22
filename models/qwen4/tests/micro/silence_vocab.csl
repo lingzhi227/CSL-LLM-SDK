@@ -1,0 +1,7 @@
+// test only (tests/micro/run_silence_vocab.py): a PE that holds an array and counts launches. Nothing else: the program
+// is not the question.
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+var a = @zeros([10]u32); var a_ptr: [*]u32 = &a;
+fn f_run() void { a[0] += 1; sys_mod.unblock_cmd_stream(); }
+comptime { @export_symbol(a_ptr, "a"); @export_symbol(f_run); }

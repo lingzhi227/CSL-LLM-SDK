@@ -1,0 +1,69 @@
+// lane_in.csl: receiver of the lanes in the first column of the drafter's strips (docs/drafter.md section 4). A module, no program.
+//
+// Packets of 16 words (32 f16), one per token the driver feeds, in that order. Kinds: 0 the lane of the region beside the strip (its hidden vector); in strip 1 also what the bus brings from region 0:
+// 1 the token's embedding, 2 the hidden vector. The newest RING packets of each kind are kept; packet number n of kind k stands at at(k, n) as soon as has(k, n).
+// The bus is a chain down the column: this PE takes the first packet that comes, its own, and passes on the packets for the rows behind it.
+param RING: u16;                     // a power of two
+param lane;                          // .c .iq .ut .t
+param bus;                           // .on .c_in .c_out .y0 (layout row of the first PE) .gap (its distance to the row that has none) .rows; .iq .oq .ut .t
+param notify: fn () void;            // called when a packet has come
+
+const layout_mod = @import_module("<layout>");
+const PW: u16 = 16;
+const KINDS: u16 = if (bus.on) 3 else 1;
+var ring: [KINDS * RING * PW]u32 = @zeros([KINDS * RING * PW]u32);
+var got: [3]u16 = @zeros([3]u16);    // packets so far (the count wraps)
+
+fn at(k: u16, n: u16) [*]u32 { return @ptrcast([*]u32, &ring[(k * RING + (n & (RING - 1))) * PW]); }
+fn has(k: u16, n: u16) bool { return @as(i16, got[k] - n) > 0; }
+
+const t_lane = @get_local_task_id(lane.t);
+fn arm_lane() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = at(0, got[0]), .extent = PW }), @get_dsd(fabin_dsd, .{ .extent = PW, .input_queue = @get_input_queue(lane.iq) }),
+         .{ .async = true, .ut_id = @get_ut_id(lane.ut), .activate = t_lane });
+}
+task lane_in() void { got[0] += 1; arm_lane(); notify(); }
+
+const t_bus = @get_local_task_id(if (bus.on) bus.t else lane.t);
+const iq_bus = @get_input_queue(if (bus.on) bus.iq else lane.iq);
+const ut_bus = @get_ut_id(if (bus.on) bus.ut else lane.ut);
+const oq_bus = @get_output_queue(if (bus.on) bus.oq else 2);
+var kind: u16 = 1;                   // of the packet that comes next
+var passing: bool = false;
+var behind: u16 = 0;
+fn arm_bus() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = at(kind, got[kind]), .extent = PW }), @get_dsd(fabin_dsd, .{ .extent = PW, .input_queue = iq_bus }),
+         .{ .async = true, .ut_id = ut_bus, .activate = t_bus });
+}
+task bus_in() void {
+  if (!passing) {
+    got[kind] += 1;
+    if (behind > 0) {
+      passing = true;
+      @mov32(@set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = oq_bus }), PW * behind),
+             @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = iq_bus }), PW * behind),
+             .{ .async = true, .ut_id = ut_bus, .activate = t_bus });
+    } else { next_bus(); }
+    notify();
+  } else { next_bus(); }
+}
+fn next_bus() void { passing = false; kind = 3 - kind; arm_bus(); }
+
+fn start() void {                    // once, at load
+  if (bus.on) {
+    const y = layout_mod.get_y_coord();
+    const d = if (y > bus.y0) y - bus.y0 else bus.y0 - y;
+    behind = bus.rows - 1 - (if (d > bus.gap) d - 1 else d);
+    arm_bus();
+  }
+  arm_lane();
+}
+comptime {
+  @bind_local_task(lane_in, t_lane);
+  @initialize_queue(@get_input_queue(lane.iq), .{ .color = @get_color(lane.c) });
+  if (bus.on) {
+    @bind_local_task(bus_in, t_bus);
+    @initialize_queue(@get_input_queue(bus.iq), .{ .color = @get_color(bus.c_in) });
+    @initialize_queue(@get_output_queue(bus.oq), .{ .color = @get_color(bus.c_out) });
+  }
+}

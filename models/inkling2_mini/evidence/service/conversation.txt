@@ -1,0 +1,19 @@
+    o.append("")
+sys.stdout.write("\n".join(o) + "\n")
+
+The chat service on one CS-3, with the program of run model-hw-002 (2026-12-04): three requests of one conversation over the OpenAI-compatible API,
+thinking effort low, guesses on. Decoded from requests.jsonl; speeds as the server logged them (the wafer's clock).
+
+=== request 1: 25 prompt tokens, 0 of them on the wafer already; 174 generated at 1,056 tokens/s; 54 of 112 guesses right
+--- fed: <|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>In two sentences: why is the sky blue?<|end_message|>
+--- reply: <|message_model|><|content_thinking|>The user asks: In two sentences: why is the sky blue? Need answer concise, two sentences. Need ensure accuracy: sunlight contains all wavelengths; air molecules scatter shorter blue wavelengths more strongly (Rayleigh scattering), so blue light reaches our eyes from all directions. Two sentences exactly. No extra. Need final only. Ensure exactly two sentences. Sentence 1: Sunlight contains many wavelengths, and air molecules scatter shorter blue wavelengths much more strongly than longer red ones. Sentence 2: That scattered blue light reaches our eyes from every direction, making the sky appear blue. Good.<|end_message|><|message_model|><|content_text|>Sunlight contains many wavelengths, and air molecules scatter shorter blue wavelengths much more strongly than longer red ones. That scattered blue light reaches our eyes from every direction, making the sky appear blue.<|end_message|><|content_model_end_sampling|>
+
+=== request 2: 83 prompt tokens, 24 of them on the wafer already; 85 generated at 887 tokens/s; 14 of 57 guesses right
+--- fed: <|end_message|><|message_model|><|content_text|>Sunlight contains many wavelengths, and air molecules scatter shorter blue wavelengths much more strongly than longer red ones. That scattered blue light reaches our eyes from every direction, making the sky appear blue.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And why are sunsets red? One sentence.<|end_message|>
+--- reply: <|message_model|><|content_thinking|>The user asks one sentence why sunsets red. Need answer concise. Need ensure final one sentence. Reason: at sunset sunlight travels through more atmosphere, scattering blue away, leaving red/orange wavelengths. One sentence.<|end_message|><|message_model|><|content_text|>At sunset, sunlight passes through more atmosphere, scattering away the blue light and leaving the longer red and orange wavelengths to reach our eyes.<|end_message|><|content_model_end_sampling|>
+
+=== request 3: 137 prompt tokens, 82 of them on the wafer already; 223 generated at 933 tokens/s; 47 of 132 guesses right
+--- fed: <|end_message|><|message_model|><|content_text|>At sunset, sunlight passes through more atmosphere, scattering away the blue light and leaving the longer red and orange wavelengths to reach our eyes.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>用中文把你刚才的两个回答各概括成一句话。<|end_message|>
+--- reply: <|message_model|><|content_thinking|>The user asks in Chinese: "用中文把你刚才的两个回答各概括成一句话。" Means summarize each of my two previous answers into one sentence in Chinese. Need answer in Chinese, two sentences likely. Need ensure accuracy. Previous answers: sky blue because sunlight has many wavelengths; air molecules scatter shorter blue wavelengths more strongly than longer red ones; scattered blue reaches eyes from all directions. Sunset red because sunlight passes through more atmosphere, scattering away blue, leaving longer red/orange wavelengths. Need summarize each into one sentence. Could provide two bullet lines. No need mention hidden thinking. Ensure concise. Final in Chinese.<|end_message|><|message_model|><|content_text|>天空呈蓝色，是因为空气分子对短波长的蓝光散射更强，蓝光从各个方向进入眼睛。  
+日落时阳光穿过更厚的大气层，蓝光被散射掉，剩下的长波长红橙光进入眼睛，所以天空呈红色。<|end_message|><|content_model_end_sampling|>
+

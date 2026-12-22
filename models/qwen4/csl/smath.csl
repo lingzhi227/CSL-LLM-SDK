@@ -1,0 +1,73 @@
+// smath.csl: scalar f32 functions without library calls, every operation rounded to nearest even; ref/region_engine.py
+// has the twins (same constants, same order).
+const L2E: f32 = 1.4426950408889634;                 // log2 e
+const E1: f32 = 0.6931470036506653;
+const E2: f32 = 0.24022242426872253;
+const E3: f32 = 0.05550733581185341;
+const E4: f32 = 0.009671512991189957;
+const E5: f32 = 0.0013264723820611835;
+const G1: f32 = 0.9999998211860657;
+const G2: f32 = -0.4999740421772003;
+const G3: f32 = 0.3327547609806061;
+const G4: f32 = -0.24495449662208557;
+const G5: f32 = 0.17745204269886017;
+const G6: f32 = -0.10768117010593414;
+const G7: f32 = 0.044089239090681076;
+const G8: f32 = -0.00853909645229578;
+const MAGIC: f32 = 12582912.0;  // 1.5 2^23: adding it rounds to an integer, which then sits in the low mantissa bits
+
+noinline fn exp2(y0: f32) f32 {                      // 2^y for y <= 127; y < -126 counts as -126.  1.9e-7 relative
+  const y = if (y0 < -126.0) -126.0 else y0;
+  const m = y + MAGIC;
+  const f = y - (m - MAGIC);
+  var p = f * E5;
+  p = p + E4; p = p * f;
+  p = p + E3; p = p * f;
+  p = p + E2; p = p * f;
+  p = p + E1; p = p * f;
+  p = p + 1.0;
+  return @bitcast(f32, @bitcast(u32, p) + (@bitcast(u32, m) << 23));
+}
+
+// 1 / x, 2^-100 < x < 2^120;  1.2e-7 relative (a division is a library call of about 250 cycles)
+noinline fn inverse(x: f32) f32 {
+  var y = @bitcast(f32, @as(u32, 0x7EF311C7) - @bitcast(u32, x));
+  for (@range(u16, 4)) |_| {
+    const a = x * y;
+    const b = 2.0 - a;
+    y = y * b;
+  }
+  return y;
+}
+
+noinline fn rsqrt(x: f32) f32 {                      // 1 / sqrt(x)
+  var y = @bitcast(f32, @as(u32, 0x5F3759DF) - (@bitcast(u32, x) >> 1));
+  const half = x * 0.5;
+  for (@range(u16, 4)) |_| {
+    const yy = y * y;
+    const hyy = half * yy;
+    const c = 1.5 - hyy;
+    y = y * c;
+  }
+  return y;
+}
+
+fn abs(x: f32) f32 { return @bitcast(f32, @bitcast(u32, x) & 0x7FFFFFFF); }
+noinline fn sigmoid(x: f32) f32 {
+  const p = exp2(abs(x) * -L2E);
+  const r = inverse(p + 1.0);
+  return if (x > 0.0) r else p * r;
+}
+
+noinline fn softplus(x: f32) f32 {                   // ln(1 + e^x) = max(x, 0) + ln(1 + e^-|x|)
+  const u = exp2(abs(x) * -L2E);
+  var p = u * G8;
+  p = p + G7; p = p * u;
+  p = p + G6; p = p * u;
+  p = p + G5; p = p * u;
+  p = p + G4; p = p * u;
+  p = p + G3; p = p * u;
+  p = p + G2; p = p * u;
+  p = p + G1; p = p * u;
+  return if (x > 0.0) x + p else p;
+}

@@ -1,0 +1,49 @@
+// merge.csl: gathers the last region's hidden vector for the vocabulary head. Stream PEs 4 c .. 4 c + 3 send 16 f16 each, along their rows, to four of these PEs, one above the other (docs/design.md section 8).
+// PE k of the four (K) takes its own 8 words, then the 8 (3 - K) of the PEs behind it, and sends them on toward PE 0, which sends the 32 words along its row to column c's root of the head's packets.
+param memcpy_params;
+param K: u16;
+param c;                             // .own .chain .out
+param res;                           // .iq_own .iq_chain .oq .ut_own .ut_chain .ut_out .t_own .t_chain .t_out
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const N: u16 = 8 * (4 - K);          // words out
+const MORE: bool = K < 3;
+
+var p = @zeros([N]u32);
+var parts: u16 = 0;
+fn arm() void {
+  parts = if (MORE) 2 else 1;
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> p[i] }), @get_dsd(fabin_dsd, .{ .extent = 8, .input_queue = @get_input_queue(res.iq_own) }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_own), .activate = t_own });
+  if (MORE) {
+    @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{if (MORE) N - 8 else 1} -> p[if (MORE) i + 8 else 0] }), @get_dsd(fabin_dsd, .{ .extent = if (MORE) N - 8 else 1, .input_queue = @get_input_queue(res.iq_chain) }),
+           .{ .async = true, .ut_id = @get_ut_id(res.ut_chain), .activate = t_chain });
+  }
+}
+const t_own = @get_local_task_id(res.t_own);
+const t_chain = @get_local_task_id(res.t_chain);
+const t_out = @get_local_task_id(res.t_out);
+fn part() void {
+  parts -= 1;
+  if (parts > 0) { return; }
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = N, .output_queue = @get_output_queue(res.oq) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> p[i] }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_out), .activate = t_out });
+}
+task own_in() void { part(); }
+task chain_in() void { part(); }
+task out() void { arm(); }
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) { armed = true; arm(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(own_in, t_own);
+  @bind_local_task(out, t_out);
+  @initialize_queue(@get_input_queue(res.iq_own), .{ .color = @get_color(c.own) });
+  @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(c.out) });
+  if (MORE) { @bind_local_task(chain_in, t_chain); @initialize_queue(@get_input_queue(res.iq_chain), .{ .color = @get_color(c.chain) }); }
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

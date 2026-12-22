@@ -1,0 +1,16 @@
+chat (guesses 0, guesses 24): prompt 112, 256 tokens: 256 equal, 0 near ties, 0 FAILURES; largest logit, wafer - golden: mean +0.0016, mean size 0.0181, largest 0.1364 at token 245
+chat: runs with guesses 0 and 24: IDENTICAL, 256 tokens
+chinese (guesses 0, guesses 24): prompt 104, 256 tokens: 254 equal, 2 near ties, 0 FAILURES; largest logit, wafer - golden: mean +0.0027, mean size 0.0225, largest 0.2496 at token 240
+    near tie token   96 (position 200): wafer 9998, golden 13678; the wafer's is golden's number 2, 0.012 logits behind
+    near tie token  170 (position 274): wafer 61231, golden 220; the wafer's is golden's number 2, 0.008 logits behind
+chinese: runs with guesses 0 and 24: IDENTICAL, 256 tokens
+code (guesses 0, guesses 24): prompt 129, 256 tokens: 256 equal, 0 near ties, 0 FAILURES; largest logit, wafer - golden: mean +0.0039, mean size 0.0208, largest 0.3246 at token 96
+code: runs with guesses 0 and 24: IDENTICAL, 256 tokens
+json (guesses 0, guesses 24): prompt 305, 256 tokens: 256 equal, 0 near ties, 0 FAILURES; largest logit, wafer - golden: mean +0.0073, mean size 0.0349, largest 1.4281 at token 126
+json: runs with guesses 0 and 24: IDENTICAL, 256 tokens
+math (guesses 0, guesses 24): prompt 136, 256 tokens: 256 equal, 0 near ties, 0 FAILURES; largest logit, wafer - golden: mean +0.0091, mean size 0.0286, largest 2.4050 at token 97
+math: runs with guesses 0 and 24: IDENTICAL, 256 tokens
+tool (guesses 0, guesses 24): prompt 744, 256 tokens: 256 equal, 0 near ties, 0 FAILURES; largest logit, wafer - golden: mean -0.0030, mean size 0.0170, largest 0.1420 at token 206
+tool: runs with guesses 0 and 24: IDENTICAL, 256 tokens
+TOTAL: 1536 tokens judged: 1534 equal, 2 near ties (second choice, at most 0.5 behind), 0 FAILURES; largest logit, wafer - golden: mean size 0.0237, largest 2.4050
+GATE PASSED

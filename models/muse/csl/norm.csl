@@ -1,0 +1,171 @@
+// norm.csl: the PE where the stream column meets the mid row (docs/design.md section 6). One per region.
+//
+// Root of the stream column's reduce of one number, twice per block:
+//   the sum S of h^2 at the block's start:  r_pre = 1 / sqrt(S / D + 1e-5), the factor of the block's input, to the mid row, with the position's tag
+//   the sum S of o^2 at its end:            r_post = 1 / sqrt(S K0[b] / D + 1e-8)  to the stream column            (o in the model's units up to the power of two K0 of the block)
+// Head (HEAD, last region; csl/mid.csl): the largest logit M of the mid row comes by a max reduce and goes back as a record [M, tag]; the second max reduce brings 2^24 - id.
+//   [id, M, tag] go out on a color of their own (rs), one result per position, in order.
+// The tag (u32: bits 17..0 position, 23..18 positions to go back, 24 no result needed, docs/design.md section 8) comes from the stream PE above this one at the start of every pass.
+//
+// Host symbols: c32 (f32): K0 per block; dbg (f32): of the last block [r_post, r_pre, sum of o^2, sum of h^2]; stats.
+param memcpy_params;
+param NB: u16;
+param LOOP: bool;
+param D: u16;                        // hidden size
+param n_rd; param n_rd_res;          // root of the column reduce
+param r_mc; param r_mc_res;          // root of r_post on the stream column
+param q_mc; param q_mc_res;          // root of [r_pre, tag] on the mid row
+param tg; param tg_res;              // the tag: .c; .iq .ut .t
+param HEAD: bool;
+param x_rd; param x_rd_res;          // HEAD: root of the max reduce on the mid row (framework/csl/lib/reduce_op.csl)
+param rs; param rs_res;              // HEAD: the result: .c; .oq .ut
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const nrd = @import_module("lib/reduce_stream.csl", .{ .cfg = n_rd, .res = n_rd_res });
+const rmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = r_mc, .res = r_mc_res });
+const qmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = q_mc, .res = q_mc_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+
+const xrd = @import_module(if (HEAD) "../../../framework/csl/lib/reduce_op.csl" else "none.csl", .{ .cfg = x_rd, .res = x_rd_res });
+
+const M1: f32 = 1.0 / @as(f32, D);
+const EPS_PRE: f32 = 1.0e-5;
+const EPS_POST: f32 = 1.0e-8;
+const STAMPS: bool = !LOOP;
+
+var c32: [NB]f32 align(8) = @zeros([NB]f32);
+var dbg = @zeros([4]f32);
+var stats = @zeros([2]u32);                          // last block: 0 sums in, 1 records out
+var c32_ptr: [*]f32 = &c32; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
+
+var part: [2]f32 align(8) = @zeros([2]f32);
+var r1 = @zeros([1]f32);                             // what is being sent: r_post
+var r2: [2]f32 align(8) = @zeros([2]f32);            // and [r_pre, tag]
+var tag = @zeros([1]u32);
+var have_tag: bool = false;
+var b: u16 = 0;                                      // block whose sums come next; NB is the end of the pass
+var at_start: bool = true;                           // the next sum is that at the block's start
+// what goes out: under way; ready
+var r_busy: bool = false;
+var q_ready: bool = false; var q_busy: bool = false;
+var r_next: f32 = 0.0;                               // r_pre of the record that is ready for the row (r2 may still be on its way out)
+var last_out: bool = false;                          // the pass's last sums are dealt with
+
+var t_words = @zeros([2]u32);
+fn stamp(k: u16) void { if (STAMPS) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[k] = t_words[0]; } }
+
+noinline fn rsqrt(x: f32) f32 {                      // 4 Newton steps from a bit-trick start
+  var y = @bitcast(f32, @as(u32, 0x5F3759DF) - (@bitcast(u32, x) >> 1));
+  const hx = x * 0.5;
+  for (@range(u16, 4)) |_| {
+    const yy = y * y;
+    const hyy = hx * yy;
+    const c = 1.5 - hyy;
+    y = y * c;
+  }
+  return y;
+}
+
+// ---- records ----
+noinline fn pump_q() void {                          // mid row
+  if (q_busy or !q_ready or !have_tag) { return; }
+  q_busy = true; q_ready = false;
+  r2[0] = r_next;
+  r2[1] = @bitcast(f32, tag[0]);
+  qmc.send(@ptrcast([*]u32, &r2));
+}
+task r_sent() void { r_busy = false; if (b < NB) { nrd.start(&part); } end_pass(); }        // (not before: the reduce uses the same microthread)
+task q_sent() void { q_busy = false; pump_q(); end_pass(); }
+
+task sums_in() void {
+  const S = part[0];
+  stamp(0);
+  if (at_start) {
+    at_start = false;
+    r_next = rsqrt(S * M1 + EPS_PRE);
+    q_ready = true; pump_q();
+    nrd.start(&part);
+    dbg[1] = r_next; dbg[3] = S;
+    return;
+  }
+  r1[0] = rsqrt(S * c32[b] * M1 + EPS_POST);
+  r_busy = true;
+  rmc.send(@ptrcast([*]u32, &r1));                    // to the stream column
+  dbg[0] = r1[0]; dbg[2] = S;
+  stamp(1);
+  at_start = true;
+  b += 1;
+  if (b < NB) { return; }
+  if (HEAD) { x_first = true; mx[0] = -3.0e38; xrd.start(&mx, true); }
+  else { last_out = true; end_pass(); }
+}
+
+// ---- head ----
+var x_first: bool = true;
+var mx = @zeros([1]f32);
+var result = @zeros([3]u32);
+var result_ptr: [*]u32 = &result;
+task x_reduced() void {
+  if (HEAD) {
+    if (x_first) {                                   // M
+      x_first = false;
+      r_next = mx[0];
+      result[1] = @bitcast(u32, mx[0]);
+      q_ready = true; pump_q();
+      mx[0] = 0.0;
+      xrd.start(&mx, true);
+      return;
+    }
+    result[0] = @as(u32, 16777216.0 - mx[0]);
+    result[2] = tag[0];
+    if (rs.on) {
+      @mov32(@get_dsd(fabout_dsd, .{ .extent = 3, .output_queue = @get_output_queue(if (HEAD) rs_res.oq else 2) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3} -> result[i] }),
+             .{ .async = true, .ut_id = @get_ut_id(if (HEAD) rs_res.ut else 2) });
+    }
+    last_out = true; end_pass();
+  }
+}
+
+// ---- the tag ----
+const t_tag = @get_local_task_id(tg_res.t);
+fn arm_tag() void {
+  have_tag = false;
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> tag[i] }), @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(tg_res.iq) }),
+         .{ .async = true, .ut_id = @get_ut_id(tg_res.ut), .activate = t_tag });
+}
+task tag_in() void { have_tag = true; pump_q(); }
+
+fn end_pass() void {                                 // the last block's record is gone, nothing of this pass is left
+  if (!last_out or r_busy or q_busy or q_ready) { return; }
+  last_out = false;
+  b = 0;
+  arm_tag();
+  nrd.start(&part);
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) { armed = true; arm_tag(); nrd.start(&part); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(sums_in, @get_local_task_id(n_rd_res.done));
+  @bind_local_task(r_sent, @get_local_task_id(r_mc_res.done));
+  @bind_local_task(q_sent, @get_local_task_id(q_mc_res.done));
+  @bind_local_task(tag_in, t_tag);
+  @initialize_queue(@get_input_queue(tg_res.iq), .{ .color = @get_color(tg.c) });
+  if (HEAD) {
+    @bind_local_task(x_reduced, @get_local_task_id(x_rd_res.done));
+    if (rs.on) { @initialize_queue(@get_output_queue(rs_res.oq), .{ .color = @get_color(rs.c) }); }
+    @export_symbol(result_ptr, "result");
+  }
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

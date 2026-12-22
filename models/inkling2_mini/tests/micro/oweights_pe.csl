@@ -1,0 +1,31 @@
+// csl/oweights.csl on one PE
+param memcpy_params; param CM: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const SO: u16 = 576;
+var fkv: [2 + 2 * SO]f32 align(16) = @zeros([2 + 2 * SO]f32);
+const k = @import_module("../../csl/oweights.csl", .{ .CM = CM, .SO = SO, .fkv = &fkv });
+var arms = @zeros([2 * CM]f32);
+var ctl = @zeros([4]u32);                            // query head, first slot, slots, fq (f32)
+var packet = @zeros([1 + CM / 2]u32);
+var tm = @zeros([4]u32);
+var f_ptr: [*]f32 = &fkv; var a_ptr: [*]f32 = &arms; var c_ptr: [*]u32 = &ctl; var p_ptr: [*]u32 = &packet; var l_ptr: [*]f32 = &k.l; var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = &k.west, .extent = CM }), @get_dsd(mem1d_dsd, .{ .base_address = &arms, .extent = CM }));
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &k.east[2]), .extent = CM }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &arms[CM]), .extent = CM }));
+  const c = @ptrcast([*]f32, &ctl);
+  tm[0] = now();
+  k.length(@as(u16, ctl[2]));
+  tm[1] = now();
+  k.join(@as(u16, ctl[1]), c[3]);
+  tm[2] = now();
+  k.make(@as(u16, ctl[0]), &packet);
+  tm[3] = now();
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(f_ptr, "fkv"); @export_symbol(a_ptr, "arms"); @export_symbol(c_ptr, "ctl"); @export_symbol(p_ptr, "p"); @export_symbol(l_ptr, "l"); @export_symbol(tm_ptr, "tm"); @export_symbol(f_init); @export_symbol(f_run);
+}

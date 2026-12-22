@@ -1,0 +1,38 @@
+compile key bedbf014689892b34fddb2efc0f22169
+compile start 2026-12-02T20:55:25Z (cpu 4000)
+compile done 2026-12-02T20:57:25Z
+waiting for a CS-3 slot (priority 0, 4 slots) 2026-12-02T20:57:25Z
+slot 0 taken (priority 0) 2026-12-02T20:57:25Z
+run start 2026-12-02T20:57:26Z
+queued for a system: 226 s
+DONE 2026-12-02T21:05:30Z
+    0,
+    19,
+    12
+   ],
+   "p": [
+    0.3139069676399231,
+    0.23224052786827087,
+    0.23008909821510315,
+    0.22376342117786407
+   ],
+   "cycles": {
+    "pass_total": 42862,
+    "per_block": [
+     7223,
+     7135,
+     7128,
+     7126,
+     7134,
+     7117
+    ],
+    "router_ids": 767,
+    "router_p": 1134,
+    "cell_a": 1010,
+    "cell_b": 302,
+    "mid_sums_to_packet": 655
+   }
+  }
+ ],
+ "exact": true
+}

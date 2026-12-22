@@ -1,0 +1,28 @@
+// csl/fill.csl as one page after the other: a list of moves (0: next, b: back by b), the plan after each (run_fill.py)
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const fl = @import_module("../../csl/fill.csl", .{ .NSEG = 16 });
+const M: u16 = 200;
+var ops = @zeros([M + 2]u32);                        // page, first position, moves
+var out = @zeros([4 * (M + 1)]u32);
+var conf_ptr: [*]u16 = &fl.conf; var ops_ptr: [*]u32 = &ops; var out_ptr: [*]u32 = &out;
+fn note(i: u16) void {
+  fl.plan();
+  for (@range(u16, 2)) |k| {
+    const a = @as(u32, fl.n[k]) | (if (fl.on[k]) @as(u32, 0x1000) else 0) | (if (fl.more[k]) @as(u32, 0x2000) else 0);
+    out[4 * i + 2 * k] = a;
+    out[4 * i + 2 * k + 1] = @as(u32, fl.new[k] & 0xFF) | (@as(u32, fl.hide[k] & 0xFF) * 256);
+  }
+}
+fn f_run() void {
+  fl.page(ops[0]);
+  fl.set(ops[1]);
+  note(0);
+  for (@range(u16, M)) |i| {
+    const b = @as(u16, ops[2 + i]);
+    if (b == 0) { fl.next(); } else { fl.back(b); }
+    note(i + 1);
+  }
+  sys_mod.unblock_cmd_stream();
+}
+comptime { @export_symbol(conf_ptr, "conf"); @export_symbol(ops_ptr, "ops"); @export_symbol(out_ptr, "out"); @export_symbol(f_run); }

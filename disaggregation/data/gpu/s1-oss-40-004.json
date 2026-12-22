@@ -1,0 +1,53 @@
+{
+ "what": "a GPU server for several long conversations, vLLM stepped by hand",
+ "vllm": "0.19.0",
+ "torch": "2.10.0+cu129",
+ "host": "node-1",
+ "job": "62603930",
+ "gpu": "NVIDIA A100-SXM4-40GB",
+ "gpus": 1,
+ "memory_bytes": 42404806656,
+ "model": "gpt-oss-20b",
+ "start_s": 54.8,
+ "prefix_cache": true,
+ "max_batched_tokens": 4096,
+ "write": [],
+ "read": [
+  {
+   "old": 114000,
+   "new": 256,
+   "from_empty_s": 38.3675,
+   "old_alone_s": 38.2167,
+   "difference_s": 0.1508,
+   "with_prefix_cache_s": 0.2379,
+   "cached": 114000
+  },
+  {
+   "old": 114000,
+   "new": 1024,
+   "from_empty_s": 38.8741,
+   "old_alone_s": 38.2101,
+   "difference_s": 0.664,
+   "with_prefix_cache_s": 0.7028,
+   "cached": 114000
+  },
+  {
+   "old": 114000,
+   "new": 4096,
+   "from_empty_s": 40.8104,
+   "old_alone_s": 38.2115,
+   "difference_s": 2.5989,
+   "with_prefix_cache_s": 2.6437,
+   "cached": 114000
+  },
+  {
+   "old": 114000,
+   "new": 16384,
+   "from_empty_s": 49.1438,
+   "old_alone_s": 38.21,
+   "difference_s": 10.9338,
+   "with_prefix_cache_s": 10.9712,
+   "cached": 114000
+  }
+ ]
+}

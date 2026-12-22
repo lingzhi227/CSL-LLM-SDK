@@ -1,0 +1,4 @@
+// none.csl: stands in for a collective that a kind of region does not have (no code, no queues); nothing of it is
+// called.
+param cfg;
+param res;

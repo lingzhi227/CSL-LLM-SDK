@@ -1,0 +1,304 @@
+// mid.csl: mid PE, owner of 32 channels of the MLP and, by its column's role, of 8 dims of a query head or 16 of a K or V slice (docs/design.md sections 5 and 6).
+//
+// MLP block
+//   64 sums from the column [gate 32 | up 32], the block's record from the norm PE [r_pre, tag];  g = sums_gate r Kg, u = sums_up r Ku;  activation f16(g sigma(g) u): 32 f16 down and up the
+//   column, then their mean in a word of its own
+// Attention block: 16 sums from the column, by the column's role
+//   ROLE 1, query: [q 8 | gate 8].  [r, tag, q 8] down the link to the band PE; 8 f16 of the attention output o come back;  packet f16(o sigma(gate r Kg)): 8 f16, then the mean
+//   ROLE 2, k or v: [r, tag, 16 sums] down the link; the packet is 8 zeros.    ROLE 0: the packet is 8 zeros.
+//   LINK false (tests without a pool): nothing goes down, the output is zero
+//
+// Head block (HEAD > 0: tokens of this column; last region): the column reduces deliver the logits of the column's tokens, 32 at a time. The PE folds them to their maximum, keeping the levels; the
+//   maxima are reduced along the mid row to the norm PE, which sends the largest, M, back as a record [M, tag]; a PE that holds it answers 2^24 - id, the others 0, again reduced by maximum: the
+//   lowest id wins a tie. The fold: n values, h = n / 2, r = n - h, a[0:h] = max(a[0:h], a[r:n]), n = r; the index comes from walking the kept levels back, the lower half first.
+//
+// The mean of a packet: its f32 sum by halving, divided by 16 whatever the packet's length, as f16 (csl/qtile.csl).
+// Arithmetic of both gates (as in the DeepSeek engine): v = g 2^11 in fixed point, q = round(v) as int16 (saturates at |g| = 16, the table's end);
+//   sigma(g) 2^15 = t0[bin] + (q & 63) t1[bin], bin = (q >> 6) + 512: 1,024 bins of 64 steps, both entries f16 in one word (low half t0). Then in f32:
+//   MLP        a = f16(((sums_up fu) v) s), fu = r Ku 2^-26, s = sigma 2^15            attention    f16((o s) 2^-15)
+//
+// Host symbols: tab (u32): the table; k32 (f32): per layer [Kg_mlp 2^11, Ku 2^-26, Kg_attention 2^11]; dbg (f32): of the last pass's first layer [MLP sums 64 | packet 32 | attention sums 16]; stats.
+param memcpy_params;
+param NL: u16;                       // layers; blocks alternate, attention first
+param ROLE: u16;
+param LINK: bool;
+param LOOP: bool;
+param a_rd; param a_rd_res;          // root of the column reduce
+param b_mc; param b_mc_res;          // root of the column multicast
+param q_mc; param q_mc_res;          // [r_pre, tag] on the mid row
+param HEAD: u16;                     // 0: no vocabulary head
+param x_rd; param x_rd_res;          // HEAD: max reduce along the mid row (framework/csl/lib/reduce_op.csl)
+param lk; param lk_res;              // link to the band PE: .down .up; .oq .iq .ut_down .ut_up .t_up
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const ard = @import_module("lib/reduce_stream.csl", .{ .cfg = a_rd, .res = a_rd_res });
+const bmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = b_mc, .res = b_mc_res });
+const qmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = q_mc, .res = q_mc_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const xrd = @import_module(if (HEAD > 0) "../../../framework/csl/lib/reduce_op.csl" else "none.csl", .{ .cfg = x_rd, .res = x_rd_res });
+
+const N: u16 = 32;
+const KL: u16 = 3;
+const DOWN: bool = LINK and ROLE > 0;
+const UP: bool = LINK and ROLE == 1;
+const STAMPS: bool = !LOOP;
+
+var tab: [1024]u32 align(16) = @zeros([1024]u32);
+var k32: [NL * KL]f32 align(8) = @zeros([NL * KL]f32);
+var dbg = @zeros([if (STAMPS) 112 else 1]f32);
+var stats = @zeros([if (STAMPS) 8 else 1]u32);       // last MLP block: 0 sums in, 1 packet out; last attention block: 2 sums in, 3 to the band, 4 from the band, 5 packet out
+var tab_ptr: [*]u32 = &tab; var k32_ptr: [*]f32 = &k32; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
+
+// Vectors that meet in one operation start 4 words apart (mod 8) where it is free to choose: no bank conflict.
+var sums: [2 * N]f32 align(16) = @zeros([2 * N]f32);
+var vg: [N]f32 align(16) = @zeros([N]f32);
+var tt: [N + 2]f32 align(16) = @zeros([N + 2]f32);                                // from index 2 on
+var s32: [N]f32 align(16) = @zeros([N]f32);
+var q: [N]i16 align(16) = @zeros([N]i16);
+var ix: [N]u16 align(16) = @zeros([N]u16);                                        // addresses of the table's words
+var fr: [N]i16 align(16) = @zeros([N]i16);
+var t01: [2 * N]f16 align(16) = @zeros([2 * N]f16);                               // gathered table words
+var y16: [N + 4]f16 align(16) = @zeros([N + 4]f16);                               // from index 4 on
+var packet: [N + 2]f16 align(16) = @zeros([N + 2]f16);                            // and the mean behind it
+var o16: [8]f16 align(8) = @zeros([8]f16);                                        // from the band
+var rec: [2]u32 align(4) = @zeros([2]u32);
+var dn: [18]f32 align(8) = @zeros([18]f32);                                       // [r, tag, sums]
+
+var b: u16 = 0;
+var l: u16 = 0;
+var att: bool = true;
+var have_rec: bool = false;
+var have_sums: bool = false;
+var have_o: bool = false;
+var part: u16 = 0;                                   // packets of the column: 1 the values are under way, 2 the mean
+
+var t_words = @zeros([2]u32);
+fn stamp(comptime k: u16) void { if (STAMPS) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[k] = t_words[0]; } }
+fn f32_n(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+
+// ---- head: argmax over this column's logits, then over the mid row ----
+const HN: u16 = if (HEAD > 0) HEAD else 1;
+const LEVELS: u16 = if (HEAD > 0) 2 * HEAD + 16 else 1;
+var logit: [HN + (HN & 1)]f32 align(16) = @zeros([HN + (HN & 1)]f32);
+var lev: [LEVELS]f32 = @zeros([LEVELS]f32);          // the fold's levels after the logits themselves
+var lev_at = @zeros([12]u16);                        // where each level starts in lev, and its length
+var lev_n = @zeros([12]u16);
+var n_lev: u16 = 0;
+var best = @zeros([1]f32);
+var best_io = @zeros([1]f32);                        // a leader's reduce adds its segment into this copy
+var code = @zeros([1]f32);
+var ctl = @zeros([2]u32);                            // [first token, valid tokens] of this column
+var ctl_ptr: [*]u32 = &ctl;
+var x_first: bool = true;                            // the max reduce under way is the values'
+var got: u16 = 0;                                    // logits so far
+fn is_head() bool { return HEAD > 0 and b == 2 * NL; }
+fn next_logits() void { ard.start_n(@ptrcast([*]f32, &logit[got]), if (HN - got < 32) HN - got else 32); }
+fn argmax() void {
+  const valid = @as(u16, ctl[1]);
+  if (valid < HN) { @fmovs(f32_n(@ptrcast([*]f32, &logit[valid]), HN - valid), -3.0e38); }       // beyond the vocabulary (last column)
+  var src: [*]f32 = &logit;
+  var n: u16 = HN;
+  var at: u16 = 0;
+  n_lev = 0;
+  while (n > 1) {
+    const h = n / 2;
+    const r2 = n - h;
+    const dst = @ptrcast([*]f32, &lev[at]);
+    @fmaxs(f32_n(dst, h), f32_n(src, h), f32_n(@ptrcast([*]f32, &src[r2]), h));
+    if (r2 > h) { dst[h] = src[h]; }
+    lev_at[n_lev] = at;
+    lev_n[n_lev] = r2;
+    n_lev += 1;
+    at += r2;
+    src = dst;
+    n = r2;
+  }
+  best[0] = src[0];
+}
+fn index_of_best() u16 {                             // the first index, walking the levels back
+  var i: u16 = 0;
+  var k = n_lev;
+  while (k > 0) : (k -= 1) {
+    const above: [*]f32 = if (k >= 2) @ptrcast([*]f32, &lev[lev_at[k - 2]]) else &logit;
+    const n = if (k >= 2) lev_n[k - 2] else HN;
+    const r2 = lev_n[k - 1];
+    if (i < n / 2 and above[i] != best[0]) { i += r2; }
+  }
+  return i;
+}
+task x_reduced() void {
+  if (HEAD > 0) {
+    if (x_first) { x_first = false; return; }        // the record with M comes next
+    finish();
+  }
+}
+
+fn start_block() void {
+  if (is_head()) { x_first = true; got = 0; qmc.arm(&rec); next_logits(); return; }
+  att = (b & 1) == 0;
+  have_rec = false; have_sums = false; have_o = !UP;
+  qmc.arm(&rec);
+  ard.start_n(&sums, if (att) 16 else 2 * N);
+  if (att) { receive_up(); }
+}
+task sums_in() void {
+  if (is_head()) {
+    got += 32;
+    if (got < HN) { next_logits(); return; }
+    argmax(); best_io[0] = best[0];
+    if (HEAD > 0) { xrd.start(&best_io, true); }
+    return;
+  }
+  if (att) { stamp(2); } else { stamp(0); }
+  have_sums = true; go();
+}
+task record_in() void {
+  if (is_head()) {
+    code[0] = 0.0;
+    if (@bitcast(f32, rec[0]) == best[0]) { code[0] = 16777216.0 - @as(f32, ctl[0] + @as(u32, index_of_best())); }
+    if (HEAD > 0) { xrd.start(&code, true); }
+    return;
+  }
+  have_rec = true; go();
+}
+fn go() void {
+  if (!have_rec or !have_sums) { return; }
+  if (!att) { mlp(); return; }
+  if (STAMPS and l == 0) { @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> dbg[96 + i] }), f32_n(&sums, 16)); }
+  to_band();
+  if (have_o) { output(); }
+}
+
+// ---- sigma(v 2^-11) 2^15 of n values v -> s32 ----
+const m_dst = @get_dsr(dsr_dest, 6); const m_y = @get_dsr(dsr_src0, 6); const m_t1 = @get_dsr(dsr_src1, 6); const m_t0 = @get_dsr(dsr_src1, 7);
+var tab_at: [*]u32 = &tab;                           // pointers hold byte addresses
+var tab_mid: u16 = 0;                                // the same as a number (f_init)
+fn gather(comptime k: u16) void {                             // four words: a load from a computed address takes 3 cycles more, so loads come in fours
+  const at = @ptrcast([*][*]u32, &ix);
+  const g = @ptrcast([*]u32, &t01);
+  const a0 = at[k]; const a1 = at[k + 1]; const a2 = at[k + 2]; const a3 = at[k + 3];
+  const v0 = a0[0]; const v1 = a1[0]; const v2 = a2[0]; const v3 = a3[0];
+  g[k] = v0; g[k + 1] = v1; g[k + 2] = v2; g[k + 3] = v3;
+}
+fn sigma(comptime n: u16) void {
+  const d_q = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> q[i] });
+  const d_ix = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> ix[i] });
+  const d_fr = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> fr[i] });
+  const d_y = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> y16[4 + i] });
+  @fs2xp16(d_q, f32_n(&vg, n));                      // saturates
+  @sar16(d_ix, d_q, @as(u16, 4));                    // 4 (q >> 6): byte offset of the table word of this bin
+  @and16(d_ix, d_ix, @as(u16, 0xFFFC));
+  @add16(d_ix, d_ix, tab_mid);
+  @and16(d_fr, d_q, @as(i16, 63));
+  @xp162fh(d_y, d_fr);
+  gather(0); gather(4);
+  if (n == 32) { gather(8); gather(12); gather(16); gather(20); gather(24); gather(28); }
+  @load_to_dsr(m_dst, d_y, .{ .save_address = false });
+  @load_to_dsr(m_y, d_y, .{ .save_address = false });
+  @load_to_dsr(m_t1, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> t01[2 * i + 1] }), .{ .save_address = false });
+  @load_to_dsr(m_t0, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> t01[2 * i] }), .{ .save_address = false });
+  @fmulh(m_dst, m_y, m_t1);
+  @faddh(m_dst, m_y, m_t0);
+  @fh2s(f32_n(&s32, n), d_y);
+}
+
+// ---- MLP ----
+fn mlp() void {
+  const r = @bitcast(f32, rec[0]);
+  const at = l * KL;
+  @fmuls(f32_n(&vg, N), f32_n(&sums, N), k32[at] * r);
+  @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> tt[2 + i] }), f32_n(@ptrcast([*]f32, &sums[N]), N), k32[at + 1] * r);
+  sigma(N);
+  const t = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> tt[2 + i] });
+  @fmuls(t, t, f32_n(&vg, N));
+  @fmuls(t, t, f32_n(&s32, N));
+  @fs2h(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> packet[i] }), t);
+  if (STAMPS and l == 0) {
+    @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * N} -> dbg[i] }), f32_n(&sums, 2 * N));
+    @fh2s(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> dbg[@as(i16, 2 * N) + i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> packet[i] }));
+  }
+  stamp(1);
+  send(N);
+}
+
+// ---- the packet: the values, then their mean, which is made while they leave ----
+noinline fn send(n: u16) void {
+  part = 1;
+  bmc.send_n(@ptrcast([*]u32, &packet), n / 2);
+  @fh2s(f32_n(&vg, n), @get_dsd(mem1d_dsd, .{ .base_address = &packet, .extent = n }));
+  var m = n >> 1;
+  while (m > 0) : (m = m >> 1) { @fadds(f32_n(&vg, m), f32_n(&vg, m), f32_n(@ptrcast([*]f32, &vg[m]), m)); }
+  packet[n] = @as(f16, vg[0] * 0.0625);
+}
+task packet_sent() void {
+  if (part == 1) { part = 2; bmc.send_n(@ptrcast([*]u32, &packet[if (att) @as(u16, 8) else N]), 1); return; }
+  part = 0;
+  b += 1;
+  if ((b & 1) == 0) { l += 1; }
+  if (b < 2 * NL or HEAD > 0) { start_block(); } else { finish(); }
+}
+
+// ---- attention ----
+const t_up = @get_local_task_id(if (UP) lk_res.t_up else b_mc_res.done);
+fn receive_up() void {
+  if (UP) {
+    @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &o16), .extent = 4 }), @get_dsd(fabin_dsd, .{ .extent = 4, .input_queue = @get_input_queue(lk_res.iq) }),
+           .{ .async = true, .ut_id = @get_ut_id(lk_res.ut_up), .activate = t_up });
+  }
+}
+fn to_band() void {
+  stamp(3);
+  if (DOWN) {
+    const n: u16 = if (ROLE == 1) 8 else 16;
+    dn[0] = @bitcast(f32, rec[0]); dn[1] = @bitcast(f32, rec[1]);
+    @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> dn[2 + i] }), f32_n(&sums, n));
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = n + 2, .output_queue = @get_output_queue(lk_res.oq) }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &dn), .extent = n + 2 }),
+           .{ .async = true, .ut_id = @get_ut_id(lk_res.ut_down) });
+  }
+}
+task from_band() void { stamp(4); have_o = true; if (have_rec and have_sums) { output(); } }
+fn output() void {
+  if (UP) {
+    @fmuls(f32_n(&vg, 8), f32_n(@ptrcast([*]f32, &sums[8]), 8), k32[l * KL + 2] * @bitcast(f32, rec[0]));
+    sigma(8);
+    const t = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> tt[2 + i] });
+    @fh2s(t, @get_dsd(mem1d_dsd, .{ .base_address = &o16, .extent = 8 }));
+    @fmuls(t, t, f32_n(&s32, 8));
+    @fmuls(t, t, 3.0517578125e-05);
+    @fs2h(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> packet[i] }), t);
+  } else { @fmovh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> packet[i] }), 0.0); }
+  stamp(5);
+  send(8);
+}
+
+fn finish() void {
+  b = 0; l = 0;
+  start_block();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  tab_at = @ptrcast([*]u32, &tab[512]);
+  const p = @ptrcast([*]u16, &tab_at);
+  tab_mid = p[0];
+  if (!armed) { armed = true; start_block(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(sums_in, @get_local_task_id(a_rd_res.done));
+  @bind_local_task(packet_sent, @get_local_task_id(b_mc_res.done));
+  @bind_local_task(record_in, @get_local_task_id(q_mc_res.done));
+  if (UP) { @bind_local_task(from_band, t_up); @initialize_queue(@get_input_queue(lk_res.iq), .{ .color = @get_color(lk.up) }); }
+  if (DOWN) { @initialize_queue(@get_output_queue(lk_res.oq), .{ .color = @get_color(lk.down) }); }
+  if (HEAD > 0) { @bind_local_task(x_reduced, @get_local_task_id(x_rd_res.done)); @export_symbol(ctl_ptr, "ctl"); }
+  @export_symbol(tab_ptr, "tab");
+  @export_symbol(k32_ptr, "k32");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

@@ -1,0 +1,16 @@
+// csl/gelu.csl on one PE
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+var tab: [4096]u32 align(8) = @zeros([4096]u32);
+const k = @import_module("../../csl/gelu.csl", .{ .tab = &tab });
+var sums: [32]f32 align(16) = @zeros([32]f32); var r = @zeros([1]f32); var w: [16]f16 align(16) = @zeros([16]f16);
+var tm = @zeros([2]u32);
+var t_ptr: [*]u32 = &tab; var s_ptr: [*]f32 = &sums; var r_ptr: [*]f32 = &r; var w_ptr: [*]f16 = &w; var a_ptr: [*]f16 = &k.act; var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void { tm[0] = now(); k.make(&sums, r[0], &w); tm[1] = now(); sys_mod.unblock_cmd_stream(); }
+comptime {
+  @export_symbol(t_ptr, "tab"); @export_symbol(s_ptr, "s"); @export_symbol(r_ptr, "r"); @export_symbol(w_ptr, "w"); @export_symbol(a_ptr, "a"); @export_symbol(tm_ptr, "tm"); @export_symbol(f_init); @export_symbol(f_run);
+}

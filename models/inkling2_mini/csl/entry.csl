@@ -1,0 +1,48 @@
+// entry.csl: one PE per PE of the first region's stream line, between the vocabulary strip's stream and the regions (docs/vocab.md).
+//
+// All PEs of the line receive the whole stream [tag | WORDS], WORDS x 2 f16: the embedding of one token, normalised, in hidden order. A PE makes the bundle of a visit for its stream PE and sends it: [tag | S 6 x 16 f32], slot 5
+// is its 16 values times 2^-k, the rest is zero. The PE at the root's place sends [tag | 96 zeros]. One position after the other; back-pressure only.
+//
+// Host symbols: ctl (u32): [word of the stream where this PE's values start, 1 (0: the root's place, no values)];  c32 (f32): [2^-k];  bundle (u32, 97): the last one sent.
+param memcpy_params;
+param WORDS: u16;
+param c_es: u16; param c_out: u16;   // the stream; the bundle to the region
+param res;                           // .iq .ut_in .t_in .oq .ut_out .t_out
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+
+const X: u16 = 16;
+var s = @zeros([1 + WORDS]u32);
+var bundle = @zeros([97]u32);
+var ctl = @zeros([2]u32);
+var c32 = @zeros([1]f32);
+var v: [X]f32 align(8) = @zeros([X]f32);
+var bundle_ptr: [*]u32 = &bundle; var ctl_ptr: [*]u32 = &ctl; var c32_ptr: [*]f32 = &c32;
+const t_in = @get_local_task_id(res.t_in); const t_out = @get_local_task_id(res.t_out);
+
+fn next() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1 + WORDS} -> s[i] }), @get_dsd(fabin_dsd, .{ .extent = 1 + WORDS, .input_queue = @get_input_queue(res.iq) }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_in), .activate = t_in });
+}
+task got() void {
+  bundle[0] = s[0];
+  if (ctl[1] != 0) {
+    const x = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> v[i] });
+    @fh2s(x, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &s[1 + @as(u16, ctl[0])]), .extent = X }));
+    @fmuls(x, x, c32[0]);
+    @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> bundle[1 + 5 * 16 + i] }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &v), .extent = X }));
+  }
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 97, .output_queue = @get_output_queue(res.oq) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{97} -> bundle[i] }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_out), .activate = t_out });
+}
+task gone() void { next(); }
+
+var armed: bool = false;
+fn f_init(op: i16) void { if (!armed) { armed = true; next(); } sys_mod.unblock_cmd_stream(); }
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(got, t_in); @bind_local_task(gone, t_out);
+  @initialize_queue(@get_input_queue(res.iq), .{ .color = @get_color(c_es) });
+  @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(c_out) });
+  @export_symbol(bundle_ptr, "bundle"); @export_symbol(c32_ptr, "c32"); @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(f_init); @export_symbol(f_run);
+}

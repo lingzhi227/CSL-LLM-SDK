@@ -1,0 +1,22 @@
+{"what": "KV server of Qwen3.8's shape on one and on four cards of a node", "device": "NVIDIA A100-SXM4-40GB", "job": "62609336", "rows": [
+  {"positions": 16384, "cards": 1, "exchange": "none", "largest_difference": 0.0e+00, "median_us": 119.20, "p10_us": 117.83, "p90_us": 120.67, "p99_us": 122.04, "mean_us": 119.27},
+  {"positions": 16384, "cards": 4, "exchange": "host", "largest_difference": 4.5e-04, "median_us": 187.78, "p10_us": 186.25, "p90_us": 189.87, "p99_us": 200.86, "mean_us": 188.29},
+  {"positions": 16384, "cards": 4, "exchange": "nvlink", "largest_difference": 4.5e-04, "median_us": 130.95, "p10_us": 129.62, "p90_us": 140.11, "p99_us": 148.45, "mean_us": 132.72},
+  {"positions": 32768, "cards": 1, "exchange": "none", "largest_difference": 0.0e+00, "median_us": 186.39, "p10_us": 184.30, "p90_us": 188.92, "p99_us": 191.07, "mean_us": 186.54},
+  {"positions": 32768, "cards": 4, "exchange": "host", "largest_difference": 7.6e-04, "median_us": 192.15, "p10_us": 190.96, "p90_us": 198.11, "p99_us": 205.75, "mean_us": 193.31},
+  {"positions": 32768, "cards": 4, "exchange": "nvlink", "largest_difference": 7.6e-04, "median_us": 134.79, "p10_us": 133.43, "p90_us": 143.45, "p99_us": 145.89, "mean_us": 136.03},
+  {"positions": 44352, "cards": 1, "exchange": "none", "largest_difference": 0.0e+00, "median_us": 206.92, "p10_us": 204.20, "p90_us": 210.25, "p99_us": 212.86, "mean_us": 207.09},
+  {"positions": 44352, "cards": 4, "exchange": "host", "largest_difference": 3.7e-04, "median_us": 197.64, "p10_us": 195.86, "p90_us": 210.35, "p99_us": 214.72, "mean_us": 201.05},
+  {"positions": 44352, "cards": 4, "exchange": "nvlink", "largest_difference": 3.7e-04, "median_us": 140.39, "p10_us": 138.99, "p90_us": 149.08, "p99_us": 150.66, "mean_us": 142.17},
+  {"positions": 65536, "cards": 1, "exchange": "none", "largest_difference": 0.0e+00, "median_us": 321.60, "p10_us": 319.59, "p90_us": 323.93, "p99_us": 325.66, "mean_us": 321.65},
+  {"positions": 65536, "cards": 4, "exchange": "host", "largest_difference": 5.4e-04, "median_us": 225.56, "p10_us": 224.18, "p90_us": 236.74, "p99_us": 240.68, "mean_us": 227.09},
+  {"positions": 65536, "cards": 4, "exchange": "nvlink", "largest_difference": 5.4e-04, "median_us": 169.79, "p10_us": 167.85, "p90_us": 177.15, "p99_us": 179.89, "mean_us": 170.69},
+  {"positions": 98304, "cards": 1, "exchange": "none", "largest_difference": 0.0e+00, "median_us": 428.70, "p10_us": 426.47, "p90_us": 431.07, "p99_us": 433.31, "mean_us": 428.78},
+  {"positions": 98304, "cards": 4, "exchange": "host", "largest_difference": 3.5e-04, "median_us": 284.51, "p10_us": 282.18, "p90_us": 297.01, "p99_us": 310.89, "mean_us": 290.98},
+  {"positions": 98304, "cards": 4, "exchange": "nvlink", "largest_difference": 3.5e-04, "median_us": 227.50, "p10_us": 224.18, "p90_us": 236.20, "p99_us": 256.90, "mean_us": 229.04},
+  {"positions": 131072, "cards": 1, "exchange": "none", "largest_difference": 0.0e+00, "median_us": 532.26, "p10_us": 529.94, "p90_us": 535.47, "p99_us": 538.58, "mean_us": 532.54},
+  {"positions": 131072, "cards": 4, "exchange": "host", "largest_difference": 4.6e-04, "median_us": 293.78, "p10_us": 291.57, "p90_us": 305.22, "p99_us": 310.16, "mean_us": 295.35},
+  {"positions": 131072, "cards": 4, "exchange": "nvlink", "largest_difference": 4.6e-04, "median_us": 237.26, "p10_us": 233.46, "p90_us": 245.07, "p99_us": 253.97, "mean_us": 238.08},
+  {"positions": 262144, "cards": 4, "exchange": "host", "largest_difference": 0.0e+00, "median_us": 428.84, "p10_us": 426.47, "p90_us": 438.34, "p99_us": 443.84, "mean_us": 430.10},
+  {"positions": 262144, "cards": 4, "exchange": "nvlink", "largest_difference": 0.0e+00, "median_us": 372.76, "p10_us": 369.78, "p90_us": 380.89, "p99_us": 390.02, "mean_us": 374.31}
+]}

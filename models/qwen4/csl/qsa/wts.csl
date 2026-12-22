@@ -1,0 +1,136 @@
+// wts.csl: scores of a chunk -> attention weights of 8 heads, not normalised (no fabric, no tasks; twin:
+//   ref/qsa_engine.py weights; tests/micro/run_qsa_wts.py) y [head 8][position 16] f32: base-2 logarithms of the
+//   weights (what does not exist: -1e9, by cut())
+//   k = rne(largest y of the head);  z = max(f16(y - k), -21);  n = rne(z), f = z - n;  p = (((c3 f + c2) f + c1) f +
+//   256) 2^n  (f16 throughout);  k' = clamp(k - 8 + KB, 0, KTOP) l[head] += 2^k' sum p: pairs (i, i + 4) in f16, then
+//   f32 by halves
+// out: w[buffer] = [k' << 7, 8 (i16) | p [head 8][position 16]]
+param KB: i16;
+param KTOP: i16;
+param poly;
+
+const NH: u16 = 8;
+const CP: u16 = 16;
+const CN: u16 = 128;
+const WW: u16 = 4 + CN / 2;
+var y: [2 * CN]f32 align(16) = @zeros([2 * CN]f32);
+var w: [2 * 2 * WW]f16 align(16) = @zeros([2 * 2 * WW]f16);
+var l: [NH]f32 align(16) = @zeros([NH]f32);
+var zz: [CN + 4]f16 align(16) = @zeros([CN + 4]f16);             // (two sources of one operation start 4 words apart)
+var ff: [CN]f16 align(16) = @zeros([CN]f16);
+var nn: [CN + 4]i16 align(16) = @zeros([CN + 4]i16);
+var h8: [64]f16 align(16) = @zeros([64]f16);
+var tw: [64]f32 align(16) = @zeros([64]f32);
+var mx: [NH]f32 align(16) = @zeros([NH]f32);
+var ls: [NH + 2]f32 align(16) = @zeros([NH + 2]f32);
+const c_two = [1]f16{ poly.c2 }; var cv2 = c_two;
+
+const f_d = @get_dsr(dsr_dest, 4);
+const f_a = @get_dsr(dsr_src0, 4);
+const f_b = @get_dsr(dsr_src1, 4);
+const f_xd = @get_xdsr(10);
+const f_xa = @get_xdsr(11);
+const f_xb = @get_xdsr(9);
+const y_d = @get_dsr(dsr_dest, 2); const y_s = @get_dsr(dsr_src0, 2);
+fn less(f: f32) void { @fsubs(y_d, y_s, f); }
+// [head 8][16] -> [head 8] by halves in tw[head][8]. One set of registers for the descriptors of more than one
+// dimension (the compiler runs out of its own)
+noinline fn fold(comptime largest: bool, comptime n: u16) void {
+  const m = @as(i16, n);
+  @load_to_dsr_xdsr_sr(f_d, f_xd, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{NH, n} -> tw[8 * h + i] }),
+      .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(f_a, f_xa, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{NH, n} -> tw[8 * h + i] }),
+      .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(f_b, f_xb, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{NH, n} -> tw[8 * h + m + i] }),
+      .{ .save_address = false });
+  if (largest) { @fmaxs(f_d, f_a, f_b); } else { @fadds(f_d, f_a, f_b); }
+}
+
+noinline fn first_max(comptime o: i16) void {
+  @load_to_dsr_xdsr_sr(f_d, f_xd, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{NH, 8} -> tw[8 * h + i] }),
+      .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(f_a, f_xa, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{NH, 8} -> y[o + 16 * h + i] }),
+      .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(f_b, f_xb, .{}, @get_dsd(mem4d_dsd,
+      .{ .tensor_access = |h, i|{NH, 8} -> y[o + 16 * h + 8 + i] }), .{ .save_address = false });
+  @fmaxs(f_d, f_a, f_b);
+}
+
+noinline fn first_sum(comptime o: i16) void {
+  @load_to_dsr(f_d, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> h8[i] }), .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(f_a, f_xa, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{16, 4} -> w[o + 8 * h + i] }),
+      .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(f_b, f_xb, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |h, i|{16, 4} -> w[o + 8 * h + 4 + i] }),
+      .{ .save_address = false });
+  @faddh(f_d, f_a, f_b);
+  @fh2s(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> tw[i] }),
+      @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> h8[i] }));
+}
+
+const t0 = @get_dsd(mem1d_dsd, .{ .tensor_access = |h|{NH} -> tw[8 * h] });
+const t1 = @get_dsd(mem1d_dsd, .{ .tensor_access = |h|{NH} -> tw[8 * h + 1] });
+const m8 = @get_dsd(mem1d_dsd, .{ .tensor_access = |h|{NH} -> mx[h] });
+const lv = @get_dsd(mem1d_dsd, .{ .tensor_access = |h|{NH} -> l[h] });
+const pd = @get_dsr(dsr_dest, 5);
+const pa = @get_dsr(dsr_src0, 5);
+const ld = @get_dsr(dsr_dest, 6);
+const la = @get_dsr(dsr_src0, 6);
+noinline fn init() void {                            // the high halves of ls, made once
+  const h = @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &ls[2]), .extent = NH,
+      .stride = 2 }), 1, u16);
+  @load_to_dsr(ld, h, .{ .save_address = false }); @load_to_dsr(la, h, .{ .save_address = false });
+}
+
+noinline fn clear() void { @fmovs(lv, 0.0); }
+// Only the first n positions of buffer b exist: -1e9 for the others. Set, not added: their sums come from what older
+// steps left in the slots, and that can be infinite or NaN
+noinline fn cut(b: u16, n: u16) void {
+  var d = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &y[b * CN + n]), .extent = CP - n });
+  for (@range(u16, NH)) |_| { @fmovs(d, -1.0e9); d = @increment_dsd_offset(d, @as(i16, CP), f32); }
+}
+
+noinline fn weigh(comptime b: u16) void {
+  const O: i16 = @as(i16, b * CN); const PW: i16 = @as(i16, b * 2 * WW + 8);
+  const z = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CN} -> zz[4 + i] });
+  const f = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CN} -> ff[i] });
+  const n4 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CN} -> nn[4 + i] });
+  const p = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CN} -> w[PW + i] });
+  first_max(O);
+  fold(true, 4);
+  fold(true, 2);
+  @fmaxs(m8, t0, t1);
+  const kn = @get_dsd(mem1d_dsd, .{ .tensor_access = |h|{NH} -> nn[h] });
+  @fs2xp16(kn, m8);
+  @xp162fs(m8, kn);
+  const row = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CP} -> y[O + i] });  // walks over the heads
+  @load_to_dsr(y_d, row, .{ .save_address = true }); @load_to_dsr(y_s, row, .{ .save_address = true });
+  @map(less, m8);
+  @fs2h(z, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CN} -> y[O + i] }));
+  @fmaxh(z, z, -21.0);
+  @fh2xp16(n4, z);
+  @xp162fh(f, n4);
+  @fsubh(f, z, f);
+  @fmach(z, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CN} -> cv2[0] }), f, @as(f16, poly.c3));
+  @fmulh(z, z, f);
+  @faddh(z, z, @as(f16, poly.c1));
+  @fmulh(z, z, f);
+  @faddh(p, z, @as(f16, 256.0));
+  @sll16(n4, n4, @as(u16, 10));
+  const pb = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]i16, &w[@as(u16, PW)]), .extent = CN });
+  @add16(pb, pb, n4);
+  // k' and the weights' sum
+  const h = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]i16, &w[@as(u16, PW) - 8]), .extent = NH });
+  @fsubs(m8, @as(f32, 8 - KB), m8);  // -(k - 8 + bias), between -KTOP and 0 (there is no minimum in CSL)
+  @fmaxs(m8, m8, @as(f32, -KTOP));
+  @fnegs(m8, m8);
+  @fmaxs(m8, m8, 0.0);
+  @fs2xp16(h, m8);
+  @sll16(h, h, @as(u16, 7));
+  first_sum(PW);
+  fold(false, 4);
+  fold(false, 2);
+  const s = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> ls[2 + i] });
+  @fadds(s, t0, t1);
+  @add16(ld, la, h);
+  @fadds(lv, lv, s);
+}

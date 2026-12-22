@@ -1,0 +1,45 @@
+// tree_tune: one PE of a line (row or column) that sums n f32 to its centre, as a region's lines do: the root
+// multicasts one word ("go"); every other PE starts its part when the word arrives; the root stamps when it sent the
+// word and when the sum is in. Host symbols: tm (u32) [2] at the root: the two stamps.
+param memcpy_params;
+param mc;
+param mc_res;
+param rd;
+param rd_res;
+param root: bool; param n: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const mcm = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = mc, .res = mc_res });
+const rdm = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = rd, .res = rd_res });
+var y = @zeros([n]f32);
+var go = @zeros([2]u32);
+var tm = @zeros([2]u32);
+var tm_ptr: [*]u32 = &tm;
+var tw = @zeros([2]u32);
+fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &tw)); return tw[0]; }
+task go_done() void { if (!root) { rdm.start_n(&y, n); } }
+task sum_done() void { if (root) { tm[1] = now(); } sys_mod.unblock_cmd_stream(); }
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  for (@range(u16, n)) |i| {
+    y[i] = 1.0;
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void {
+  if (root) {
+    rdm.start_n(&y, n);
+    tm[0] = now();
+    mcm.send_n(&go, 1);
+  }
+  else { mcm.arm_n(&go, 1); }
+}
+
+comptime {
+  @bind_local_task(go_done, @get_local_task_id(mc_res.done));
+  @bind_local_task(sum_done, @get_local_task_id(rd_res.done));
+  @export_symbol(tm_ptr, "tm");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

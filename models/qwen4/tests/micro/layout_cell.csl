@@ -1,0 +1,14 @@
+const memcpy = @import_module("<memcpy/get_params>", .{ .width = 1, .height = 1 });
+layout {
+  @set_rectangle(1, 1);
+  @set_tile_code(0, 0, "cell_pe.csl", .{ .memcpy_params = memcpy.get_params(0) });
+  @export_name("w", [*]u16, true);
+  @export_name("ids", [*]u16, true);
+  @export_name("xs", [*]f16, true);
+  @export_name("ps", [*]f16, true);
+  @export_name("acc", [*]f32, true);
+  @export_name("out", [*]f32, true);
+  @export_name("tm", [*]u32, true);
+  @export_name("f_init", fn()void);
+  @export_name("f_run", fn()void);
+}

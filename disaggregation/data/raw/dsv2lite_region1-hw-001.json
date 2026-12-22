@@ -1,0 +1,169 @@
+{
+ "run": "region1-hw-001",
+ "what": "one region of 352 x 410 cells with its pool, 7 attention and 7 MLP blocks (layers 7 to 13), open (a pass per launch), real weights; programs of commit c7b59e3: the pool kernels before the rewrite of 3 Dec",
+ "date": "2026-12-04 UTC",
+ "clock_hz": 749000000.0,
+ "positions": [
+  {
+   "t": 0,
+   "pass_total": 110334,
+   "attention_block": 9543,
+   "first_attention_block": 9575,
+   "mlp_block": 6209,
+   "compared_with_emulator": true,
+   "mismatches": 0,
+   "l_out_of_range": 0
+  },
+  {
+   "t": 1,
+   "pass_total": 110388,
+   "attention_block": 9552,
+   "first_attention_block": 9569,
+   "mlp_block": 6211,
+   "compared_with_emulator": true,
+   "mismatches": 0,
+   "l_out_of_range": 0
+  },
+  {
+   "t": 2,
+   "pass_total": 110254,
+   "attention_block": 9534,
+   "first_attention_block": 9564,
+   "mlp_block": 6210,
+   "compared_with_emulator": true,
+   "mismatches": 0,
+   "l_out_of_range": 0
+  },
+  {
+   "t": 1000,
+   "pass_total": 122495,
+   "attention_block": 11263,
+   "first_attention_block": 11414,
+   "mlp_block": 6210,
+   "compared_with_emulator": true,
+   "mismatches": 0,
+   "l_out_of_range": 0
+  },
+  {
+   "t": 1001,
+   "pass_total": 122530,
+   "attention_block": 11275,
+   "first_attention_block": 11418,
+   "mlp_block": 6209,
+   "compared_with_emulator": true,
+   "mismatches": 0,
+   "l_out_of_range": 0
+  },
+  {
+   "t": 1002,
+   "pass_total": 121929,
+   "attention_block": 11184,
+   "first_attention_block": 11329,
+   "mlp_block": 6209,
+   "compared_with_emulator": true,
+   "mismatches": 0,
+   "l_out_of_range": 0
+  },
+  {
+   "t": 8000,
+   "pass_total": 146665,
+   "attention_block": 14679,
+   "first_attention_block": 15036,
+   "mlp_block": 6210,
+   "compared_with_emulator": false,
+   "mismatches": null,
+   "l_out_of_range": 0
+  },
+  {
+   "t": 8001,
+   "pass_total": 146657,
+   "attention_block": 14677,
+   "first_attention_block": 15023,
+   "mlp_block": 6208,
+   "compared_with_emulator": false,
+   "mismatches": null,
+   "l_out_of_range": 0
+  },
+  {
+   "t": 32000,
+   "pass_total": 181906,
+   "attention_block": 19704,
+   "first_attention_block": 20171,
+   "mlp_block": 6211,
+   "compared_with_emulator": false,
+   "mismatches": null,
+   "l_out_of_range": 0
+  },
+  {
+   "t": 32001,
+   "pass_total": 181869,
+   "attention_block": 19704,
+   "first_attention_block": 20156,
+   "mlp_block": 6210,
+   "compared_with_emulator": false,
+   "mismatches": null,
+   "l_out_of_range": 0
+  },
+  {
+   "t": 64000,
+   "pass_total": 212989,
+   "attention_block": 24144,
+   "first_attention_block": 24593,
+   "mlp_block": 6213,
+   "compared_with_emulator": false,
+   "mismatches": null,
+   "l_out_of_range": 0
+  },
+  {
+   "t": 64001,
+   "pass_total": 212940,
+   "attention_block": 24143,
+   "first_attention_block": 24587,
+   "mlp_block": 6209,
+   "compared_with_emulator": false,
+   "mismatches": null,
+   "l_out_of_range": 0
+  },
+  {
+   "t": 131000,
+   "pass_total": 286664,
+   "attention_block": 34673,
+   "first_attention_block": 35122,
+   "mlp_block": 6210,
+   "compared_with_emulator": false,
+   "mismatches": null,
+   "l_out_of_range": 0
+  },
+  {
+   "t": 131001,
+   "pass_total": 286671,
+   "attention_block": 34672,
+   "first_attention_block": 35134,
+   "mlp_block": 6211,
+   "compared_with_emulator": false,
+   "mismatches": null,
+   "l_out_of_range": 0
+  },
+  {
+   "t": 163000,
+   "pass_total": 320607,
+   "attention_block": 39522,
+   "first_attention_block": 39935,
+   "mlp_block": 6214,
+   "compared_with_emulator": false,
+   "mismatches": null,
+   "l_out_of_range": 0
+  },
+  {
+   "t": 163001,
+   "pass_total": 320708,
+   "attention_block": 39549,
+   "first_attention_block": 39912,
+   "mlp_block": 6213,
+   "compared_with_emulator": false,
+   "mismatches": null,
+   "l_out_of_range": 0
+  }
+ ],
+ "exact": true
+}

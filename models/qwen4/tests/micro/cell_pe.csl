@@ -1,0 +1,43 @@
+// csl/tiles.csl on data from the host; cycles of every step
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const EX: u16 = 16; const S: u16 = 9;
+var w: [(EX + 1) * 51]u16 align(4) = @zeros([(EX + 1) * 51]u16);
+var ids = @zeros([8]u16);
+const k = @import_module("../../csl/tiles.csl", .{ .S = S, .EX = EX, .ids = &ids, .w = &w });
+var xs: [16]f16 align(4) = @zeros([16]f16);
+var ps: [4 * S]f16 align(4) = @zeros([4 * S]f16);
+var acc: [8 * S]f32 align(16) = @zeros([8 * S]f32);
+var out: [16]f32 align(16) = @zeros([16]f32);
+var tm = @zeros([8]u32);
+var w_ptr: [*]u16 = &w;
+var ids_ptr: [*]u16 = &ids;
+var xs_ptr: [*]f16 = &xs;
+var ps_ptr: [*]f16 = &ps;
+var acc_ptr: [*]f32 = &acc;
+var out_ptr: [*]f32 = &out;
+var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  tm[0] = now(); k.prepare_a();
+  tm[1] = now(); k.products_a(&acc, &xs);
+  tm[2] = now(); k.prepare_b();
+  tm[3] = now(); k.products_b(&out, &ps);
+  tm[4] = now();
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(w_ptr, "w");
+  @export_symbol(ids_ptr, "ids");
+  @export_symbol(xs_ptr, "xs");
+  @export_symbol(ps_ptr, "ps");
+  @export_symbol(acc_ptr, "acc");
+  @export_symbol(out_ptr, "out");
+  @export_symbol(tm_ptr, "tm");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

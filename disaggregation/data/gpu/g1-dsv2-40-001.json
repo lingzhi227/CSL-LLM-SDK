@@ -1,0 +1,39 @@
+{
+ "what": "decoding with everything on the GPU, vLLM",
+ "vllm": "0.19.0",
+ "torch": "2.10.0+cu129",
+ "host": "node-1",
+ "job": "62594722",
+ "gpu": "NVIDIA A100-SXM4-40GB",
+ "gpus": 1,
+ "memory_bytes": 42404806656,
+ "model": "dsv2-lite-chat",
+ "start_s": 106.5,
+ "extra": "{}",
+ "rows": [
+  {
+   "context": 1024,
+   "batch": 1,
+   "tokens": 129,
+   "ms_per_token": 12.496,
+   "first_to_last_s": 1.5995,
+   "ttft_s": 0.0587
+  },
+  {
+   "context": 8192,
+   "batch": 1,
+   "tokens": 129,
+   "ms_per_token": 13.0776,
+   "first_to_last_s": 1.6739,
+   "ttft_s": 0.2996
+  },
+  {
+   "context": 16384,
+   "batch": 1,
+   "tokens": 129,
+   "ms_per_token": 19.5664,
+   "first_to_last_s": 2.5045,
+   "ttft_s": 0.7198
+  }
+ ]
+}

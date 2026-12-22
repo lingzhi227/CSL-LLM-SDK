@@ -1,0 +1,58 @@
+// guess_lookup.csl: the driver's side of the lookup PEs (csl/vocab/lookup.csl): proposes what followed the last tokens
+// at the latest place in the conversation where they occurred before.
+// One question per end of the chain; a question about an old end may still be under way when the next one goes out, so
+// answers are counted and only the one to the newest question counts.
+param propose: fn (u32, u32) bool;
+param post: fn (u32, u32) void;
+param c;                             // .ask .answer
+param res;                           // .oq_ask .iq_a .ut_a .t_a
+
+var word4 = @zeros([4]u32);
+var reply = @zeros([2]u32);                          // [how good, token]; 0: none
+var asked: u16 = 0;                                  // questions without an answer yet
+var ignored: bool = false;
+var about: u32 = 0;                                  // the newest question's serial
+// (counted for M only)
+var questions: u32 = 0;
+var answers: u32 = 0;
+var old: u32 = 0;
+fn tell() void {
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 4, .output_queue = @get_output_queue(res.oq_ask) }),
+      @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> word4[i] }));
+}
+
+fn certain(x: u32, p: u32) void {
+  word4[0] = p; word4[1] = x;
+  tell();
+}
+
+fn passed(x: u32, q: u32, with: bool, s: u32) bool { return false; }
+fn answer(x: u32, number: bool) void {}
+fn want(s: u32, known: u32, tail: [*]u32, q: u32, proposed: bool) void {
+  word4[0] = 0x80000000 | known;
+  word4[1] = tail[0];
+  word4[2] = tail[1];
+  word4[3] = tail[2];
+  about = s;
+  asked += 1;
+  tell();
+}
+
+fn init() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> reply[i] }),
+      @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(res.iq_a) }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_a), .activate = @get_local_task_id(res.t_a) });
+}
+
+task answered() void {
+  const good = reply[0] != 0; const x = reply[1];
+  init();
+  asked -= 1;
+  if (asked == 0 and good) { ignored = propose(about, x); }
+}
+
+comptime {
+  @bind_local_task(answered, @get_local_task_id(res.t_a));
+  @initialize_queue(@get_output_queue(res.oq_ask), .{ .color = @get_color(c.ask) });
+  @initialize_queue(@get_input_queue(res.iq_a), .{ .color = @get_color(c.answer) });
+}

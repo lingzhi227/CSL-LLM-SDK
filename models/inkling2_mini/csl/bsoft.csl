@@ -1,0 +1,150 @@
+// bsoft.csl: band PE of softmax column c of a KV head (docs/pool.md). Module of csl/band.csl.
+//
+// The link's sums: c = h < 3: [rel[16] of query head h | its sink | ..];  c = 3, full layers: 24 .. 31 [kdyn[lag 4] | vdyn[lag 4]]. The mid PE gets zeros, at the end of the step. The four PEs are neighbours, c = 0 is the *root*. Order on the fabric:
+//   west     [rel[16] f16] 8 words of the PEs further east, towards the root;  then, per query head, l[h], added on the way
+//   rel      the root, along the whole band: [rel[h][16]] 24 words, later, one by one, 1 / l[h]
+//   dyn      c = 3, full layers, along the whole band: [kdyn | vdyn] 8 f32
+//   squares  [q0, q1, q2, k, v] 5 f32 over the head's 128 dims, from the slices in the west, from those in the east, into the root
+//   down     the root, along the four softmax columns of the ring at once: [where] as soon as the tag is known;  [fq[3] log2(e) / sqrt(128) | fk | fv] 5 words
+//   old      full layers, if the region has an old pool: the root also sends [csl/ofill.csl] 2 words and the 5 factors there, on a color of its own
+//   ret      from the ring, per query head: the column's l[h];  c = h adds 2^(sink log2 e)
+// Clips: a vector longer than L is shortened to L: factor L / |a|, else 1.
+// c32 per layer: [KA | ..], as long as a slice's.
+param p;                             // .c  .col: colors .wi .wo .q .nw .ne .rel .dyn .ret .old  .res: queues iq_* oq_*, .ut_ret, task .t_ret, .fill, .old (.on; csl/ofill.csl)
+param LA: u16; param APPS: u16; param FULL: u16;
+param rec: [*]u32; param iq_lk: u16; param oq_lk: u16; param ut_lk: u16; param t_sums: local_task_id;
+param stamp; param done;
+
+const fl = @import_module("rfill.csl", p.fill);
+const fm = @import_module("lib/fmath.csl");
+fn rsqrt(x: f32) f32 {                               // 1 / sqrt(x), the first guess of fmath.csl and three Newton steps (3e-11 before rounding), no call: the factors are what the ring's first weights wait for
+  var r = @bitcast(f32, @as(u32, 0x5F3759DF) - (@bitcast(u32, x) >> 1));
+  const half = x * 0.5;
+  for (@range(u16, 3)) |_| { const rr = r * r; const hrr = half * rr; const c = 1.5 - hrr; r = r * c; }
+  return r;
+}
+const ve = @import_module("lib/vexp2.csl", .{ .N = 1 });
+const C: u16 = p.c; const ROOT: bool = C == 0; const OLD: bool = p.old.on and ROOT;
+const ofl = @import_module(if (OLD) "ofill.csl" else "none.csl", p.old.fill);
+const col = p.col; const res = p.res;
+const CEXP: f32 = 1.4426950408889634;                // log2(e)
+
+const CW: u16 = 33;
+var c32: [LA * CW]f32 align(8) = @zeros([LA * CW]f32);
+var ctl = @zeros([1]u32);
+var fac: [32]f32 align(16) = @zeros([32]f32);
+var y: [32]f32 align(16) = @zeros([32]f32);          // the sums, true values
+var prod: [16]f32 align(8) = @zeros([16]f32);
+var r16: [16]f16 align(4) = @zeros([16]f16);
+var n5: [5]f32 align(8) = @zeros([5]f32);
+var where = @zeros([1]u32);
+var pkt: [5]f32 align(8) = @zeros([5]f32);           // [fq 3 | fk | fv]
+var l: [1]f32 align(8) = @zeros([1]f32);
+var h: u16 = 0;                                      // query head of the next l
+var zero = @zeros([6]u32);
+var full: bool = false;
+
+const n5_v = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{5} -> n5[i] });
+const l_v = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> l[i] });
+const t_ret = @get_local_task_id(res.t_ret);
+fn tau() f32 { return 1.0; }                         // full layers: 1 + 0.1 ln(max((position + 1) / 8192, 1)); where it comes from is open. The only place
+fn clip(n: f32, limit2: f32, limit: f32) f32 { if (n <= limit2) { return 1.0; } return limit * rsqrt(n); }          // n: the sum of squares
+
+fn init() void {}
+fn begin(app: u16, layer: u16) void {
+  const r = @ptrcast([*]f32, rec);
+  const ka = c32[layer * CW];
+  full = ((FULL >> layer) & 1) == 1;
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{24} -> fac[i] }), r[1] * ka);
+  if (C == 3) {                                      // the taps' scale is 1 / 3
+    const a = r[2] * ka; const b = r[3] * ka;
+    @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> fac[24 + i] }), a * 0.3333333333333333); @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> fac[28 + i] }), b * 0.3333333333333333);
+  }
+  @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> y[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> fac[i] }), @get_dsd(fabin_dsd, .{ .extent = 32, .input_queue = @get_input_queue(iq_lk) }),
+         .{ .async = true, .ut_id = @get_ut_id(ut_lk), .activate = t_sums });
+  h = 0;
+  receive();
+  if (ROOT) {
+    fl.where(@ptrcast([*]u16, &where), rec[0] & 0xFFFFF, app, layer);
+    if (OLD) { if (full) {
+      const w = @ptrcast([*]u16, &where);
+      if ((w[1] & 0x100) != 0) { w[1] |= 0x200; }
+      ofl.make(rec[0] & 0xFFFFF, app / LA);
+      @mov32(@get_dsd(fabout_dsd, .{ .extent = 2, .output_queue = @get_output_queue(res.oq_o) }), @get_dsd(mem1d_dsd, .{ .base_address = &ofl.head, .extent = 2 }));
+    } }
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(res.oq_q) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> where[i] }));
+  }
+}
+
+fn receive() void { @fmovs(l_v, @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(res.iq_ret) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_ret), .activate = t_ret }); }
+
+fn sums() void {
+  if (C == 3) {
+    if (FULL != 0) { if (full) { @fmovs(@get_dsd(fabout_dsd, .{ .extent = 8, .output_queue = @get_output_queue(res.oq_dyn) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> y[24 + i] })); } }
+    return;
+  }
+  const rel = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> y[i] });
+  @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> prod[i] }), rel, rel);
+  half(8); half(4); half(2); half(1);
+  @fmuls(rel, rel, clip(prod[0], 64.0, 8.0) * (tau() * CEXP));
+  @fs2h(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> r16[i] }), rel);
+  const own = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &r16), .extent = 8 });
+  const n = 8 * (2 - C);
+  const out = @get_output_queue(if (ROOT) res.oq_rel else res.oq_w);
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 8, .output_queue = out }), own);
+  if (C < 2) { @mov32(@get_dsd(fabout_dsd, .{ .extent = n, .output_queue = out }), @get_dsd(fabin_dsd, .{ .extent = n, .input_queue = @get_input_queue(res.iq_w) })); }
+  stamp(2);
+  if (ROOT) { factors(); }
+  var s = y[16] * CEXP;
+  if (s > 110.0) { s = 110.0; }                      // (csl/rweights.csl: the numeric window)
+  ve.xs[2] = s;
+  ve.exp2();
+}
+fn half(comptime n: u16) void {
+  const lo = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> prod[i] });
+  @fadds(lo, lo, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> prod[@as(i16, n) + i] }));
+}
+fn factors() void {
+  @fmovs(n5_v, @get_dsd(fabin_dsd, .{ .extent = 5, .input_queue = @get_input_queue(res.iq_nw) }));
+  @fadds(n5_v, n5_v, @get_dsd(fabin_dsd, .{ .extent = 5, .input_queue = @get_input_queue(res.iq_ne) }));
+  const s = tau() * 0.12751743082459868;             // log2(e) / sqrt(128)
+  for (@range(u16, 3)) |h| { pkt[h] = clip(n5[h], 512.0, 22.627416997969522) * s; }
+  pkt[3] = clip(n5[3], 512.0, 22.627416997969522);
+  const v = n5[4] * 0.0078125;
+  pkt[4] = rsqrt(v + 1.0e-6);
+  const f5 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{5} -> pkt[i] });
+  @fmovs(@get_dsd(fabout_dsd, .{ .extent = 5, .output_queue = @get_output_queue(res.oq_q) }), f5);
+  if (OLD) { if (full) { @fmovs(@get_dsd(fabout_dsd, .{ .extent = 5, .output_queue = @get_output_queue(res.oq_o) }), f5); } }
+}
+
+task ret_in() void {
+  if (h == 0) { stamp(3); }
+  if (C < 3) { if (h == C) { l[0] += ve.y[0]; } }    // the sink
+  if (C == 3) { @fmovs(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(res.oq_w) }), l_v); }
+  else if (!ROOT) { @fadds(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(res.oq_w) }), l_v, @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(res.iq_w) })); }
+  else {
+    @fadds(l_v, l_v, @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(res.iq_w) }));
+    l[0] = fm.inverse(l[0]);
+    @fmovs(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(res.oq_rel) }), l_v);
+  }
+  h += 1;
+  if (h < 3) { receive(); return; }
+  stamp(4);
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 6, .output_queue = @get_output_queue(oq_lk) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{6} -> zero[i] }));          // the mid PE's 12 numbers; its weights for them are zero
+  done();
+}
+
+comptime {
+  @bind_local_task(ret_in, t_ret);
+  @initialize_queue(@get_input_queue(res.iq_ret), .{ .color = @get_color(col.ret) });
+  if (C < 3) { @initialize_queue(@get_input_queue(res.iq_w), .{ .color = @get_color(col.wi) }); }
+  if (C > 0) { @initialize_queue(@get_output_queue(res.oq_w), .{ .color = @get_color(col.wo) }); }
+  if (C == 3 and FULL != 0) { @initialize_queue(@get_output_queue(res.oq_dyn), .{ .color = @get_color(col.dyn) }); }
+  if (ROOT) {
+    @initialize_queue(@get_output_queue(res.oq_q), .{ .color = @get_color(col.q) });
+    if (OLD) { @initialize_queue(@get_output_queue(res.oq_o), .{ .color = @get_color(col.old) }); }
+    @initialize_queue(@get_output_queue(res.oq_rel), .{ .color = @get_color(col.rel) });
+    @initialize_queue(@get_input_queue(res.iq_nw), .{ .color = @get_color(col.nw) });
+    @initialize_queue(@get_input_queue(res.iq_ne), .{ .color = @get_color(col.ne) });
+  }
+}

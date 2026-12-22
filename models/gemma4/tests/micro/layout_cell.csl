@@ -1,0 +1,9 @@
+param W: u16 = 1;
+param H: u16 = 1;
+const memcpy = @import_module("<memcpy/get_params>", .{ .width = W, .height = H });
+layout {
+  @set_rectangle(W, H);
+  for (@range(u16, H)) |y| { for (@range(u16, W)) |x| { @set_tile_code(x, y, "cell_pe.csl", .{ .memcpy_params = memcpy.get_params(x) }); } }
+  @export_name("w", [*]u16, true); @export_name("ids", [*]u32, true); @export_name("xs", [*]f16, true); @export_name("ps", [*]f16, true);
+  @export_name("acc", [*]f32, true); @export_name("out", [*]f32, true); @export_name("tm", [*]u32, true); @export_name("f_init", fn()void); @export_name("f_run", fn()void);
+}

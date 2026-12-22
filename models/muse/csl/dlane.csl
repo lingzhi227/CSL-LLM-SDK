@@ -1,0 +1,100 @@
+// dlane.csl: west end of a row of the drafter (docs/drafter.md sections 4 and 5): takes the target's packets of its row from the lanes (csl/lane_in.csl) and, when a command asks for them, adds them to the row reduce.
+//
+// Command [C | P << 4, P0, seq_f | seq_e << 16]: the hidden vectors number seq_f .. seq_f + C - 1 of the row's sources, 32 f32 each, source after source; in strip 1 (two sources: the bus's, then the lane's) for P > 0 then,
+// in a reduce of its own as soon as it is there, the embedding number seq_e. A packet that has not come yet is waited for. This PE is the first of the row's reduce line, so it has a part in all other reduces of the row too: zeros.
+// The norms' factors that come on the same tree (csl/dctl.csl) are dropped. A command may come while the zeros of the pass before are still leaving: it waits.
+//
+// Host symbol: c32 (one word): the row's role as in csl/dcell.csl (bit 0 a part of a head; upper half: parts of the vocabulary).
+param memcpy_params;
+param NL: u16; param PM: u16;
+param RING: u16;                     // packets kept of every kind
+param rr; param rr_res;              // row reduce
+param tr; param tr_res;              // commands and factors
+param lane; param bus;               // csl/lane_in.csl
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const rrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = rr, .res = rr_res });
+const tree = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = tr, .res = tr_res });
+const in = @import_module("lane_in.csl", .{ .RING = RING, .lane = lane, .bus = bus, .notify = look });
+
+const NS: u16 = if (bus.on) 2 else 1;                // sources
+var c32 = @zeros([1]f32);
+var c32_ptr: [*]f32 = &c32;
+var role = @zeros([2]u16);
+var cmd = @zeros([3]u32);
+var buf: [64 * PM]f32 align(8) = @zeros([64 * PM]f32);
+var zero: [64 * PM]f32 align(8) = @zeros([64 * PM]f32);
+
+var drop = @zeros([(2 * NL + 2) * PM]u32);           // the factors of a pass
+var factors: bool = false;                           // the words that come on the tree are factors
+var busy: bool = false;                              // a pass is under way
+var held: bool = false;                              // a command waits for its end
+var waiting: bool = false;                           // for the hidden vectors of the command
+var e_next: bool = false;                            // the embedding follows them
+var e_waits: bool = false;                           // and is not there yet
+var C: u16 = 0; var P: u16 = 0; var seq_f: u16 = 0; var seq_e: u16 = 0;
+var l: u16 = 0; var part: u16 = 0; var mlp: bool = false;        // the next reduce: attention or MLP of layer l, then the parts of the vocabulary
+
+fn kind(s: u16) u16 { return if (NS == 2 and s == 0) 2 else 0; }              // of source s in lane_in.csl
+noinline fn widen(to: u16, k: u16, n: u16) void {
+  @fh2s(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &buf[to]), .extent = 32 }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, in.at(k, n)), .extent = 32 }));
+}
+fn look() void {                                     // are the packets there that the command waits for?
+  if (e_waits and in.has(1, seq_e)) { e_waits = false; widen(0, 1, seq_e); rrd.start_n(&buf, 32); return; }
+  if (!waiting) { return; }
+  const last = seq_f + C - 1;
+  if (!in.has(0, last)) { return; }
+  if (NS == 2) { if (!in.has(2, last)) { return; } }
+  waiting = false;
+  var to: u16 = 0;
+  for (@range(u16, NS)) |s| {
+    var c: u16 = 0;
+    while (c < C) : (c += 1) { widen(to, kind(s), seq_f + c); to += 32; }
+  }
+  rrd.start_n(&buf, to);
+}
+task tree_in() void {
+  if (factors) { factors = false; tree.arm_n(&cmd, 3); } else if (busy) { held = true; } else { command(); }
+}
+fn command() void {
+  const w0 = @as(u16, cmd[0]);
+  C = w0 & 15; P = w0 >> 4;
+  busy = true;
+  const p2 = @ptrcast([*]u16, &cmd);
+  seq_f = p2[4]; seq_e = p2[5];
+  l = 0; part = 0; mlp = false;
+  factors = true;
+  tree.arm_n(&drop, if (P > 0) (2 * NL + 2) * PM else PM);
+  e_next = NS == 2 and P > 0;
+  waiting = true;
+  look();
+}
+task gone() void {                                   // the last part has left: the embedding, the next zeros, or the next command
+  if (e_next) { e_next = false; e_waits = true; look(); return; }
+  while (l < NL) {
+    if (!mlp) { mlp = true; if ((role[0] & 1) != 0) { rrd.start_n(&zero, 24 * (C + P)); return; } }
+    mlp = false;
+    l += 1;
+    if (P > 0) { rrd.start_n(&zero, 48 * P); return; }
+  }
+  if (P > 0 and part < role[1]) { part += 1; rrd.start_n(&zero, 48 * (P - 1)); return; }
+  busy = false;
+  if (held) { held = false; command(); }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  const c = @ptrcast([*]u16, &c32);
+  role[0] = c[0]; role[1] = c[1];
+  if (!armed) { armed = true; in.start(); tree.arm_n(&cmd, 3); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+
+comptime {
+  @bind_local_task(tree_in, @get_local_task_id(tr_res.done));
+  @bind_local_task(gone, @get_local_task_id(rr_res.done));
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

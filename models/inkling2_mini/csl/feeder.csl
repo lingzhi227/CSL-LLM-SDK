@@ -1,0 +1,76 @@
+// feeder.csl: test only, stands in for a mid PE above the band (gen/pool.py's own layout). Per step it sends [tag, rq, rk, rv], waits, sends [32 sums] and takes 6 words.
+// All feeders begin a step together, as the mid PEs of a region do: when a PE has its result it passes a word on to its eastern neighbour, the last one calls all.
+// Host transfers are what a small simulation spends its time on, so the sums are made here: step n sends those of input base[n], times f[n]; of the results the host reads two check sums.
+// f_run works through ctl[0] steps. Host symbols: vin (u32): [input][rq, rk, rv | 32 sums];  plan (u32): [step][tag, base, f (f32)];  ctl (u32): [steps, pause in cycles];  vout (u32, f16 pairs): results [step][6];
+//   stats (u32): [a, b over all results since the load: a += word, b += a | cycles of the last step, from the first sum to the last result | the longest step of the launch].
+param memcpy_params;
+param N: u16;                        // steps per launch, at most
+param B: u16;                        // inputs
+param c;                             // .down .up;  .first .last .wi .wo .go: the feeders' own line
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const oq = @get_output_queue(2); const iq = @get_input_queue(2);
+const t_in = @get_local_task_id(8); const t_go = @get_local_task_id(9);
+const oq_w = @get_output_queue(3); const iq_w = @get_input_queue(3); const oq_go = @get_output_queue(4); const iq_go = @get_input_queue(4);
+var inp: [B * 35]u32 align(8) = @zeros([B * 35]u32);
+var plan: [N * 3]u32 align(8) = @zeros([N * 3]u32);
+var out = @zeros([N * 6]u32);
+var ctl = @zeros([2]u32);
+var stats = @zeros([4]u32);
+var rec: [4]u32 align(8) = @zeros([4]u32);
+var s: [32]f32 align(8) = @zeros([32]f32);
+var inp_ptr: [*]u32 = &inp; var plan_ptr: [*]u32 = &plan; var out_ptr: [*]u32 = &out; var ctl_ptr: [*]u32 = &ctl; var stats_ptr: [*]u32 = &stats;
+var step: u16 = 0;
+var begun: u32 = 0;
+var word = @zeros([1]u32);
+var t_words = @zeros([2]u32);
+fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn words(p: [*]u32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+task go() void {
+  @mov32(words(@ptrcast([*]u32, &out[6 * step]), 6), @get_dsd(fabin_dsd, .{ .extent = 6, .input_queue = iq }), .{ .async = true, .ut_id = @get_ut_id(3), .activate = t_in });
+  const p = @ptrcast([*]u32, &plan[3 * step]); const f = @ptrcast([*]f32, p);
+  const x = @ptrcast([*]u32, &inp[35 * @as(u16, p[1])]);
+  rec[0] = p[0]; rec[1] = x[0]; rec[2] = x[1]; rec[3] = x[2];
+  const sv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> s[i] });
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &s), .extent = 32 }), words(@ptrcast([*]u32, &x[3]), 32));
+  @fmuls(sv, sv, f[2]);
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 4, .output_queue = oq }), words(&rec, 4));
+  const t0 = now();
+  while (now() - t0 < ctl[1]) {}
+  begun = now();
+  @fmovs(@get_dsd(fabout_dsd, .{ .extent = 32, .output_queue = oq }), sv);
+}
+fn together() void {
+  const w = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> word[i] });
+  if (!c.first) { @mov32(w, @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = iq_w })); }
+  if (!c.last) {
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = oq_w }), w);
+    @mov32(w, @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = iq_go }), .{ .async = true, .ut_id = @get_ut_id(4), .activate = t_go });
+  } else { @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = oq_go }), w); @activate(t_go); }
+}
+task got() void {
+  stats[2] = now() - begun;
+  if (stats[2] > stats[3] or step == 0) { stats[3] = stats[2]; }
+  for (@range(u16, 6)) |i| { stats[0] += out[6 * step + i]; stats[1] += stats[0]; }
+  step += 1;
+  if (step < @as(u16, ctl[0])) { together(); return; }
+  step = 0;
+  sys_mod.unblock_cmd_stream();
+}
+fn f_init(op: i16) void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void { together(); }
+comptime {
+  @bind_local_task(got, t_in);
+  @bind_local_task(go, t_go);
+  @initialize_queue(oq, .{ .color = @get_color(c.down) });
+  @initialize_queue(iq, .{ .color = @get_color(c.up) });
+  if (!c.first) { @initialize_queue(iq_w, .{ .color = @get_color(c.wi) }); }
+  if (!c.last) { @initialize_queue(oq_w, .{ .color = @get_color(c.wo) }); @initialize_queue(iq_go, .{ .color = @get_color(c.go) }); } else { @initialize_queue(oq_go, .{ .color = @get_color(c.go) }); }
+  @export_symbol(inp_ptr, "vin");
+  @export_symbol(plan_ptr, "plan");
+  @export_symbol(out_ptr, "vout");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

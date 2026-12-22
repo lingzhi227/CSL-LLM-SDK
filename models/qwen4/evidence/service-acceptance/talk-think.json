@@ -1,0 +1,83 @@
+[
+ {
+  "question": "A train leaves at 9:40 and arrives at 13:05. How long is the journey?",
+  "answer": "## Working out the journey time\n\n**From 9:40 to 13:05**\n\nBreak it into easy steps:\n\n| Step | Time reached | Elapsed |\n|---|---|---|\n| Start | 9:40 | — |\n| Add 3 hours | 12:40 | 3 h |\n| Add 25 minutes | 13:05 | 3 h 25 min |\n\n**The journey takes 3 hours and 25 minutes** (205 minutes).",
+  "reasoning": "From 9:40 to 13:05.\n\n9:40 to 13:40 would be 4 hours. 13:05 is 35 minutes before 13:40, so 3 hours 25 minutes.\n\nCheck: 9:40 + 3h = 12:40, + 25 min = 13:05. Yes, 3 hours 25 minutes.",
+  "timings": {
+   "prompt_tokens": 58,
+   "cached_tokens": 0,
+   "prefill_s": 0.00388,
+   "decode_s": 0.12349,
+   "decode_tok_s": 1814.0,
+   "total_s": 0.1384
+  },
+  "context": {
+   "used": 282,
+   "max": 109392,
+   "left": 109110
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 58,
+   "completion_tokens": 225,
+   "total_tokens": 283,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  }
+ },
+ {
+  "question": "It stops four times for six minutes. How long does it move?",
+  "answer": "## Moving time\n\n**Total stops:** 4 × 6 minutes = **24 minutes**\n\n**Total journey:** 3 hours 25 minutes = 205 minutes\n\n**Time moving:** 205 − 24 = **181 minutes**\n\n181 minutes = **3 hours and 1 minute**",
+  "reasoning": "Total journey 3h25min = 205 minutes. Stops: 4 × 6 = 24 minutes. Moving time = 205 − 24 = 181 minutes = 3 hours 1 minute.",
+  "timings": {
+   "prompt_tokens": 307,
+   "cached_tokens": 282,
+   "prefill_s": 0.00245,
+   "decode_s": 0.06911,
+   "decode_tok_s": 1823.1,
+   "total_s": 0.0826
+  },
+  "context": {
+   "used": 433,
+   "max": 109392,
+   "left": 108959
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 307,
+   "completion_tokens": 127,
+   "total_tokens": 434,
+   "prompt_tokens_details": {
+    "cached_tokens": 282
+   }
+  }
+ },
+ {
+  "question": "It covers 420 km. What is its average speed while it moves, in km/h, to one decimal?",
+  "answer": "## Average speed while moving\n\n**Moving time:** 181 minutes = 181 ÷ 60 = 3.01667 hours\n\n**Speed:** 420 ÷ (181/60) = 420 × 60 ÷ 181 = 25 200 ÷ 181 = 139.2265…\n\n**≈ 139.2 km/h**\n\n*(For comparison, the average speed over the whole journey including stops would be 420 ÷ 3.41667 ≈ 122.9 km/h.)*",
+  "reasoning": "Moving time = 181 minutes = 181/60 hours = 3.016666... hours.\n\nSpeed = 420 / (181/60) = 420 × 60 / 181 = 25200/181 = 139.2265...\n\n181 × 139 = 25159. Remainder 41. 41/181 = 0.22652... So 139.2265 → 139.2 km/h.",
+  "timings": {
+   "prompt_tokens": 469,
+   "cached_tokens": 433,
+   "prefill_s": 0.00292,
+   "decode_s": 0.15657,
+   "decode_tok_s": 1845.8,
+   "total_s": 0.1711
+  },
+  "context": {
+   "used": 758,
+   "max": 109392,
+   "left": 108634
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 469,
+   "completion_tokens": 290,
+   "total_tokens": 759,
+   "prompt_tokens_details": {
+    "cached_tokens": 433
+   }
+  }
+ }
+]

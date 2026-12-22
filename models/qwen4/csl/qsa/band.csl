@@ -1,0 +1,402 @@
+// band.csl: row 0 of a pool, the way down (docs/qsa.md section 5, steps 1 to 3). One PE per cell column of the region;
+//   what it does with the column's two dims: link words from the mid PE [t | iq 4 x 2 | ik 2 | q 16 x 2 | k 2 x 2 | v 2
+//   x 2 | spare] (f32 sums; iq, ik on even columns only) times (1 + w), rotation (iq, q, k at t; ik at the first
+//   position of its block), f16
+//   index words [iq 2 x 4 | ik 2] (5) westward along the 8 even columns of a block of 16; its first column makes the
+//   index packet, which goes to both taps of the block sums of squares of the raw values [q 16 | k 2 | iq 4 | b 1 | t |
+//   place] (b: mean of the block's 4 raw index keys; t and its place from one column) along the row to the norm PE KV
+//   words [half 2][q 2 x 8 | k 2 | v 2] (20) westward along the 8 columns of a KV slice to the tap;  taps send [index
+//   packet | KV packet of head 0 | of head 1] down their trunk
+// The index words go first; nothing else runs before they are away. Angles and place of position t + 1 are made at the
+// end of step t (and again if another position comes).
+// Host symbol c32 (f32) [16]: 1 + w [iq 2 | ik 2 | q 2 | k 2], frequencies [q, index], scale of v (a power of two, so
+// that the f16 sums of weights times values stay in range; back.csl takes it out again)
+param memcpy_params;
+param LOOP: bool;
+param P;                             // .DR .DS: slot = (block DR) >> DS, .W
+// .even, .m (0 .. 7 of 16 columns), .c (0 .. 7 of a KV slice), .rq, .ri (a pair of q, k / of iq, ik rotates), .tag
+// (sends t and its place to the norm PE)
+param r;
+param c;                             // colours .link .ig_in .ig_out .im .kv_in .kv_out .down
+param q;
+param rope;                          // constants of rope_math
+param s_rd; param s_rd_res;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const srd = @import_module("../../../../framework/csl/lib/collectives.csl", .{ .cfg = s_rd, .res = s_rd_res });
+const rot: bool = r.rq or r.ri;
+const rm = @import_module(if (rot) "../../../../framework/csl/lib/rope_math.csl" else "none.csl",
+    if (rot) .{ .N = 3, .c = rope } else .{ .cfg = 0, .res = 0 });
+const TAP: bool = r.c == 0;
+const HEAD: bool = r.even and r.m == 0;              // first of 16 columns: makes the index packet
+const P1: u16 = 42;
+const P2: u16 = 80;
+const L1: u16 = 11;
+const L2: u16 = 41;
+const NS: u16 = 25;
+
+var c32 = @constants([16]f32, 1.0);
+// times: 0 index words of the link, 1 KV words taken up, 2 index packet leaves the tap, 3 all sent, 4 index words of
+// this column ready, 7 f_run
+var stats = @zeros([8]u32);
+var c_ptr: [*]f32 = &c32; var stats_ptr: [*]u32 = &stats;
+// [- | t | iq | ik], from 12 on [q | k | v | -]: every part starts even
+var lk: [L1 + 1 + L2 + 1]f32 align(16) = @zeros([L1 + 1 + L2 + 1]f32);
+const IQ: i16 = 2;
+const QQ: i16 = 12;
+const VV: i16 = 48;
+var ring: [32]f32 align(16) = @zeros([32]f32);       // raw index keys of 16 positions
+var sq: [NS + 1]f32 align(16) = @zeros([NS + 1]f32);
+var t32: [32]f32 align(16) = @zeros([32]f32);
+var cs: [6]f32 align(16) = @zeros([6]f32);
+var sn: [6]f32 align(16) = @zeros([6]f32);
+var th: [4]f32 align(16) = @zeros([4]f32);
+// factors of a pair: x0' = x0 [0] - x1 [1], x1' = x1 [2] + x0 [3]
+var rq = @zeros([4]f32);
+var rk = @zeros([4]f32);
+var ri = @zeros([4]f32);
+var rb = @zeros([4]f32);
+var ang: u32 = 0xFFFFFFFF; var place: u32 = 0;       // the position they belong to; page << 16 | slot of its block
+var w1: [if (HEAD) 2 * P1 else 10]f16 align(16) = @zeros([if (HEAD) 2 * P1 else 10]f16);
+var w2: [if (TAP) 320 else 40]f16 align(16) = @zeros([if (TAP) 320 else 40]f16);
+
+var tw = @zeros([2]u32);
+noinline fn now() void { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &tw)); }
+fn stamp(comptime k: u16) void { if (!LOOP) { now(); stats[k] = tw[0]; } }
+fn words(p: [*]f16, comptime at: u16, comptime n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &p[2 * at]), .extent = n });
+}
+
+fn fi(comptime iq: u16, comptime n: u16) fabin_dsd {
+  return @get_dsd(fabin_dsd, .{ .extent = n, .input_queue = @get_input_queue(iq) });
+}
+
+fn fo(comptime oq: u16, comptime n: u16) fabout_dsd {
+  return @get_dsd(fabout_dsd, .{ .extent = n, .output_queue = @get_output_queue(oq) });
+}
+
+const t_l = @get_local_task_id(q.t_l);
+const t_g = @get_local_task_id(q.t_g);
+const t_k = @get_local_task_id(q.t_k);
+const t_d = @get_local_task_id(q.t_d);
+const u_l = @get_ut_id(q.ut_l);
+const u_g = @get_ut_id(q.ut_g);
+const u_k = @get_ut_id(q.ut_k);
+const u_d = @get_ut_id(q.ut_d);
+
+// ---------------------------------------------------------------- the link
+var t: u32 = 0;
+var half: u16 = 0;
+var idx_out: bool = false;
+var kv_wait: bool = false;
+task link_in() void {
+  if (half == 0) {
+    half = 1;
+    @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &lk[12]), .extent = L2 }), fi(q.iq_l, L2),
+        .{ .async = true, .ut_id = u_l, .activate = t_l });
+    stamp(0);
+    t = @bitcast(u32, lk[1]);
+    prepare(t);
+    if (r.even) { index_words(); }
+  } else if (!r.even or idx_out) { kv_words(); } else { kv_wait = true; }
+}
+
+// one of the two dims of n pairs at x[at]
+fn el(comptime x: [*]f32, comptime at: i16, comptime n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> x[at + 2 * i] });
+}
+
+fn hv(comptime x: [*]f16, comptime at: i16, comptime n: u16) mem1d_dsd {
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> x[at + i] });
+}
+
+fn rotate(comptime at: i16, comptime n: u16, f: [*]f32) void {
+  const x0 = el(&lk, at, n);
+  const x1 = el(&lk, at + 1, n);
+  const p = el(&t32, 0, n);
+  const p1 = el(&t32, 1, n);
+  @fmuls(p, x1, f[1]); @fmuls(p1, x0, f[3]);
+  @fmuls(x0, x0, f[0]); @fmuls(x1, x1, f[2]);
+  @fsubs(x0, x0, p); @fadds(x1, x1, p1);
+}
+
+fn rotate1(at: u16, f: [*]f32) void {
+  const x0 = lk[at];
+  const x1 = lk[at + 1];
+  lk[at] = x0 * f[0] - x1 * f[1];
+  lk[at + 1] = x1 * f[2] + x0 * f[3];
+}
+
+noinline fn prepare(at: u32) void {                  // what depends on the position alone
+  if (ang == at) { return; }
+  ang = at;
+  if (HEAD or r.tag) {
+    const b = at >> 2;
+    const slot = (b * @as(u32, P.DR)) >> P.DS;
+    place = ((b - slot * @as(u32, P.W)) << 16) | slot;
+  }
+  if (rot) {
+    const f = @as(f32, @as(i32, at)); const b = @as(f32, @as(i32, at & 0xFFFFFFFC));
+    th[0] = c32[8] * f;
+    th[1] = c32[9] * f;
+    th[2] = c32[9] * b;
+    rm.cos_sin(1.0, &th, &cs, &sn);
+    if (r.rq) { pair(&rq, 4, 0); pair(&rk, 6, 0); }
+    if (r.ri) { pair(&ri, 0, 1); pair(&rb, 2, 2); }
+  }
+}
+
+fn pair(f: [*]f32, comptime w: u16, comptime a: u16) void {
+  f[0] = c32[w] * cs[a];
+  f[1] = c32[w + 1] * sn[3 + a];
+  f[2] = c32[w + 1] * cs[a];
+  f[3] = c32[w] * sn[3 + a];
+}
+
+var iq_raw: [8]f32 align(16) = @zeros([8]f32);
+noinline fn index_words() void {
+  const rp = @as(u16, t & 15);
+  ring[2 * rp] = lk[10]; ring[2 * rp + 1] = lk[11];
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> iq_raw[i] }),
+      @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> lk[IQ + i] }));
+  if (r.ri) { rotate(IQ, 4, &ri); rotate1(10, &rb); }
+  if (!r.ri) {
+    @fmuls(el(&lk, IQ, 4), el(&lk, IQ, 4), c32[0]);
+    @fmuls(el(&lk, IQ + 1, 4), el(&lk, IQ + 1, 4), c32[1]);
+    lk[10] = lk[10] * c32[2];
+    lk[11] = lk[11] * c32[3];
+  }
+  @fs2h(hv(&w1, 0, 4), el(&lk, IQ, 4)); @fs2h(hv(&w1, 4, 4), el(&lk, IQ + 1, 4));
+  @fs2h(hv(&w1, 8, 2), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> lk[10 + i] }));
+  stamp(4);
+  gk = 0;
+  gather();
+  // squares of the raw sums: iq per head, and the block's mean key when it is complete
+  @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> iq_raw[i] }),
+      @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> iq_raw[i] }),
+      @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> iq_raw[i] }));
+  @fadds(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> sq[18 + i] }), el(&iq_raw, 0, 4), el(&iq_raw, 1, 4));
+  sq[22] = 0.0;
+  if ((rp & 3) == 3) {
+    const a = 2 * (rp - 3);
+    const m0 = ((ring[a] + ring[a + 2]) + ring[a + 4]) + ring[a + 6];
+    const m1 = ((ring[a + 1] + ring[a + 3]) + ring[a + 5]) + ring[a + 7];
+    sq[22] = (m0 * m0 + m1 * m1) * 0.0625;
+  }
+}
+
+// the index words: own first, then those that come from the east;  the first column receives them behind its own and
+// sends the packet on
+var gk: u16 = 0;
+const FAR: u16 = if (r.even) 5 * (7 - r.m) else 1;   // words from farther columns
+noinline fn gather() void {
+  if (HEAD) {
+    gk = 1;
+    @mov32(words(&w1, if (HEAD) 5 else 0, FAR), fi(q.iq_g, FAR), .{ .async = true, .ut_id = u_g, .activate = t_g });
+  }
+  if (r.even and !HEAD) {
+    if (gk == 0) {
+      gk = if (r.m == 7) 2 else 1;
+      @mov32(fo(q.oq_g, 5), words(&w1, 0, 5), .{ .async = true, .ut_id = u_g, .activate = t_g });
+    }
+    else if (gk == 1) {
+      gk = 2;
+      if (r.m < 7) {
+        @mov32(fo(q.oq_g, FAR), fi(q.iq_g, FAR), .{ .async = true, .ut_id = u_g, .activate = t_g });
+      }
+    }
+    else { index_away(); }
+  }
+}
+
+task g_task() void {
+  if (HEAD) {
+    if (gk == 1) {
+      const w = @ptrcast([*]u32, &w1);
+      w[40] = t; w[41] = place;
+      gk = 2;
+      if (HEAD) { @mov32(fo(q.oq_i, P1), words(&w1, 0, P1), .{ .async = true, .ut_id = u_g, .activate = t_g }); }
+      idx_ready = true; down();
+    } else { index_away(); }
+  }
+  if (!HEAD) { gather(); }
+}
+
+noinline fn index_away() void {
+  idx_out = true;
+  ended(1);
+  if (kv_wait) {
+    kv_wait = false;
+    kv_words();
+  }
+}
+
+noinline fn kv_words() void {
+  stamp(1);
+  // squares: q per head, k per KV head
+  @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> t32[i] }),
+      @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> lk[QQ + i] }),
+      @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> lk[QQ + i] }));
+  @fadds(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> sq[i] }), el(&t32, 0, 16), el(&t32, 1, 16));
+  sq[16] = lk[44] * lk[44] + lk[45] * lk[45];
+  sq[17] = lk[46] * lk[46] + lk[47] * lk[47];
+  // (the reduction leaves partial sums in some PEs)
+  if (!r.even) { @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{5} -> sq[18 + i] }), 0.0); }
+  if (r.tag) {
+    sq[23] = @as(f32, @as(i32, t));
+    sq[24] = @as(f32, @as(i32, place));
+  } else {
+    sq[23] = 0.0;
+    sq[24] = 0.0;
+  }
+  srd.start(&sq);
+  if (r.rq) {
+    rotate(QQ, 16, &rq);
+    rotate1(44, &rk);
+    rotate1(46, &rk);
+  }
+  if (!r.rq) {
+    @fmuls(el(&lk, QQ, 16), el(&lk, QQ, 16), c32[4]);
+    @fmuls(el(&lk, QQ + 1, 16), el(&lk, QQ + 1, 16), c32[5]);
+    lk[44] = lk[44] * c32[6];
+    lk[46] = lk[46] * c32[6];
+    lk[45] = lk[45] * c32[7];
+    lk[47] = lk[47] * c32[7];
+  }
+  @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> lk[VV + i] }),
+      @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> lk[VV + i] }), c32[11]);
+  half_words(0); half_words(1);
+  kk = 0;
+  gather_kv();
+}
+
+fn half_words(comptime g: i16) void {                // [q dim 2 x head 8 | k 2 | v 2] f16 of a KV head
+  @fs2h(hv(&w2, 20 * g, 8), el(&lk, QQ + 16 * g, 8));
+  @fs2h(hv(&w2, 20 * g + 8, 8), el(&lk, QQ + 16 * g + 1, 8));
+  @fs2h(hv(&w2, 20 * g + 16, 2), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> lk[44 + 2 * g + i] }));
+  @fs2h(hv(&w2, 20 * g + 18, 2), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> lk[48 + 2 * g + i] }));
+}
+
+// the KV words, the same way along the 8 columns of a slice
+var kk: u16 = 0;
+const FARK: u16 = if (r.c < 7) 20 * (7 - r.c) else 1;
+noinline fn gather_kv() void {
+  if (TAP) {
+    @mov32(words(&w2, if (TAP) 20 else 0, FARK), fi(q.iq_k, FARK), .{ .async = true, .ut_id = u_k, .activate = t_k });
+  }
+  if (!TAP) {
+    if (kk == 0) {
+      kk = if (r.c == 7) 2 else 1;
+      @mov32(fo(q.oq_k, 20), words(&w2, 0, 20), .{ .async = true, .ut_id = u_k, .activate = t_k });
+    }
+    else if (kk == 1) {
+      kk = 2;
+      if (r.c < 7) {
+        @mov32(fo(q.oq_k, FARK), fi(q.iq_k, FARK), .{ .async = true, .ut_id = u_k, .activate = t_k });
+      }
+    }
+    else { ended(2); }
+  }
+}
+
+task k_task() void {
+  if (TAP) {
+    kv_ready = true;
+    down();
+  } else {
+    gather_kv();
+  }
+}
+
+// ---------------------------------------------------------------- the taps' trunk: index packet, KV packets
+var idx_ready: bool = !HEAD;  // (a tap that is not the first column passes the packet on from its queue as it comes)
+var wa = @zeros([if (TAP) 160 else 1]u32);            // (only for the shape of the descriptor)
+var kv_ready: bool = false;
+var d_busy: bool = false;
+var dk: u16 = 0;
+noinline fn down() void {
+  if (TAP) {
+    if (d_busy) { return; }
+    if (dk == 0) {
+      if (!idx_ready) { return; }
+      dk = 1;
+      d_busy = true;
+      stamp(2);
+      if (HEAD) { @mov32(fo(q.oq_d, P1), words(&w1, 0, P1), .{ .async = true, .ut_id = u_d, .activate = t_d }); }
+      if (!HEAD) { @mov32(fo(q.oq_d, P1), fi(q.iq_i, P1), .{ .async = true, .ut_id = u_d, .activate = t_d }); }
+    } else if (dk == 3) { ended(2); }
+    else if (kv_ready) {                             // [column 8][10 words] of KV head 0, then of head 1
+      dk += 1; d_busy = true;
+      const d4 = @get_dsd(mem4d_dsd, .{ .tensor_access = |a, i|{8, 10} -> wa[20 * a + i] });
+      @mov32(fo(q.oq_d, P2), @set_dsd_base_addr(d4, @ptrcast([*]u32, &w2[if (dk == 2) @as(u16, 0) else 20])),
+          .{ .async = true, .ut_id = u_d, .activate = t_d });
+      if (dk == 3) { kv_ready = false; }
+    }
+  }
+}
+
+task d_task() void { d_busy = false; down(); }
+
+// ---- end of the step: everything has left (the buffers are free), the sums are on their way
+var over: u16 = 0;
+const ALL: u16 = (if (r.even) @as(u16, 1) else 0) | 2 | 4;
+task s_done() void { ended(4); }
+noinline fn ended(b: u16) void {
+  over = over | b;
+  if (over != ALL) { return; }
+  stamp(3);
+  over = 0;
+  half = 0;
+  idx_out = false;
+  dk = 0;
+  idx_ready = !HEAD;
+  start_step();
+  prepare(t + 1);
+}
+
+noinline fn start_step() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &lk[1]), .extent = L1 }), fi(q.iq_l, L1),
+      .{ .async = true, .ut_id = u_l, .activate = t_l });
+  if (TAP and !HEAD) { down(); }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) {
+    armed = true;
+    start_step();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void { stamp(7); sys_mod.unblock_cmd_stream(); }
+
+comptime {
+  @comptime_assert(!r.even or r.m < 8);
+  @bind_local_task(link_in, t_l);
+  @bind_local_task(k_task, t_k);
+  @bind_local_task(s_done, @get_local_task_id(s_rd_res.done));
+  @initialize_queue(@get_input_queue(q.iq_l), .{ .color = @get_color(c.link) });
+  if (r.even) {
+    @bind_local_task(g_task, t_g);
+    if (r.m < 7) { @initialize_queue(@get_input_queue(q.iq_g), .{ .color = @get_color(c.ig_in) }); }
+    if (r.m > 0) {
+      @initialize_queue(@get_output_queue(q.oq_g), .{ .color = @get_color(c.ig_out) });
+    } else {
+      @initialize_queue(@get_output_queue(q.oq_i), .{ .color = @get_color(c.im) });
+    }
+  }
+  if (r.c < 7) { @initialize_queue(@get_input_queue(q.iq_k), .{ .color = @get_color(c.kv_in) }); }
+  if (r.c > 0) { @initialize_queue(@get_output_queue(q.oq_k), .{ .color = @get_color(c.kv_out) }); }
+  if (TAP) {
+    @bind_local_task(d_task, t_d);
+    @initialize_queue(@get_output_queue(q.oq_d), .{ .color = @get_color(c.down) });
+    if (!HEAD) { @initialize_queue(@get_input_queue(q.iq_i), .{ .color = @get_color(c.im) }); }
+  }
+  @export_symbol(c_ptr, "c32");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

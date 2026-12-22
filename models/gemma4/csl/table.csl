@@ -1,0 +1,160 @@
+// table.csl: vocabulary PE. Holds NT tokens' rows of the tied embedding, 64 of their values (docs/design.md section 8). The strip beside the regions is TC = hidden / 64 of them wide.
+//
+// Embedding: [token id, tag] comes to all PEs from the driver. The PEs whose row it is give its 64 values to the column reduce, all others zeros. The root row scales the sums (the
+//   embedding's factor) and sends them to the first region's stream PEs, 16 values to each of four, on four lanes; the tag goes along as a 17th word to the one stream PE that takes it.
+// Head: [64 x f16], the normalized hidden vector's share of this column, comes down the column (the PE at the root row gets it on a lane from csl/merge.csl and sends it up and down);
+//   NT products, exact, one f32 rounding per add, inputs in order; the row reduce brings them to the row's pick PE (csl/pick.csl).
+//   The products go on in four pieces, so that an id does not wait for all of them.
+// Both run on their own, one position after the other.
+//
+// Host symbols: w (f16 pairs): [value 64][token NT];  ctl (u32): [first token, or 0xFFFFFFFF: this PE holds none], read by f_init(0); stats: last TSC of 0 head packet in, 1 products done, 2 id in; counts of
+//   4 head packets, 5 logits out, 6 ids, 7 embeddings done.
+param memcpy_params;
+param NT: u16;
+param SCALE: f32;
+param c_id: u16;                     // [id, tag] from the driver
+param x_mc; param x_mc_res;          // the head's packet along the column: receiver, or root
+param xl; param xl_res;              // root: the lane it comes in on: .on .c; .iq .ut .t
+param r_rd; param r_rd_res;          // the logits along the row
+param e_rd; param e_rd_res;          // the embedding along the column
+param ln; param ln_res;              // root of the embedding: .on, .c (four lanes), .tag (which lane takes the tag too, 4: none); .oq .ut .t (four each)
+param res;                           // .iq_id .ut_id .t_id .t_go
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const xmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = x_mc, .res = x_mc_res });
+const rrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = r_rd, .res = r_rd_res });
+const erd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = e_rd, .res = e_rd_res });
+
+const D: u16 = 64;
+var w: [D * NT]u16 align(8) = @zeros([D * NT]u16);    // f16
+var ctl = @zeros([1]u32);
+var stats = @zeros([8]u32);
+var w_ptr: [*]u16 = &w; var ctl_ptr: [*]u32 = &ctl; var stats_ptr: [*]u32 = &stats;
+
+var x = @zeros([D / 2]u32);
+var acc: [NT]f32 align(8) = @zeros([NT]f32);
+var id = @zeros([2]u32);
+var e: [D + 1]f32 align(8) = @zeros([D + 1]f32);
+var lo: u32 = 0;
+var holds: bool = false;
+
+var t_words = @zeros([2]u32);
+noinline fn now() u32 {
+  tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+  return t_words[0];
+}
+
+// ---- head ----
+const t_x = @get_local_task_id(x_mc_res.done);
+const t_go = @get_local_task_id(res.t_go);
+fn next_x() void {
+  if (xl.on) {
+    @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D / 2} -> x[i] }), @get_dsd(fabin_dsd, .{ .extent = D / 2, .input_queue = @get_input_queue(if (xl.on) xl_res.iq else 2) }),
+           .{ .async = true, .ut_id = @get_ut_id(if (xl.on) xl_res.ut else 2), .activate = t_xl });
+  } else { xmc.arm(&x); }
+}
+const t_xl = @get_local_task_id(if (xl.on) xl_res.t else res.t_go);
+task from_lane() void { if (xl.on) { xmc.send(&x); } }          // the root: up and down the column, then its own share
+
+const g_dst = @get_dsr(dsr_dest, 2);
+const g_acc = @get_dsr(dsr_src0, 2);
+const g_col = @get_dsr(dsr_src1, 2);
+fn mac(v: f16) void { @fmachs(g_dst, g_acc, g_col, v); }
+var piece: u16 = 0;
+task got_x() void {
+  stats[0] = now(); stats[4] += 1;
+  if (!holds) { next_x(); return; }                  // the driver's row
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NT} -> acc[i] }), 0.0);
+  const o = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NT} -> acc[i] });
+  @load_to_dsr(g_dst, o, .{ .save_address = false });
+  @load_to_dsr(g_acc, o, .{ .save_address = false });
+  @load_to_dsr(g_col, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NT} -> w[i] }), .{ .save_address = true });      // walks through the columns
+  piece = 0;
+  @activate(t_go);
+}
+task products() void {
+  const xs = @ptrcast([*]f16, &x);
+  @map(mac, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &xs[D / 4 * piece]), .extent = D / 4 }));
+  piece += 1;
+  if (piece < 4) { @activate(t_go); return; }
+  stats[1] = now();
+  rrd.start(&acc);
+}
+task logits_out() void { stats[5] += 1; next_x(); }
+
+// ---- embedding ----
+const t_id = @get_local_task_id(res.t_id);
+fn next_id() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> id[i] }), @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(res.iq_id) }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_id), .activate = t_id });
+}
+task got_id() void {
+  stats[2] = now(); stats[6] += 1;
+  const v = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> e[i] });
+  if (holds and id[0] >= lo and id[0] < lo + NT) {
+    const row = @as(u16, id[0] - lo);
+    @fh2s(v, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &w[row]), .extent = D, .stride = @as(i16, NT) }));
+  } else { @fmovs(v, 0.0); }
+  erd.start(&e);
+}
+var lanes: u16 = 0;
+fn lane(comptime k: u16) void {
+  const n: u16 = if (ln.tag == k) 17 else 16;
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = n, .output_queue = @get_output_queue(if (ln.on) ln_res.oq[k] else 2) }),
+         @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> sent[17 * @as(i16, k) + i] }), .{ .async = true, .ut_id = @get_ut_id(if (ln.on) ln_res.ut[k] else 2), .activate = @get_local_task_id(if (ln.on) ln_res.t[k] else res.t_id) });
+}
+var sent = @zeros([if (ln.on) 68 else 1]u32);
+task embedded() void {
+  stats[7] += 1;
+  if (ln.on) {
+    @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> e[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> e[i] }), SCALE);
+    @mov32(@get_dsd(mem4d_dsd, .{ .tensor_access = |k, i|{4, 16} -> sent[17 * k + i] }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &e), .extent = D }));
+    if (ln.tag < 4) { sent[17 * ln.tag + 16] = id[1]; }
+    lanes = 4;
+    lane(0); lane(1); lane(2); lane(3);
+  } else { next_id(); }
+}
+// (a task per lane: two ends at the same time would activate one task once)
+task lane0() void { lane_out(); }
+task lane1() void { lane_out(); }
+task lane2() void { lane_out(); }
+task lane3() void { lane_out(); }
+fn lane_out() void {
+  lanes -= 1;
+  if (lanes == 0) { next_id(); }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) {
+    armed = true;
+    lo = ctl[0];
+    holds = lo != 0xFFFFFFFF;
+    next_x();
+    next_id();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+
+comptime {
+  @bind_local_task(got_x, t_x);
+  @bind_local_task(products, t_go);
+  @bind_local_task(logits_out, @get_local_task_id(r_rd_res.done));
+  @bind_local_task(got_id, t_id);
+  @bind_local_task(embedded, @get_local_task_id(e_rd_res.done));
+  @initialize_queue(@get_input_queue(res.iq_id), .{ .color = @get_color(c_id) });
+  if (xl.on) { @bind_local_task(from_lane, t_xl); @initialize_queue(@get_input_queue(xl_res.iq), .{ .color = @get_color(xl.c) }); }
+  if (ln.on) {
+    @bind_local_task(lane0, @get_local_task_id(ln_res.t[0])); @bind_local_task(lane1, @get_local_task_id(ln_res.t[1]));
+    @bind_local_task(lane2, @get_local_task_id(ln_res.t[2])); @bind_local_task(lane3, @get_local_task_id(ln_res.t[3]));
+    for ([4]u16{ 0, 1, 2, 3 }) |k| { @initialize_queue(@get_output_queue(ln_res.oq[k]), .{ .color = @get_color(ln.c[k]) }); }
+  }
+  @export_symbol(w_ptr, "w");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

@@ -1,0 +1,116 @@
+// dctl.csl: centre PE of the drafter, where the row PEs' column meets the mid row (docs/drafter.md section 5). One per drafter.
+//
+// A pass: the driver's command [C | P << 4, P0, seq_f | seq_e << 16] comes in and goes out at once into a tree of routers that reaches the mid PEs, the row PEs and the lane PEs. Then, for every norm in turn, the sums of
+// squares S of the positions come in from the mid PEs and r = 1 / sqrt(S k + e) goes into the same tree, PM words, for the row PEs: first the features, then (P > 0) two per layer and the last one. At the end the row PEs' keys
+// [13 bits of the score | 18 bits of the token] of the P - 1 positions arrive, the largest of every position; the tokens go to the driver in 6 words, the drafts first.
+//
+// Host symbols: c32 (f32): [k of the features, k of the hidden values, e]; stats (u32): time stamps of the last pass: 0 command, 1 + n sums of norm n, then keys in.
+param memcpy_params;
+param NL: u16;
+param PM: u16;                       // most positions of a block, and of context in a pass
+param nr; param nr_res;              // root of the reduce on the mid row
+param xr; param xr_res;              // root of the maximum along the row PEs' column (framework/csl/lib/reduce_op.csl)
+param tr; param tr_res;              // the tree: commands and factors
+param io; param io_res;              // driver: .cmd .dr (colors); .iq .ut .t  .oq .ut_dr .t_dr
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const nrd = @import_module("lib/reduce_stream.csl", .{ .cfg = nr, .res = nr_res });
+const xrd = @import_module("../../../framework/csl/lib/reduce_op.csl", .{ .cfg = xr, .res = xr_res });
+const tree = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = tr, .res = tr_res });
+
+const BLOCK: u16 = 6;                                // words of an answer
+var c32: [4]f32 align(8) = @zeros([4]f32);
+var stats = @zeros([2 * NL + 4]u32);
+var c32_ptr: [*]f32 = &c32; var stats_ptr: [*]u32 = &stats;
+
+var cmd = @zeros([3]u32);
+var ss: [PM]f32 align(8) = @zeros([PM]f32);
+var r: [PM]f32 align(8) = @zeros([PM]f32);
+var keys: [PM]f32 align(8) = @zeros([PM]f32);        // (PM - 1 of them)
+var out = @zeros([BLOCK]u32);
+var P: u16 = 0;
+var norms: u16 = 0;                                  // of this pass
+var n: u16 = 0;                                      // the one whose sums come next
+var sending: bool = false;                           // the tree is in use
+var held: bool = false;                              // the next factors wait for that
+
+var t_words = @zeros([2]u32);
+fn stamp(k: u16) void { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[k] = t_words[0]; }
+
+const t_cmd = @get_local_task_id(io_res.t);
+const t_dr = @get_local_task_id(io_res.t_dr);
+fn receive() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3} -> cmd[i] }), @get_dsd(fabin_dsd, .{ .extent = 3, .input_queue = @get_input_queue(io_res.iq) }),
+         .{ .async = true, .ut_id = @get_ut_id(io_res.ut), .activate = t_cmd });
+}
+task command() void {
+  stamp(0);
+  P = @as(u16, cmd[0]) >> 4;
+  norms = if (P > 0) 2 * NL + 2 else 1;
+  n = 0;
+  sending = true;
+  tree.send_n(&cmd, 3);
+  nrd.start(&ss);
+}
+
+noinline fn rsqrt(x: f32) f32 {                      // a bit-trick start, three Newton steps
+  var y = @bitcast(f32, @as(u32, 0x5F3759DF) - (@bitcast(u32, x) >> 1));
+  const hx = x * 0.5;
+  for (@range(u16, 3)) |_| {
+    const yy = y * y;
+    const hyy = hx * yy;
+    const c = 1.5 - hyy;
+    y = y * c;
+  }
+  return y;
+}
+task sums_in() void {
+  stamp(1 + n);
+  if (sending) { held = true; return; }
+  factors();
+}
+fn factors() void {
+  const k = if (n == 0) c32[0] else c32[1];
+  for (@range(u16, PM)) |p| { const s = ss[p] * k; r[p] = rsqrt(s + c32[2]); }
+  n += 1;
+  if (n < norms) { nrd.start(&ss); }
+  sending = true;
+  tree.send_n(@ptrcast([*]u32, &r), PM);
+}
+task tree_gone() void {
+  sending = false;
+  if (held) { held = false; factors(); return; }
+  if (n < norms) { return; }
+  if (P == 0) { receive(); return; }
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{PM} -> keys[i] }), 0.0);
+  xrd.start(&keys, true);
+}
+task keys_in() void {
+  stamp(1 + n);
+  for (@range(u16, PM - 1)) |p| { out[p] = @bitcast(u32, keys[p]) & 0x3FFFF; }
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = BLOCK, .output_queue = @get_output_queue(io_res.oq) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{BLOCK} -> out[i] }),
+         .{ .async = true, .ut_id = @get_ut_id(io_res.ut_dr), .activate = t_dr });
+}
+task answered() void { receive(); }
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) { armed = true; tsc.enable_tsc(); receive(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+
+comptime {
+  @bind_local_task(command, t_cmd);
+  @bind_local_task(answered, t_dr);
+  @bind_local_task(tree_gone, @get_local_task_id(tr_res.done));
+  @bind_local_task(sums_in, @get_local_task_id(nr_res.done));
+  @bind_local_task(keys_in, @get_local_task_id(xr_res.done));
+  @initialize_queue(@get_input_queue(io_res.iq), .{ .color = @get_color(io.cmd) });
+  @initialize_queue(@get_output_queue(io_res.oq), .{ .color = @get_color(io.dr) });
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

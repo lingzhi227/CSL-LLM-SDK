@@ -1,0 +1,37 @@
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+var x: [64]f16 align(16) = @zeros([64]f16);
+var out: [64]f16 align(16) = @zeros([64]f16);
+var tm = @zeros([8]u32);
+const s16 = @import_module("../../csl/sig16.csl", .{ .N = 16, .x = &x, .out = &out });
+const s32 = @import_module("../../csl/sig16.csl", .{ .N = 32, .x = &x, .out = &out });
+const s64 = @import_module("../../csl/sig16.csl", .{ .N = 64, .x = &x, .out = &out });
+var x_ptr: [*]f16 = &x;
+var out_ptr: [*]f16 = &out;
+var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run(n: i16) void {
+  tm[0] = now();
+  if (n == 64) {
+    s64.sigma();
+  } else if (n == -64) {
+    s64.sigma_up();
+  } else if (n == 32) {
+    s32.sigma();
+  } else {
+    s16.sigma();
+  }
+  tm[1] = now();
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(x_ptr, "x");
+  @export_symbol(out_ptr, "out");
+  @export_symbol(tm_ptr, "tm");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

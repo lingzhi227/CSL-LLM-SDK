@@ -1,0 +1,92 @@
+// table.csl: table PE of the vocabulary strip: 48 hidden values of NT tokens, of the embedding and of the head (docs/vocab.md).
+//
+// Embedding: [token | tag] comes to all table PEs from the driver. The row that holds the token puts its 48 values into the column reduce, all others zeros; csl/edge.csl has the sum.
+// Head: 24 words, 48 f16 of the head's input, come along the column from the edge PE. NT sums of 48 products (f16 x f16 exact, one f32 rounding per addition, inputs in order), then the row reduce to csl/pick.csl.
+//   The products go on in four pieces, so that a token or the second half of a reduce does not wait for all of them.
+// Both run on their own, one position after the other: back-pressure only.
+//
+// Host symbols: w (f16 pairs): the embedding [token NT][value 48], then the head [value 48][token NT];  ctl (u32): [first token], read by f_init;  stats: TSC of 0 head packet in, 1 sums made, 2 token in, 3 its values gone; counts of 4 packets, 5 tokens.
+param memcpy_params;
+param NT: u16;
+param c_id: u16;
+param x_mc; param x_mc_res;          // the head's input along the column: receiver
+param r_rd; param r_rd_res;          // the sums along the row
+param e_rd; param e_rd_res;          // the embedding along the column
+param res;                           // .iq_id .ut_id .t_id .t_go
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const xmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = x_mc, .res = x_mc_res });
+const rrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = r_rd, .res = r_rd_res });
+const erd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = e_rd, .res = e_rd_res });
+const pr = @import_module("lib/products.csl");
+
+const D: u16 = 48;
+const PIECE: u16 = D / 4;
+var w: [2 * D * NT]u16 align(8) = @zeros([2 * D * NT]u16);
+var ctl = @zeros([1]u32);
+var stats = @zeros([6]u32);
+var w_ptr: [*]u16 = &w; var ctl_ptr: [*]u32 = &ctl; var stats_ptr: [*]u32 = &stats;
+
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+
+// ---- head ----
+var x = @zeros([D / 2]u32);
+var acc: [NT]f32 align(8) = @zeros([NT]f32);
+var piece: u16 = 0;
+const t_go = @get_local_task_id(res.t_go);
+task got_x() void {
+  stats[0] = now(); stats[4] += 1;
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NT} -> acc[i] }), 0.0);
+  piece = 0;
+  @activate(t_go);
+}
+task products() void {
+  const xs = @ptrcast([*]f16, &x);
+  pr.run(&acc, NT, @ptrcast([*]u16, &w[D * NT + PIECE * NT * piece]), @ptrcast([*]f16, &xs[PIECE * piece]), PIECE);
+  piece += 1;
+  if (piece < 4) { @activate(t_go); return; }
+  stats[1] = now();
+  rrd.start(&acc);
+}
+task sums_gone() void { xmc.arm(&x); }
+
+// ---- embedding ----
+var id = @zeros([2]u32);
+var e: [D]f32 align(8) = @zeros([D]f32);
+const t_id = @get_local_task_id(res.t_id);
+fn next_id() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> id[i] }), @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(res.iq_id) }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_id), .activate = t_id });
+}
+task got_id() void {
+  stats[2] = now(); stats[5] += 1;
+  const v = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> e[i] });
+  const k = id[0] - ctl[0];                          // (below the first token: a large number)
+  if (k < @as(u32, NT)) { @fh2s(v, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &w[D * @as(u16, k)]), .extent = D })); }
+  else { @fmovs(v, 0.0); }
+  erd.start(&e);
+}
+task e_gone() void { stats[3] = now(); next_id(); }
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) { armed = true; tsc.enable_tsc(); xmc.arm(&x); next_id(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+
+comptime {
+  @bind_local_task(got_x, @get_local_task_id(x_mc_res.done));
+  @bind_local_task(products, t_go);
+  @bind_local_task(sums_gone, @get_local_task_id(r_rd_res.done));
+  @bind_local_task(got_id, t_id);
+  @bind_local_task(e_gone, @get_local_task_id(e_rd_res.done));
+  @initialize_queue(@get_input_queue(res.iq_id), .{ .color = @get_color(c_id) });
+  @export_symbol(w_ptr, "w");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

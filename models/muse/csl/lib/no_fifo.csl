@@ -1,0 +1,3 @@
+// no_fifo.csl: in the place of fifo32.csl in a PE that does not need one
+param n: u16;
+param id: u16;

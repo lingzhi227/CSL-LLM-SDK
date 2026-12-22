@@ -1,0 +1,348 @@
+// att.csl: what a slice of the pool stores, in FP8, and its kernels (no fabric, no tasks; twin: ref/qsa_engine.py
+// enc_*, index_sums, score_chunk, value_chunk; tests/micro/run_qsa_att.py at the production number of slots).
+//
+// Storage of a slot = a block of 4 positions, E4M3 bytes, two per word [hi | lo], the long dimension (slots) contiguous
+// where a kernel walks over it, so that no stride depends on the number of slots (design.md rule 7):
+//   kv (u16) [slot][K: pair 8][position 4], [V: position 4][pair 8]:  pair p = dims p (hi) and p + 8 (lo);   ex (u16)
+//     [slot][2]: exponents [K hi dims << 8 | K lo dims], [V ..]: a power of two per 32 values
+//   ix (u16) [pair 8][slot of the index group SG]: index keys, the same pairing of 16 dims;   is (f16) [SG]: their
+//     power of two (16 values)
+// An E4M3 number with its exponent field taken as an f16's is 2^-8 times its value (subnormal ones included), so a byte
+// becomes an f16 by two shifts and a mask; the stored power of two contains the 2^8.
+// The newest block of the page stays in f16 (raw), K with its norm factor; it is written to kv when its 4th position
+// has been attended.
+param SF: u16; param SG: u16;
+
+const NH: u16 = 8;
+const D: u16 = 16;
+const CP: u16 = 16;
+const CN: u16 = NH * CP;
+const MASK: u16 = 0xBF80;                            // sign, exponent field 0xxxx, 3 bits of the fraction
+var kv: [SF * 64]u16 align(16) = @zeros([SF * 64]u16);
+var ex = @zeros([SF * 2]u16);
+var ix: [8 * SG]u16 align(16) = @zeros([8 * SG]u16);
+var is: [SG + (SG & 1)]f16 align(16) = @zeros([SG + (SG & 1)]f16);
+// [K: dim 16][position 4], [V: dims 0 .. 7, 8 .. 15][position 4][dim 8] of the newest block: 4 x 32 values that share a
+// power of two
+var raw: [8 * D]f16 align(16) = @zeros([8 * D]f16);
+var p1: [2 * 42]f16 align(16) = @zeros([2 * 42]f16);  // index packet [m 8][iq dim 2 x head 4 | ik 2] | t | place
+var p2: [2 * 80]f16 align(16) = @zeros([2 * 80]f16);             // KV packet [column 8][q dim 2 x head 8 | k 2 | v 2]
+var part: [4 * 16]f16 align(16) = @zeros([4 * 16]f16);           // index values of the block's positions
+var rq = @zeros([NH]f16);                                        // factor of every head's scores
+var any = @zeros([NH]u16);
+// K of a chunk [dim][position 16], later its V [position 16][dim];  index sums [head 4][slot] from element 4 on;  f32
+// partial sums
+var gc: [2 * CN + 8]f16 align(16) = @zeros([2 * CN + 8]f16);
+// scores f16 from element 4 on (two sources of an operation: 4 words apart);  raw words of V;  a row pair of index keys
+var tmp: [CN + 4]f16 align(16) = @zeros([CN + 4]f16);
+// scores of two chunks;  index sums [slot][head 4]: those of the first slots lie together
+var score: [2 * CN]f32 align(16) = @zeros([2 * CN]f32);
+var a16: [8 * D]f16 align(16) = @zeros([8 * D]f16);
+var acc: [8 * D]f32 align(16) = @zeros([8 * D]f32);
+const z16 = [1]f16{0.0};
+const z32 = [1]f32{0.0};
+var zero16 = z16;
+var zero32 = z32;
+var e4 = @zeros([8]f16);                                         // powers of two of a chunk's blocks [hi 4 | lo 4]
+
+fn h_at(p: [*]f16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn u_at(p: [*]u16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn s_at(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn at(p: [*]f16, i: u16) [*]f16 { return @ptrcast([*]f16, &p[i]); }
+fn bits(p: [*]f16) [*]u16 { return @ptrcast([*]u16, p); }
+
+// registers: few, because every asynchronous operation of the program takes one of its own; what is not loaded once is
+//   loaded where it is used
+const g_d = @get_dsr(dsr_dest, 7);
+const g_a = @get_dsr(dsr_src0, 7);
+const g_v = @get_dsr(dsr_src1, 7);
+const g_x = @get_xdsr(10);
+const g_y = @get_xdsr(11);
+const k_d = @get_dsr(dsr_dest, 2);
+const k_a = @get_dsr(dsr_src0, 2);
+const k_v = @get_dsr(dsr_src1, 2);
+const w_d = @get_dsr(dsr_dest, 4);
+const w_z = @get_dsr(dsr_src0, 4);
+const w_s = @get_dsr(dsr_src1, 4);
+// high halves of acc and of the partial sums, loaded once
+const ha_d = @get_dsr(dsr_dest, 5);
+const ha_a = @get_dsr(dsr_src0, 5);
+const hp_d = @get_dsr(dsr_dest, 6);
+const hp_a = @get_dsr(dsr_src0, 6);
+const row = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CP} -> tmp[4 + i] });
+comptime {
+  @load_to_dsr(w_z, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CP} -> zero32[0] }), .{ .save_address = false });
+}
+
+var prt: [*]f32 = &zero32;                           // partial sums of a chunk: in gc, which is free by then
+fn high(p: [*]f32) mem1d_dsd {
+  return @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, p), .extent = 8 * D,
+      .stride = 2 }), 1, u16);
+}
+
+noinline fn init() void {
+  prt = @ptrcast([*]f32, &gc[4]);
+  const a = high(&acc); const p = high(prt);
+  @load_to_dsr(ha_d, a, .{ .save_address = false });
+  @load_to_dsr(ha_a, a, .{ .save_address = false });
+  @load_to_dsr(hp_d, p, .{ .save_address = false });
+  @load_to_dsr(hp_a, p, .{ .save_address = false });
+}
+
+// ---------------------------------------------------------------- storing
+var nk: [D]f32 align(16) = @zeros([D]f32);
+// K (times its norm factor f) and V of the newest position, position qp of its block, in f16
+noinline fn store(qp: u16, f: f32) void {
+  const v = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> nk[i] });
+  @fh2s(v, @get_dsd(mem4d_dsd, .{ .tensor_access = |u, e|{8, 2} -> p2[20 * u + 16 + e] }));
+  @fmuls(v, v, f);
+  @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = at(&raw, qp), .extent = D, .stride = 4 }), v);
+  @fmovh(@set_dsd_base_addr(@get_dsd(mem4d_dsd, .{ .tensor_access = |g, i|{2, 8} -> raw[32 * g + i] }),
+      at(&raw, 64 + 8 * qp)), @get_dsd(mem4d_dsd, .{ .tensor_access = |u, e|{8, 2} -> p2[20 * u + 18 + e] }));
+}
+
+// 32 values -> E4M3 and a power of two:  e: the largest lies in [2^(e - 16), 2^(e - 15));  code = value 2^(15 - e)
+// rounded to 3 bits of the fraction (to even), at an f16's bits 13 .. 7;  value = code 2^(e - 15)
+const eb = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> tmp[i] });
+const ea = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> tmp[36 + i] });
+const ec = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> tmp[72 + i] });
+var top: u16 = 0;
+fn larger(x: u16) void { if (x > top) { top = x; } }
+noinline fn group() u16 {                            // tmp[0 .. 31] -> its bytes (one per 16 bits);  returns e
+  @and16(ea, eb, 0x7FFF);
+  top = 0; @map(larger, u_at(bits(at(&tmp, 36)), 32));
+  var e = (top >> 10) + 1; if (e > 29) { e = 29; }
+  @fmulh(eb, eb, @bitcast(f16, (30 - e) << 10));
+  @and16(ea, eb, 0x7FFF);
+  // (m + 0x3F + (m div 128) mod 2) div 128
+  @slr16(ec, ea, 7);
+  @and16(ec, ec, 1);
+  @add16(ea, ea, ec);
+  @add16(ea, ea, 0x3F);
+  @slr16(ea, ea, 7);
+  @slr16(eb, eb, 8);
+  @and16(eb, eb, 0x80);
+  @or16(eb, eb, ea);
+  return e;
+}
+
+// the newest block is complete: raw -> kv, in 4 parts u: K dims 0 .. 7 (high bytes), dims 8 .. 15 (low bytes), V the
+// same
+noinline fn encode(slot: u16, u: u16) void {
+  const x = 2 * slot + (u >> 1);
+  @fmovh(eb, h_at(at(&raw, 32 * u), 32));
+  const e = group(); const w = u_at(@ptrcast([*]u16, &kv[32 * x]), 32);
+  if ((u & 1) == 0) {
+    @sll16(w, eb, @as(u16, 8));
+    ex[x] = e << 8;
+  } else {
+    @or16(w, w, eb);
+    ex[x] |= e;
+  }
+}
+
+// the index values of a position; after the 4th the mean is the block's key, number e of this group
+noinline fn store_index(e: u16, qp: u16) void {
+  @fmovh(h_at(at(&part, 16 * qp), 16), @get_dsd(mem4d_dsd, .{ .tensor_access = |m, i|{8, 2} -> p1[10 * m + 8 + i] }));
+  if (qp < 3) { return; }
+  const sum = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> tmp[i] });
+  @fmovh(eb, 0.0);
+  @faddh(sum, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> part[i] }),
+      @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> part[16 + i] }));
+  @faddh(sum, sum, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> part[32 + i] }));
+  @faddh(sum, sum, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> part[48 + i] }));
+  @fmulh(sum, sum, @as(f16, 0.25));
+  is[e] = @bitcast(f16, group() << 10);
+  const hi = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> tmp[i] });
+  @sll16(hi, hi, @as(u16, 8)); @or16(hi, hi, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> tmp[8 + i] }));
+  var w: [*]u16 = bits(&tmp);
+  var o = @ptrcast([*]u16, &ix[e]);
+  var p: u16 = 8;
+  // (one word per row: no stride that depends on the number of slots)
+  while (p > 0) : (p -= 1) {
+    o[0] = w[0];
+    w = @ptrcast([*]u16, &w[1]);
+    o = @ptrcast([*]u16, &o[SG]);
+  }
+}
+
+// ---- index sums of the group's first L slots, also of those that do not exist yet:  score[slot][head] = 2^.. sum over
+// the dims of iq[dim][head] key[dim][slot]
+fn mac(x: f16) void { @fmach(k_d, k_a, k_v, x); }
+fn index_dim(comptime L: u16, comptime o: i16, q: [*]f16) void {
+  const r = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{L} -> gc[4 + i] });                // walks over the heads
+  @load_to_dsr(k_d, r, .{ .save_address = true }); @load_to_dsr(k_a, r, .{ .save_address = true });
+  @load_to_dsr(k_v, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{L} -> tmp[o + i] }), .{ .save_address = false });
+  @map(mac, h_at(q, 4));
+}
+
+fn index_head(comptime L: u16, comptime h: i16) void {
+  const r = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{L} -> gc[@as(i16, L) * h + 4 + i] });
+  @fmulh(r, r, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{L} -> is[i] }));
+  @fh2s(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{L} -> score[4 * i + h] }), r);
+}
+
+noinline fn index_sums(comptime L: u16) void {
+  @fmovh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4 * L} -> gc[4 + i] }), 0.0);
+  const hi = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{L} -> tmp[i] });
+  const lo = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{L} -> tmp[@as(i16, L) + i] });
+  const both = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * L} -> tmp[i] });
+  var p: u16 = 0;
+  // dims p and p + 8. (A loop, not written out: the constants of a PE's descriptors must fit into 1 KB)
+  while (p < 8) : (p += 1) {
+    const w = @set_dsd_base_addr(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{L} -> ix[i] }),
+        @ptrcast([*]u16, &ix[SG * p]));
+    @sar16(hi, w, 1);
+    @sll16(lo, w, @as(u16, 8));
+    @sar16(lo, lo, 1);
+    @and16(both, both, MASK);
+    const q = at(&p1, 10 * (p >> 1) + 4 * (p & 1));
+    index_dim(L, 0, q); index_dim(L, @as(i16, L), at(q, 40));
+  }
+  index_head(L, 0);
+  index_head(L, 1);
+  index_head(L, 2);
+  index_head(L, 3);
+}
+
+// ---- scores of a chunk of n blocks, slots blk[0 ..]:  out[head][position 16] = r_q sum over the dims of q[dim][head]
+// K[dim][position];  what is beyond the blocks is junk (finite)
+// fresh: number of the newest block in the chunk (it is taken from raw), 4 or more: not in this chunk
+noinline fn powers(blk: [*]u16, n: u16, v: u16) void {           // the blocks' powers of two, v = 0 of K, 1 of V
+  // (written out: half the cycles of a loop.  An exponent is at most 29 (encode), so w << 10 is the low byte's power)
+  const e = @ptrcast([*]u16, &ex[v]);
+  for (@range(u16, 4)) |b| {
+    if (b < n) {
+      const w = e[2 * blk[b]];
+      e4[b] = @bitcast(f16, (w >> 8) << 10);
+      e4[4 + b] = @bitcast(f16, w << 10);
+    }
+  }
+}
+
+fn scale(x: f16) void { @fmachs(w_d, w_z, w_s, x); }
+noinline fn score_chunk(out: [*]f32, blk: [*]u16, n: u16, fresh: u16) void {
+  // the blocks' words side by side [pair 8][position 16] in the second half of gc, then both dims of the pairs
+  // [dim][position 16]
+  @load_to_dsr_xdsr_sr(g_d, g_x, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |p, j|{8, 4} -> gc[128 + 16 * p + j] }),
+      .{ .save_address = false });
+  @load_to_dsr(g_v, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> kv[i] }), .{ .save_address = false });
+  var b: u16 = 0;
+  while (b < n) : (b += 1) {
+    @set_dsr_base_addr(g_d, at(&gc, 128 + 4 * b));
+    @set_dsr_base_addr(g_v, @ptrcast([*]u16, &kv[64 * blk[b]]));
+    @mov16(g_d, g_v);
+  }
+  const hi = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{128} -> gc[i] });
+  const lo = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{128} -> gc[128 + i] });
+  const both = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{256} -> gc[i] });
+  @sar16(hi, lo, 1);
+  @sll16(lo, lo, @as(u16, 8));
+  @sar16(lo, lo, 1);
+  @and16(both, both, MASK);
+  powers(blk, n, 0);
+  // times the blocks' powers of two: a row [hi | lo][position 16] of them in tmp (free until the scores), then row by
+  // row (one 3-dimensional multiplier for all would be 3 times slower)
+  @load_to_dsr(g_d, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> tmp[4 + i] }), .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(g_a, g_x, .{@get_sr(15), @get_sr(14)},
+      @get_dsd(mem4d_dsd, .{ .tensor_access = |h, b, j|{2, 4, 4} -> e4[4 * h + b] }), .{ .save_address = false });
+  @fmovh(g_d, g_a);
+  @load_to_dsr(g_d, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CP} -> gc[i] }), .{ .save_address = true });
+  @load_to_dsr(g_a, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CP} -> gc[i] }), .{ .save_address = true });
+  @load_to_dsr(g_v, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CP} -> tmp[4 + i] }), .{ .save_address = false });
+  for (@range(u16, D)) |d| { if (d == 8) { @set_dsr_base_addr(g_v, at(&tmp, 4 + CP)); } @fmulh(g_d, g_a, g_v); }
+  if (fresh < 4) {
+    @fmovh(@set_dsd_base_addr(@get_dsd(mem4d_dsd, .{ .tensor_access = |d, j|{16, 4} -> gc[16 * d + j] }),
+        at(&gc, 4 * fresh)), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> raw[i] }));
+  }
+  // the products head by head, over the dims in their order (the twin's): q of a head made contiguous in a16 (free
+  // until the values), the rows cleared (0 + K x = the first product)
+  @load_to_dsr_xdsr_sr(g_d, g_x, .{@get_sr(15)}, @get_dsd(mem4d_dsd,
+      .{ .tensor_access = |h, c|{NH, 8} -> a16[16 * h + 2 * c] }), .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(g_a, g_y, .{@get_sr(14)}, @get_dsd(mem4d_dsd,
+      .{ .tensor_access = |h, c|{NH, 8} -> p2[20 * c + h] }), .{ .save_address = false });
+  @fmovh(g_d, g_a);                                  // q [head][dim]: the even dims, then the odd ones
+  @set_dsr_base_addr(g_d, at(&a16, 1));
+  @set_dsr_base_addr(g_a, at(&p2, 8));
+  @fmovh(g_d, g_a);
+  @fmovh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CN} -> tmp[4 + i] }), 0.0);
+  @load_to_dsr(k_d, row, .{ .save_address = false }); @load_to_dsr(k_a, row, .{ .save_address = false });
+  @load_to_dsr(k_v, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CP} -> gc[i] }), .{ .save_address = true });
+  var h: u16 = 0;
+  while (h < NH) : (h += 1) {
+    const y = at(&tmp, 4 + CP * h);
+    @set_dsr_base_addr(k_d, y);
+    @set_dsr_base_addr(k_a, y);
+    @set_dsr_base_addr(k_v, &gc);
+    @map(mac, h_at(at(&a16, D * h), D));
+  }
+  @load_to_dsr(w_d, s_at(out, CP), .{ .save_address = true }); @load_to_dsr(w_s, row, .{ .save_address = true });
+  @map(scale, @get_dsd(mem1d_dsd, .{ .tensor_access = |h|{NH} -> rq[h] }));
+}
+
+// ---- values of a chunk of n positions:  a16[head][dim] = sum over the positions of p[head][position]
+// V[position][dim];  acc = (or +=) 2^k' a16
+// w: the weights' packet [k' << 7, 8 (i16) | p [head][position 16] f16]
+noinline fn side(comptime s: i16) void {  // dims 8 s .. 8 s + 7 of [position 16][dim 16] from the words in tmp
+  const d = @get_dsd(mem4d_dsd, .{ .tensor_access = |j, i|{16, 8} -> gc[16 * j + 8 * s + i] });
+  @load_to_dsr_xdsr_sr(g_d, g_x, .{}, d, .{ .save_address = false });
+  @load_to_dsr(g_a, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{128} -> tmp[i] }), .{ .save_address = false });
+  if (s == 0) {
+    @sar16(g_d, g_a, 1);
+  } else {
+    @sll16(g_d, g_a, @as(u16, 8));
+    @load_to_dsr_xdsr_sr(g_a, g_y, .{}, d, .{ .save_address = false });
+    @sar16(g_d, g_a, 1);
+  }
+}
+
+noinline fn side_times(comptime s: i16) void {
+  const d = @get_dsd(mem4d_dsd, .{ .tensor_access = |j, i|{16, 8} -> gc[16 * j + 8 * s + i] });
+  @load_to_dsr_xdsr_sr(g_d, g_x, .{}, d, .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(g_a, g_y, .{}, d, .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(g_v, @get_xdsr(9), .{@get_sr(15)},
+      @get_dsd(mem4d_dsd, .{ .tensor_access = |b, i|{4, 32} -> e4[4 * s + b] }), .{ .save_address = false });
+  @fmulh(g_d, g_a, g_v);
+}
+
+noinline fn value_chunk(w: [*]i16, blk: [*]u16, n: u16, fresh: u16, first: bool) void {
+  const nb = (n + 3) >> 2;
+  @load_to_dsr(g_d, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> tmp[i] }), .{ .save_address = true });
+  var b: u16 = 0;
+  while (b < nb) : (b += 1) { @mov16(g_d, u_at(@ptrcast([*]u16, &kv[64 * blk[b] + 32]), 32)); }
+  side(0); side(1);
+  const all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{256} -> gc[i] }); @and16(all, all, MASK);
+  powers(blk, nb, 1);
+  side_times(0); side_times(1);
+  if (fresh < 4) {
+    @fmovh(h_at(at(&gc, 64 * fresh), 64), @get_dsd(mem4d_dsd,
+        .{ .tensor_access = |j, g, i|{4, 2, 8} -> raw[64 + 32 * g + 8 * j + i] }));
+  }
+  const sum = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{128} -> a16[i] });
+  @fmovh(sum, 0.0);
+  const p = @ptrcast([*]f16, &w[8]); const r = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> a16[i] });
+  @load_to_dsr(k_d, r, .{ .save_address = false });
+  @load_to_dsr(k_a, r, .{ .save_address = false });
+  @load_to_dsr(k_v, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> gc[i] }), .{ .save_address = true });
+  var h: u16 = 0;
+  while (h < NH) : (h += 1) {
+    const y = at(&a16, D * h);
+    @set_dsr_base_addr(k_d, y);
+    @set_dsr_base_addr(k_a, y);
+    @set_dsr_base_addr(k_v, &gc);
+    @map(mac, h_at(at(p, CP * h), n));
+  }
+  // k' << 7 of a head, for its 16 dims
+  const ks = @set_dsd_base_addr(@get_dsd(mem4d_dsd, .{ .tensor_access = |i, d|{NH, D} -> any[i] }),
+      @ptrcast([*]u16, w));
+  const a = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{128} -> acc[i] });
+  if (first) {
+    @fh2s(a, sum);
+    @add16(ha_d, ha_a, ks);
+  } else {
+    const q = s_at(prt, 128);
+    @fh2s(q, sum);
+    @add16(hp_d, hp_a, ks);
+    @fadds(a, a, q);
+  }
+}

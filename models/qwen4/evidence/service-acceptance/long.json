@@ -1,0 +1,83 @@
+[
+ {
+  "question": "The \"with\" statement\n********************\n\nThe \"with\" statement is used to wrap the execution of a block with\nmethods defined by a context manager (see section With Statement\nContext Managers). This allows common \"try\"…\"except\"…\"finally\" usage\npatterns to be encapsulated for convenient reuse.\n\n   wi",
+  "answer": "Based on the text provided, here are the rooms and their access codes:\n\n1.  **North laboratory**: 7319-KESTREL\n2.  **Archive room**: 2846-JUNIPER\n3.  **Observatory**: 9053-MARLIN",
+  "reasoning": "",
+  "timings": {
+   "prompt_tokens": 27897,
+   "cached_tokens": 0,
+   "prefill_s": 1.5287,
+   "decode_s": 0.04141,
+   "decode_tok_s": 1569.7,
+   "total_s": 1.6311
+  },
+  "context": {
+   "used": 27962,
+   "max": 109392,
+   "left": 81430
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 27897,
+   "completion_tokens": 66,
+   "total_tokens": 27963,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  }
+ },
+ {
+  "question": "Which room has the code that ends in JUNIPER? Answer with the room alone.",
+  "answer": "The archive room.",
+  "reasoning": "",
+  "timings": {
+   "prompt_tokens": 27992,
+   "cached_tokens": 27962,
+   "prefill_s": 0.00308,
+   "decode_s": 0.0034,
+   "decode_tok_s": 1175.0,
+   "total_s": 0.0227
+  },
+  "context": {
+   "used": 27996,
+   "max": 109392,
+   "left": 81396
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 27992,
+   "completion_tokens": 5,
+   "total_tokens": 27997,
+   "prompt_tokens_details": {
+    "cached_tokens": 27962
+   }
+  }
+ },
+ {
+  "question": "Summarise in two sentences what the text says about the `with` statement.",
+  "answer": "The `with` statement wraps a block of code with a context manager, ensuring that the manager's `__enter__()` method is called at the start and its `__exit__()` method is always called at the end — even if an exception occurs — so that common try/except/finally patterns can be encapsulated for convenient reuse. Multiple context managers can be used in a single `with` statement, which is semantically equivalent to nesting them, and since Python 3.10 they may be spread across multiple lines using grouping parentheses.",
+  "reasoning": "",
+  "timings": {
+   "prompt_tokens": 28025,
+   "cached_tokens": 27996,
+   "prefill_s": 0.00302,
+   "decode_s": 0.06868,
+   "decode_tok_s": 1616.2,
+   "total_s": 0.0879
+  },
+  "context": {
+   "used": 28136,
+   "max": 109392,
+   "left": 81256
+  },
+  "finish": "stop",
+  "usage": {
+   "prompt_tokens": 28025,
+   "completion_tokens": 112,
+   "total_tokens": 28137,
+   "prompt_tokens_details": {
+    "cached_tokens": 27996
+   }
+  }
+ }
+]

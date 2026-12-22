@@ -53,21 +53,15 @@ def admit_wse3_sram(footprint, stack_allowance=4096, ceiling=49152):
     config_names={'.entry_ival','.fpcw','.fscale','.blocked_ival','.active_ival','.blocked_ut_ival',
                   '.fabric_routes','.fabric_switches','.ce_in_q','.ce_out_q','.prng_state','.filters',
                   '.user_cfg_0','.user_cfg_1','.user_cfg_2','.user_cfg_3'}
-    # FIFO8 / XDSR2 emitted by SDK 2.10.1. Its cs-readelf --msize report
-    # independently excludes exactly these initializer sections from main SRAM.
-    # Keep this narrow: unknown names, addresses, sizes or section types count.
-    # .xds (XDSR initializers, 8 bytes per register, 12 registers) is 24 bytes in the verification build and
-    # 8 .. 48 in the spatial programs (the GDN state PE with state versions: 48); .sr is a register initializer
-    # (2 .. 26 bytes seen: the GPT-OSS cell has 26), all above the 48 KB application SRAM
-    fifo_initializers={'.s1ds':(64832,(8,)),'.dds':(64960,(8,)),'.xds':(64128,tuple(range(8,97,8))),
-                       '.sr':(64256,tuple(range(2,65,2)))}
+    # Initializers of the data-structure registers: a program that uses FIFOs, extended descriptors or `@load_to_dsr` at comptime has one section per register file,
+    # above the 48 KB of SRAM. The loader writes them into the registers, so they take no memory (SDK 2.10.1's cs-readelf --msize excludes them, too). A section counts
+    # as such only if it lies inside its file: unknown names, addresses, sizes or types count as memory.
+    register_files={'.s0ds':(0xFC80,128),'.s1ds':(0xFD00,128),'.dds':(0xFD80,128),'.xds':(0xFA80,96),'.sr':(0xFB00,64)}     # address, bytes
     def is_configuration(section):
         if section['name'] in config_names and section['address']>=63104:
             return True
-        return (section.get('type')==1 and
-                section['name'] in fifo_initializers and
-                fifo_initializers[section['name']][0]==section['address'] and
-                section['bytes'] in fifo_initializers[section['name']][1])
+        base,size=register_files.get(section['name'],(0,0))
+        return section.get('type')==1 and base<=section['address'] and section['address']+section['bytes']<=base+size
     low=[s for s in footprint['allocated_sections'] if not is_configuration(s)]
     if not low: raise ValueError('No application SRAM sections')
     end=max(s['address']+s['bytes'] for s in low)

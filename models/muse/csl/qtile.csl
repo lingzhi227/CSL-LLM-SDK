@@ -1,0 +1,132 @@
+// qtile.csl: K-quant tiles of a cell: packed codes -> f16 tile -> exact products -> steps and mins. No fabric, no tasks. Module of csl/cell.csl; tests/micro/qtile_pe.csl runs it on one PE.
+//
+// A tile: I inputs x O outputs, n = I O elements in the order [input][output], codes of b = 4, 5 or 6 bits (signed, two's complement: ggml's code minus 2^(b-1)).
+// Packed, u16 words (gen/qtile.py): every word holds whole codes, code k of word w belongs to run k of the tile (element k W + w), so a decode is a few long shifts, no strides, no bank conflicts:
+//   4 bits   W = n / 4 words, four codes
+//   5 bits   W = 5 n / 16, three codes (bits 15..11, 10..6, 5..1); bit 0 of the words carries the last n / 16 codes: their top bits in words 0 .. n / 16 - 1, the next bits in the n / 16 words behind, ..
+//   6 bits   W = 3 n / 8, two codes (bits 15..10, 9..4); the low nibbles carry the last n / 4: their upper 4 bits (words 0 .. n / 4 - 1), then their lower 2 bits, two of them in a nibble
+//   behind the codes: steps, O f16 (b = 4, 5: one block of inputs) or 2 O (b = 6: inputs 0 .. 15, then 16 .. 31; a tile of at most 16 inputs has one block), then for b = 4, 5: O f16 mins, negated
+// Decoded element: c 2^(16-b) in f16, exact.
+// Sums: y = sum over the blocks of s P, P = sum over the block's inputs of tile x' (f32, one rounding per add, inputs in order); b < 6: y += m mean, mean = f16(sum of the tile's x' / 16).
+// Scaling, the same for every tensor of the layers: steps s = f16(S 2^(b-16+13)), mins m = -f16(M' 2^(13+4)); the sums carry 2^13 (gen/pack.py).
+// With SUM16 the sums inside a block are f16 instead: a third faster, rounded 32 times at 11 bits. Then a decoded element is c 2^(6-b) (an integer, at most 32), s = f16(S 2^(b-6+13)), and |x'| has to stay below
+// about 1,000 (sums below 65,504): gen/pack.Scales.
+
+param NT: u16;                       // elements of the decoded tiles' buffer
+param SUM16: bool;                   // f16 sums inside a block
+
+var tile: [NT]u16 align(16) = @zeros([NT]u16);
+var tmp: [196]u16 align(16) = @zeros([196]u16);       // scratch within one call: a part of a decode; or from word 4 on 32 steps widened (f32), then the products of inputs 16 .. 31 (f32), then 32 f16 sums
+// (two f32 operands of a multiplication are read at full speed only if they lie four words apart modulo 8: sums at 0, steps at 4)
+fn sf() [*]f32 { return @ptrcast([*]f32, &tmp[4]); }
+fn p2() [*]f32 { return @ptrcast([*]f32, &tmp[72]); }
+fn y16(n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &tmp[140]), .extent = n }); }
+
+fn at(p: [*]u16, i: u16) [*]u16 { return @ptrcast([*]u16, &p[i]); }
+fn u16_at(p: [*]u16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn f16_at(p: [*]u16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, p), .extent = n }); }
+fn f32_at(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+
+const d_src = @get_dsr(dsr_src0, 8); const d_dst = @get_dsr(dsr_dest, 8);
+const w_dst = @get_dsr(dsr_dest, 9); const w_src = @get_dsr(dsr_src0, 9); const w_lo = @get_dsr(dsr_src1, 9);
+const t_src = @get_dsr(dsr_src0, 10);
+fn code_words(n: u16, b: u16) u16 { return (n >> 4) * b; }                  // of a tile
+
+// ---- packed -> f16 ----
+// In small steps (about 80 to 250 cycles each for 1,024 elements), so that a caller can let other tasks run in between:
+// 0, 1 the runs, 2 their mask, 3 the codes in spare bits (5 bits: five parts of one bit; 6 bits: two of two bits, their upper 4 bits came with step 1), 4 the conversion.
+var dd: [*]u16 = &tile; var ds: [*]u16 = &tile; var dn: u16 = 0; var db: u16 = 4; var dstep: u16 = 0;
+
+fn dec_start(dst: [*]u16, src: [*]u16, n: u16, b: u16) void { dd = dst; ds = src; dn = n; db = b; dstep = 0; }
+
+noinline fn dec_step() bool {                        // true: the tile is complete
+  const st = dstep;
+  dstep = st + 1;
+  const w = code_words(dn, db);
+  const whole = if (db == 5) 3 * w else if (db == 6) 2 * w else dn;                          // elements of the whole runs
+  if (st < 2) {
+    if (st == 0) {
+      @load_to_dsr(d_src, u16_at(ds, w), .{ .save_address = false });
+      @load_to_dsr(d_dst, u16_at(dd, w), .{ .save_address = true });
+      @mov16(d_dst, d_src); @sll16(d_dst, d_src, db);
+    } else if (db == 6) {
+      @sll16(u16_at(at(dd, whole), dn - whole), u16_at(ds, dn - whole), @as(u16, 12));
+    } else {
+      @sll16(d_dst, d_src, 2 * db);
+      if (db == 4) { @sll16(d_dst, d_src, @as(u16, 12)); }
+    }
+    return false;
+  }
+  if (st == 2) {
+    const d = u16_at(dd, whole);
+    @and16(d, d, @as(u16, 0xFFFF) << (16 - db));
+    if (db == 4) { dstep = 4; }
+    return false;
+  }
+  if (st == 3) {                                     // the codes in spare bits: a part shifted to its place, masked, or-ed in
+    const len = if (db == 5) dn >> 4 else dn >> 3;
+    const t = u16_at(&tmp, len);
+    const last = u16_at(at(dd, whole), len);
+    @load_to_dsr(d_dst, t, .{ .save_address = false });
+    @load_to_dsr(t_src, t, .{ .save_address = false });
+    @load_to_dsr(w_lo, t, .{ .save_address = false });
+    if (db == 5) {                                   // five bits, the words walk
+      @load_to_dsr(d_src, u16_at(ds, len), .{ .save_address = true });
+      @load_to_dsr(w_dst, last, .{ .save_address = false });
+      @load_to_dsr(w_src, last, .{ .save_address = false });
+      @sll16(w_dst, d_src, @as(u16, 15));
+      var m: u16 = 0x4000;
+      var s: u16 = 14;
+      while (s > 10) : (s -= 1) { @sll16(d_dst, d_src, s); @and16(d_dst, t_src, m); @or16(w_dst, w_src, w_lo); m = m >> 1; }
+    } else {                                         // two fields of two bits, the codes walk
+      @load_to_dsr(d_src, u16_at(at(ds, 2 * len), len), .{ .save_address = false });
+      @load_to_dsr(w_dst, last, .{ .save_address = true });
+      @load_to_dsr(w_src, last, .{ .save_address = true });
+      @sll16(d_dst, d_src, @as(u16, 8)); @and16(d_dst, t_src, @as(u16, 0x0C00)); @or16(w_dst, w_src, w_lo);
+      @sll16(d_dst, d_src, @as(u16, 10)); @and16(d_dst, t_src, @as(u16, 0x0C00)); @or16(w_dst, w_src, w_lo);
+    }
+    return false;
+  }
+  const si = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]i16, dd), .extent = dn });
+  if (SUM16) {
+    @load_to_dsr(d_src, si, .{ .save_address = false });
+    @load_to_dsr(d_dst, si, .{ .save_address = false });
+    @sar16(d_dst, d_src, @as(u16, 10));
+  }
+  @xp162fh(f16_at(dd, dn), si);
+  return true;
+}
+fn decode(dst: [*]u16, src: [*]u16, n: u16, b: u16) void { dec_start(dst, src, n, b); while (!dec_step()) {} }
+
+// ---- products: out[0 .. O) = sum over the inputs c of tile[c][:] xs[c] ----
+const g_dst = @get_dsr(dsr_dest, 2); const g_acc = @get_dsr(dsr_src0, 2); const g_col = @get_dsr(dsr_src1, 2);
+fn mac(x: f16) void { if (SUM16) { @fmach(g_dst, g_acc, g_col, x); } else { @fmachs(g_dst, g_acc, g_col, x); } }
+noinline fn products(out: [*]f32, t: [*]u16, o: u16, xs: [*]f16, n: u16) void {
+  const y = if (SUM16) y16(o) else f32_at(out, o);
+  if (SUM16) { @fmovh(y, 0.0); } else { @fmovs(y, 0.0); }
+  @load_to_dsr(g_dst, y, .{ .save_address = false });
+  @load_to_dsr(g_acc, y, .{ .save_address = false });
+  @load_to_dsr(g_col, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, t), .extent = o }), .{ .save_address = true });
+  @map(mac, @get_dsd(mem1d_dsd, .{ .base_address = xs, .extent = n }));
+  if (SUM16) { @fh2s(f32_at(out, o), y); }
+}
+
+// ---- the tile's sums with their steps; the mins are added when the mean is there ----
+noinline fn sums(out: [*]f32, t: [*]u16, s: [*]u16, o: u16, xs: [*]f16, n: u16, b: u16) void {
+  const y = f32_at(out, o);
+  const st = f32_at(sf(), o);
+  const two = b == 6 and n > 16;
+  products(out, t, o, xs, if (two) 16 else n);
+  @fh2s(st, f16_at(s, o));
+  @fmuls(y, y, st);
+  if (two) {                                          // the second block of 16 inputs has steps of its own
+    products(p2(), at(t, 16 * o), o, @ptrcast([*]f16, &xs[16]), n - 16);
+    const z = f32_at(p2(), o);
+    @fh2s(st, f16_at(at(s, o), o));
+    @fmuls(z, z, st);
+    @fadds(y, y, z);
+  }
+}
+noinline fn mins(out: [*]f32, s: [*]u16, o: u16, b: u16, mean: f16) void {
+  if (b < 6) { const y = f32_at(out, o); @fmachs(y, y, f16_at(at(s, o), o), mean); }
+}

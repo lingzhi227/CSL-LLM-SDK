@@ -1,0 +1,51 @@
+// test only: in the place of region 1. Takes the n-gram table's vectors of N words one after the other and keeps them;
+// the last K; after a vector it takes no other one for hold[0] cycles, after vector number hold[1] for hold[2], so the
+// vectors behind it wait where they are.
+// Host symbols: got (u32) [K][N], a ring; taken (u32): vectors, time stamp of the last one; hold (u32) [3].
+param memcpy_params;
+param c: u16;
+param N: u16;
+param K: u16;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+var got = @zeros([@as(u32, K) * N]u32);
+var taken = @zeros([2]u32);
+var at: u16 = 0;
+var hold = @zeros([3]u32);
+var got_ptr: [*]u32 = &got; var taken_ptr: [*]u32 = &taken; var hold_ptr: [*]u32 = &hold;
+var t_words = @zeros([2]u32);
+const t_in = @get_local_task_id(10);
+const t_wait = @get_local_task_id(11);
+fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+
+fn take() void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &got[@as(u32, at) * N]), .extent = N }),
+      @get_dsd(fabin_dsd, .{ .extent = N, .input_queue = @get_input_queue(2) }),
+      .{ .async = true, .ut_id = @get_ut_id(2), .activate = t_in });
+}
+
+task vector() void {
+  taken[1] = now();
+  taken[0] += 1;
+  at = if (at + 1 == K) 0 else at + 1;
+  wait();
+}
+
+fn wait() void {                                     // a task again and again: the host's commands get their turn
+  if (now() - taken[1] < hold[if (taken[0] == hold[1]) @as(u16, 2) else 0]) { @activate(t_wait); } else { take(); }
+}
+
+task waited() void { wait(); }
+
+fn f_init(op: i16) void { tsc.enable_tsc(); take(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(vector, t_in);
+  @bind_local_task(waited, t_wait);
+  @initialize_queue(@get_input_queue(2), .{ .color = @get_color(c) });
+  @export_symbol(got_ptr, "got");
+  @export_symbol(taken_ptr, "taken");
+  @export_symbol(hold_ptr, "hold");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

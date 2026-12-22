@@ -1,0 +1,73 @@
+// ngram_hash.csl: the 16 table rows of a token (bigram and trigram hashes, published rule: ref/ngram.py). Integers
+// only, no fabric, no tasks.
+//
+//   m_i = w_i M_i  (w_0 the token, w_1, w_2 the ones before it; an end-of-text token among them ends the context: it
+//   and everything older count as end-of-text) bigram hash  = m_0 xor m_1,  trigram hash = m_0 xor m_1 xor m_2  (63
+//   bits)
+//   row of head h = hash mod P_h   (P_h: 16 primes just above 10^7, heads 0 .. 7 the bigram's, 8 .. 15 the trigram's)
+// Numbers are four 16-bit limbs. The remainder goes through the hash in 8 bytes from the top: r = (256 r + byte) mod P,
+// r < 2^24, so 256 r fits 32 bits; the quotient (< 257) is estimated in f32 and corrected by at most one.
+param M: [9]u16;                     // three limbs (low first) of each of the three multipliers (< 2^48)
+param P: [16]u32;                    // the primes
+param EOT: u32;
+param FROM: u16 = 0; param TO: u16 = 16;          // the heads this PE makes: FROM .. TO - 1
+
+var limb = @zeros([4]u16);           // the product under way
+var big = @zeros([4]u16);
+var tri = @zeros([4]u16);
+var inv = @zeros([16]f32);
+var rows = @zeros([16]u32);
+var rows_ptr: [*]u32 = &rows;
+
+fn init() void { var h: u16 = 0; while (h < 16) : (h += 1) { inv[h] = 1.0 / @as(f32, P[h]); } }
+
+fn mul(w: u32, i: u16) void {        // limb = w M_i
+  const a0 = @as(u16, w); const a1 = @as(u16, w >> 16);                     // a1 < 4
+  const m0 = M[3 * i];
+  const m1 = M[3 * i + 1];
+  const m2 = M[3 * i + 2];
+  var t = @as(u32, a0) * @as(u32, m0);
+  limb[0] = @as(u16, t);
+  t = (t >> 16) + @as(u32, a0) * @as(u32, m1);                              // < 2^32: (2^16 - 1) + (2^16 - 1)^2
+  const c1 = t >> 16;
+  var u = (t & 0xFFFF) + @as(u32, a1) * @as(u32, m0);
+  limb[1] = @as(u16, u);
+  t = (u >> 16) + c1 + @as(u32, a0) * @as(u32, m2);
+  const c2 = t >> 16;
+  u = (t & 0xFFFF) + @as(u32, a1) * @as(u32, m1);
+  limb[2] = @as(u16, u);
+  limb[3] = @as(u16, (u >> 16) + c2 + @as(u32, a1) * @as(u32, m2));
+}
+
+fn rest(d: [*]u16, h: u16) u32 {     // the number at d modulo P[h]
+  const p = P[h]; const q1 = inv[h];
+  var r: u32 = 0;
+  var k: u16 = 4;
+  while (k > 0) {
+    k -= 1;
+    var s: u16 = 8;
+    while (true) {
+      const x = (r << 8) | @as(u32, (d[k] >> s) & 0xFF);
+      r = x - @as(u32, @as(f32, x) * q1) * p;  // the estimate is at most one off either way
+      if (r >= 0x80000000) { r += p; } else if (r >= p) { r -= p; }
+      if (s == 0) { break; }
+      s = 0;
+    }
+  }
+  return r;
+}
+
+fn hash(w0: u32, w1: u32, w2: u32) void {            // rows[head], the three newest tokens
+  const a = w1; const b = if (a == EOT) EOT else w2;
+  mul(w0, 0);
+  var i: u16 = 0;
+  while (i < 4) : (i += 1) { big[i] = limb[i]; }
+  mul(a, 1);
+  i = 0; while (i < 4) : (i += 1) { big[i] = big[i] ^ limb[i]; }
+  mul(b, 2);
+  i = 0; while (i < 4) : (i += 1) { tri[i] = big[i] ^ limb[i]; }
+  i = FROM;
+  while (i < TO) : (i += 1) {
+    rows[i] = rest(if (i < 8) @ptrcast([*]u16, &big) else @ptrcast([*]u16, &tri), i);
+  }
+}

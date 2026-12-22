@@ -1,0 +1,134 @@
+// osoftmax.csl: softmax PE of a page of the old pool (docs/pool.md, the old pool). The units and their order are those of csl/ocache.csl.
+//
+// Per step of the region's full-attention layer:
+//   1. from the band's root PE: [page and pass of the position, its slot | page and slot of the newest old position, or none] 2 words;  [fq[3] | fk | fv]. The page that owns the position keeps fk and fv with the slot.
+//   2. per unit (chunk, query head): T[m] f32 from the west and from the east, both at once -> [g | w[m] f16] to the cache PEs (csl/oweights.csl).  The receives of the next unit start as soon as the sum of the arms frees them.
+//   3. l[3] over all units into the column's tree, from its root on into the ring's last line
+// Host symbols: c32 (f32): [2 | fk of all slots | fv] (the passes one after the other);  ctl (u32): [page];  stats (TSC, last step): 0 factors in, 1 first scores in, 2 last weights made, 3 gone;  dbg (f32): l.
+param memcpy_params;
+param LOOP: bool;
+param SP: u16; param PASSES: u16;
+param CM: u16;
+param c;                             // colors .q .sw .se .w
+param tree; param tree_res;
+param res;                           // .iq_q .iq_sw .iq_se .oq_w .ut_q .ut_sw .ut_se .ut_w .t_head .t_in .t_unit .t_w
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const SO: u16 = SP * PASSES;
+const wt = @import_module("oweights.csl", .{ .CM = CM, .SO = SO, .fkv = &fkv });
+const up = @import_module("lib/reduce.csl", .{ .cfg = tree, .res = tree_res, .free = nothing });
+fn nothing() void {}
+
+const OUT: u16 = 3;                                  // packets that can wait: no more units are under way (csl/ocache.csl)
+const WH: u16 = 1 + CM / 2;
+var fkv: [2 + 2 * SO]f32 align(16) = @zeros([2 + 2 * SO]f32);
+var fac: [5]f32 align(8) = @zeros([5]f32);
+var packet = @zeros([OUT * WH]u32);
+var ctl = @zeros([1]u32);
+var stats = @zeros([4]u32);
+var fkv_ptr: [*]f32 = &fkv; var ctl_ptr: [*]u32 = &ctl; var stats_ptr: [*]u32 = &stats; var dbg_ptr: [*]f32 = &wt.l;
+var t_words = @zeros([2]u32);
+fn stamp(comptime i: u16) void { if (!LOOP) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[i] = t_words[0]; } }
+
+var head = @zeros([2]u32);
+var base: u16 = 0; var n: u16 = 0; var slot: u16 = 0; var own: bool = false; var some: bool = false;          // as in csl/ocache.csl
+var j: u16 = 0; var h: u16 = 0;                      // the unit whose scores come next
+var last: u16 = 0; var rest: u16 = 0;                // first slot and length of the last chunk
+var made: u16 = 0; var mb: u16 = 0;                  // packets made, sent, and where the next one lies
+var gone: u16 = 0; var gb: u16 = 0; var gj: u16 = 0; var gh: u16 = 0; var busy: bool = false;
+
+const t_head = @get_local_task_id(res.t_head); const t_in = @get_local_task_id(res.t_in); const t_unit = @get_local_task_id(res.t_unit); const t_w = @get_local_task_id(res.t_w);
+fn len(a: u16) u16 { return if (a == last) rest else CM; }
+noinline fn receive() void {
+  const m = len(j);
+  @fmovs(@set_dsd_length(@get_dsd(mem1d_dsd, .{ .base_address = &wt.west, .extent = CM }), m), @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = CM, .input_queue = @get_input_queue(res.iq_sw) }), m),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_sw), .activate = t_unit });
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &wt.east[2]), .extent = m }), @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = CM, .input_queue = @get_input_queue(res.iq_se) }), m),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_se), .unblock = t_unit });
+}
+task head_in() void {
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{5} -> fac[i] }), @get_dsd(fabin_dsd, .{ .extent = 5, .input_queue = @get_input_queue(res.iq_q) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_q), .activate = t_in });
+  const w = @ptrcast([*]u16, &head);
+  const mine = @as(u16, ctl[0]);
+  var ps = w[0] >> 12;
+  base = 0;
+  while (ps > 0) : (ps -= 1) { base += SP; }
+  own = (w[0] & 0xFFF) == mine;
+  slot = base + w[1];
+  some = w[2] != 0xFFFF;
+  if (some) { n = w[3]; if (mine <= w[2]) { n += 1; } }
+  if (n > 0) { last = (n - 1) & ~(CM - 1); rest = n - last; }
+}
+task factors_in() void {
+  stamp(0);
+  if (own) { fkv[2 + slot] = fac[3]; fkv[2 + SO + slot] = fac[4]; }
+  if (!some) { end(); return; }
+  if (n == 0) { up.start_n(&wt.l, 3); return; }
+  receive();
+}
+task unit() void {                                   // both arms are here
+  @block(t_unit);
+  if (made == 0) { stamp(1); }
+  const m = len(j); const hh = h;
+  wt.length(m);
+  wt.join(base + j, fac[hh]);
+  h += 1; if (h == 3) { h = 0; j += CM; }
+  if (j < n) { receive(); }
+  wt.make(hh, @ptrcast([*]u32, &packet[mb]));
+  mb += WH; if (mb == OUT * WH) { mb = 0; }
+  made += 1;
+  if (!busy) { send(); }
+  if (j >= n) { stamp(2); up.start_n(&wt.l, 3); }
+}
+noinline fn send() void {                            // the packet made first
+  busy = true;
+  const m = 1 + ((len(gj) + 1) >> 1);
+  @mov32(@set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = WH, .output_queue = @get_output_queue(res.oq_w) }), m), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &packet[gb]), .extent = m }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut_w), .activate = t_w });
+}
+task weights_gone() void {
+  busy = false; gone += 1;
+  gb += WH; if (gb == OUT * WH) { gb = 0; }
+  gh += 1; if (gh == 3) { gh = 0; gj += CM; }
+  if (gone < made) { send(); }
+  if (ended) { end(); }
+}
+var ended: bool = false;
+task sums_gone() void { end(); }
+fn end() void {
+  ended = gone < made;                               // (the last weights may still be on their way)
+  if (ended) { return; }
+  stamp(3);
+  start();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+fn start() void {
+  n = 0; j = 0; h = 0; made = 0; mb = 0; gone = 0; gb = 0; gj = 0; gh = 0;
+  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> head[i] }), @get_dsd(fabin_dsd, .{ .extent = 2, .input_queue = @get_input_queue(res.iq_q) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_q), .activate = t_head });
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = &wt.l, .extent = 3 }), 0.0);
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  if (!armed) { armed = true; @block(t_unit); wt.length(CM); start(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(head_in, t_head); @bind_local_task(factors_in, t_in); @bind_local_task(unit, t_unit); @bind_local_task(weights_gone, t_w);
+  @bind_local_task(sums_gone, @get_local_task_id(tree_res.done));
+  @initialize_queue(@get_input_queue(res.iq_q), .{ .color = @get_color(c.q) });
+  @initialize_queue(@get_input_queue(res.iq_sw), .{ .color = @get_color(c.sw) });
+  @initialize_queue(@get_input_queue(res.iq_se), .{ .color = @get_color(c.se) });
+  @initialize_queue(@get_output_queue(res.oq_w), .{ .color = @get_color(c.w) });
+  @export_symbol(fkv_ptr, "c32");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

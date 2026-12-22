@@ -1,0 +1,153 @@
+// fsoftmax.csl: softmax PE of a page of the full-attention pool (docs/design.md section 6). The chunked pipeline is that of models/gptoss20b/csl/softmax.csl.
+//
+// Per step (one per pass): [tag, fq[8], fk] from the norm root; the page that owns the position keeps fk with the slot (k and v come from one projection and have one norm).
+// Then per chunk of filled slots (csl/fchunks.csl), one after the other while the cache PEs compute the next one's scores:
+//   scores T[j][h], summed over the 64 slices -> [k' << 7, 8 x u16 | w[j][h], f16] to the cache PEs, and l[h], the sum of the chunk's exponentials (csl/fweights.csl)
+// and at the end the sum of the chunks' l (8 f32) into the column's tree; its root, the first pool row, sends 1 / l along its row behind the weights.
+// The scores of this model are bounded (|score| <= w_q w_k 512 = 32), so all pages share one scale and no maximum is exchanged.
+// Host symbols: c32 (f32): fk per slot;  ctl (u32): [page row];  dbg: l of the last step, before the tree; stats.
+param memcpy_params;
+param LOOP: bool;
+param P: u16;
+param S: u16;
+param w_par;                         // csl/fweights.csl parameters: .PS .KB .poly
+param q_mc; param q_mc_res;
+param s_rd; param s_rd_res;          // root of the row reduce
+param p_mc; param p_mc_res;          // root of the weights
+param l_rd; param l_rd_res;          // column tree
+param first_row: bool;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const qmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = q_mc, .res = q_mc_res });
+const srd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = s_rd, .res = s_rd_res });
+const pmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = p_mc, .res = p_mc_res });
+const lrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = l_rd, .res = l_rd_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const fl = @import_module("ffill.csl", .{ .P = P });
+const chunks = @import_module("fchunks.csl");
+const fm = @import_module("fmath.csl");
+const wt = @import_module("fweights.csl", .{ .CM = chunks.CM, .PS = w_par.PS, .KB = w_par.KB, .poly = w_par.poly });
+
+const NH: u16 = 8;
+const N: u16 = NH * chunks.CM;                       // scores of a chunk
+const PW: u16 = NH / 2 + N / 2;                      // words of its weights
+
+var fks: [S]f32 align(8) = @zeros([S]f32);
+var ctl = @zeros([1]u32);
+var dbg = @zeros([NH]f32);
+var stats = @zeros([8]u32);                          // last step: 0 factors in, 1 first scores in, 2 last weights ready, 3 l ready
+var fks_ptr: [*]f32 = &fks; var ctl_ptr: [*]u32 = &ctl; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
+
+var fac = @zeros([10]u32);
+var y0: [2 + N]f32 align(16) = @zeros([2 + N]f32);   // scores, from [2]: one chunk comes in while the one before is worked on (chunk i in y<i mod 2>)
+var y1: [2 + N]f32 align(16) = @zeros([2 + N]f32);
+var l: [NH]f32 align(8) = @zeros([NH]f32);
+var inv = @zeros([NH]f32);
+const MC: u16 = chunks.OUT;                          // weights packets that can wait for the row
+var packet: [MC * PW]u32 align(8) = @zeros([MC * PW]u32);
+
+var n: u16 = 0;                                      // filled slots, chunk length, chunks
+var cl: u16 = 0;
+var nc: u16 = 0;
+var rest: u16 = 0;                                   // slots of the last chunk
+var got: u16 = 0;                                    // chunks: scores in, weights made, weights sent
+var made: u16 = 0;
+var sent: u16 = 0;
+var sending: bool = false;
+var l_out: bool = false;
+
+var t_words = @zeros([2]u32);
+fn stamp(comptime k: u16) void {                     // (20 cycles: not in the closed loop)
+  if (!LOOP) {
+    tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+    stats[k] = t_words[0];
+  }
+}
+fn at(p: [*]f32, i: u16) [*]f32 { return @ptrcast([*]f32, &p[i]); }
+fn v(p: [*]f32, len: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = len }); }
+fn slots_in(i: u16) u16 { return if (i + 1 < nc) cl else rest; }
+fn buf(i: u16) [*]f32 { return if ((i & 1) == 0) at(&y0, 2) else at(&y1, 2); }
+fn start_step() void { sending = false; l_out = false; got = 0; made = 0; sent = 0; nc = 0; qmc.arm(&fac); }
+
+task factors_in() void {
+  stamp(0);
+  fl.to(fac[0] & 0x3FFFF);
+  @fmovs(v(&wt.fq, NH), v(@ptrcast([*]f32, &fac[1]), NH));
+  if (fl.mine != fl.NONE) { fks[fl.mine] = @bitcast(f32, fac[9]); }
+  n = fl.filled;
+  @fmovs(v(&l, NH), 0.0);
+  if (n == 0) { lrd.start(&l); return; }
+  if (n <= chunks.ONE) { cl = n; nc = 1; rest = n; } else { cl = chunks.len(n); nc = chunks.count(n); rest = n - (nc - 1) * cl; }
+  srd.start_n(buf(0), NH * slots_in(0));
+}
+task scores_in() void {
+  if (got == 0) { stamp(1); }
+  const i = got;
+  got += 1;
+  if (got < nc) { srd.start_n(buf(got), NH * slots_in(got)); }          // the next chunk is armed before the work on this one, which then overlaps its scores
+  weigh(i);
+  if (got == nc and made == nc) { stamp(3); lrd.start(&l); }
+}
+
+fn weigh(i: u16) void {
+  wt.make(buf(i), slots_in(i), at(&fks, i * cl), @ptrcast([*]u32, &packet[(i % MC) * PW]));
+  made += 1;
+  send_weights();
+  stamp(2);
+  @fadds(v(&l, NH), v(&l, NH), v(&wt.l, NH));
+}
+
+// The packets leave one after the other, in the order of the chunks. No more than MC wait: chunk i's scores only come when every cache PE of the row has used the weights of chunk
+// i - MC (csl/fcache.csl, unit), so that packet has left.
+fn send_weights() void {
+  if (sending or sent >= made) { return; }
+  sending = true;
+  pmc.send_n(@ptrcast([*]u32, &packet[(sent % MC) * PW]), NH / 2 + slots_in(sent) * NH / 2);
+}
+var inv_sent: bool = false;
+task weights_out() void {
+  if (inv_sent) { inv_sent = false; l_out = true; end_step(); return; }
+  sending = false; sent += 1; send_weights(); inverse(); end_step();
+}
+var have_l: bool = false;                            // the first pool row: the tree's sum is here
+task l_done() void {
+  if (!first_row) { @fmovs(v(&dbg, NH), v(&l, NH)); l_out = true; end_step(); return; }
+  have_l = true;
+  inverse();
+}
+fn inverse() void {
+  if (!first_row or !have_l or sent < nc) { return; }
+  have_l = false;
+  @fmovs(v(&dbg, NH), v(&l, NH));
+  for (@range(u16, NH)) |h| { inv[h] = fm.inverse(l[h]); }
+  inv_sent = true;
+  pmc.send_n(@ptrcast([*]u32, &inv), NH);
+}
+fn end_step() void {
+  if (!l_out or sent < nc) { return; }
+  start_step();
+  if (!LOOP) { if (rc.pass_done()) { sys_mod.unblock_cmd_stream(); } }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  tsc.enable_tsc();
+  fl.row = @as(u16, ctl[0]);
+  if (!armed) { armed = true; start_step(); }
+  sys_mod.unblock_cmd_stream();
+}
+fn f_run() void { if (LOOP) { sys_mod.unblock_cmd_stream(); } else if (rc.run()) { sys_mod.unblock_cmd_stream(); } }
+
+comptime {
+  @bind_local_task(factors_in, @get_local_task_id(q_mc_res.done));
+  @bind_local_task(scores_in, @get_local_task_id(s_rd_res.done));
+  @bind_local_task(weights_out, @get_local_task_id(p_mc_res.done));
+  @bind_local_task(l_done, @get_local_task_id(l_rd_res.done));
+  @export_symbol(fks_ptr, "c32");
+  @export_symbol(ctl_ptr, "ctl");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

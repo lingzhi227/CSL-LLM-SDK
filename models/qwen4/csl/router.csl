@@ -1,0 +1,493 @@
+// router.csl: the PE where the stream column meets the mid row of a GDN region (docs/design.md section 2). One per
+// region.
+//
+// Mix (A and B): sums of squares of the four streams and the position from the stream column -> r_s = rs / sqrt(mean +
+//   eps), to the stream column, and with the position to the mid row; the 16 sums of the injection products -> inj_q =
+//   co sigmoid(ci sum over s of r_s I_qs), to the stream column
+// GDN: sums over the mid row [q^2 16 | k^2 16 | q k 16] -> [r_k 16 | s_q 16 | k q 16];  [beta 32 | decay 32], one PE's
+//   value each, go back as they are;  sums of o^2 (32) -> r_o = 1 / sqrt(mean + eps)
+// Experts: the shared expert's gate sum from the stream column -> p_0 = sigmoid(csg sum); E logits from both sides of
+//   the mid row -> the 8 largest (csl/topk.csl), their numbers to the stream column; p_1 .. p_8 = softmax of these 8
+//   (as they come, with the numbers in the lowest bits: 2^-16 of a logit) (the published softmax over all, renormalised
+//   over the chosen, is the same), to the mid row Sparse attention (SP) instead of a GDN: none of its sums and records.
+// The n-gram block (NGRAM; ref/model.py, ple) comes first, 13 sums of the stream column [k^2 4 | h^2 4 | k h (1 + w_k)
+//   (1 + w_q) 4 | v^2] (k, v: products of the table's rows, h: the streams) -> 8 numbers back: g_s = r_k r_h (k h)_s /
+//   sqrt(D);  a_s = sigmoid(sign(g) sqrt(max(|g|, 1e-6)));  c_s = a_s / sqrt(mean((a_s v)^2) + eps), the factor that
+//   normalises a_s v for the convolution. They contain v's power of two.
+// The final mixer (FIN): a third mix without injection behind the experts: five more sums of the stream column, r to
+// the stream column and with the position to the mid row.
+// The drafting layer (DRAFT): first two sums of the stream column [e^2 | h^2 of all four streams] -> [r_e | r_h] = 1 /
+//   sqrt(mean + eps) over 2,048 and 8,192 values; then a sparse layer's pass. Bit 20 of the position (an answer is
+//   wanted) says whether the final mixer runs.
+// Records, in order: stream column r 4, inj 4, r 4, inj 4, ids 2;  mid row [r 4 | position] 5, factors 48, beta and
+// decay 64, r_o 32, 5, p 9.
+//
+// Host symbols: c32 (f32): [rs, ci, co] of mix A, of mix B, cz (logits' scale), csg, NGRAM: 2^-2k of the key's sums,
+// 2^-k, 2^-2k and 2^-k of the value's; FIN: [12] rs of the final mixer;  dbg (f32): [r A 4, inj A 4, r B 4, inj B 4, p
+// 9, ids (2 words, bits), -, FIN: r C 4, DRAFT: r_e, r_h];
+//   z (f32): the logits with their numbers in the lowest mantissa bits (csl/topk.csl), the chosen ones replaced by
+//     -3e38;  stats.
+param memcpy_params;
+param SP: bool;                      // sparse attention made by a pool instead of a GDN
+param DRAFT: bool = false;                 // the drafting layer
+param FIN: bool;                     // the final mixer behind the experts
+param NGRAM: bool; param RD: f32;    // the n-gram block is before this layer; 1 / sqrt(hidden size)
+param LOOP: bool;
+param E: u16; param NG: u16;         // experts, router columns on each side (8 experts each)
+// 1 / hidden size, 1 / dim, 1 / sqrt(dim), dim = that of a GDN head
+param M1: f32;
+param MN: f32;
+param RN: f32;
+param n_rd; param n_rd_res;          // root of the column reduce
+param r_mc; param r_mc_res;          // root of the records on the stream column
+param m_rd; param m_rd_res;          // root of the mid row's reduce
+param q_mc; param q_mc_res;          // root of the records on the mid row
+param ga; param ga_res;              // the logits: .c_w .c_e; .iq_w .iq_e .ut_w .ut_e .t_w .t_e
+param t_step_id: u16;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const nrd = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = n_rd, .res = n_rd_res });
+const rmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = r_mc, .res = r_mc_res });
+const mrd = @import_module(if (SP) "none.csl" else "../../../framework/csl/lib/collectives.csl",
+    .{ .cfg = m_rd, .res = m_rd_res });
+const qmc = @import_module("../../../framework/csl/lib/collectives.csl", .{ .cfg = q_mc, .res = q_mc_res });
+const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
+const best = @import_module("topk.csl", .{ .E = E });
+const sm = @import_module("smath.csl");
+const EPS: f32 = 1.0e-6;
+const K: u16 = 8;
+
+var c32: [if (FIN) 14 else 12]f32 = @zeros([if (FIN) 14 else 12]f32);
+var ng_sums = @zeros([14]f32); var ng_out = @zeros([8]f32);             // the n-gram block: sums; a 4, c 4
+var dbg = @zeros([if (DRAFT) 34 else if (FIN) 32 else 28]f32);
+var free: bool = false;                              // tests: launches do not wait for the passes (f_init(1))
+// 0 squares A in, 1 r A out, 2 GDN sums in, 3 scalars out, 4 o squares in, 5 r_o out, 6 logits in, 7 ids out, 8 p out
+// Always, and never set back: 9 streams whose f16 form gets too small (rms below 2^-8), 15 streams that are not finite.
+// An f16 that overflows anywhere in a block makes its output infinite or NaN, so it is counted here by the next mix,
+// that of the next region at the latest. Both stay 0 with the shifts of gen/ranges.json
+var stats = @zeros([16]u32);
+var c32_ptr: [*]f32 = &c32;
+var dbg_ptr: [*]f32 = &dbg;
+var stats_ptr: [*]u32 = &stats;
+
+// sums of the stream column
+var p1 = @zeros([6]f32);
+var p2 = @zeros([16]f32);
+var p3 = @zeros([2]f32);
+var rr = @zeros([if (FIN) 18 else 12]f32);  // what is being sent, per mix: r 4 and the position
+var inj = @zeros([8]f32);
+var ms: [50]f32 align(16) = @zeros([50]f32);         // the mid row's sums, from [2]
+var bd: [64]f32 align(16) = @zeros([64]f32);         // beta, decay
+var xr: [34]f32 align(16) = @zeros([34]f32);         // from [2]
+var rv: [32]f32 align(16) = @zeros([32]f32);
+var sc: [48]f32 align(16) = @zeros([48]f32);         // r_k, s_q, k q
+const rq = @import_module("rsq.csl", .{ .N = 32, .x = &xr, .xo = 2, .out = &rv });
+var z_ptr: [*]f32 = &best.lv;                        // the keys [side][PE, the nearest first][8]
+var sel = @zeros([K]u16);
+var zk: [K]f32 align(8) = @zeros([K]f32);
+var ids = @zeros([2]u32);
+var p = @zeros([10]f32);
+var p0: f32 = 0.0;
+var have_p0: bool = false;
+var have_soft: bool = false;
+
+var ng_open: bool = NGRAM;                              // the next sums of the stream column are the n-gram block's
+// sums of the stream column, of the mid row, sides' logits of the pass so far
+var nn: u16 = 0;
+var nm: u16 = 0;
+var sides: u16 = 0;
+var r_busy: bool = false;
+var r_ptr: [*]u32 = &ids;
+var r_len: u16 = 0;
+var rs_out: u16 = 0;
+var q_busy: bool = false;
+var q_ptr: [*]u32 = &ids;
+var q_len: u16 = 0;
+var qs_out: u16 = 0;
+
+var t_words = @zeros([2]u32);
+fn stamp(comptime k: u16) void {
+  if (!LOOP) {
+    tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words));
+    stats[k] = t_words[0];
+  }
+}
+
+fn v(comptime a: [*]f32, comptime from: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, from);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> a[o + i] });
+}
+
+// Fixed operands, <array>_<from>_<length>: constants of the module, loaded by one instruction (csl/mid.csl)
+const dbg_16_9 = v(&dbg, 16, 9);
+const ex_0_K = v(&ex, 0, K);
+const ey_0_K = v(&ey, 0, K);
+const ms_2_32 = v(&ms, 2, 32);
+const ms_34_16 = v(&ms, 34, 16);
+const p_0_9 = v(&p, 0, 9);
+const p_1_K = v(&p, 1, K);
+const zk_0_K = v(&zk, 0, K);
+const rv_0_16 = v(&rv, 0, 16);
+const rv_16_16 = v(&rv, 16, 16);
+const sc_0_16 = v(&sc, 0, 16);
+const sc_16_16 = v(&sc, 16, 16);
+const sc_32_16 = v(&sc, 32, 16);
+const xr_2_32 = v(&xr, 2, 32);
+
+// ---- records, one at a time on each line ----
+noinline fn r_send(b: [*]u32, n: u16) void {
+  if (r_busy) {
+    r_ptr = b;
+    r_len = n;
+    return;
+  }
+  r_busy = true;
+  rmc.send_n(b, n);
+}
+
+noinline fn q_send(b: [*]u32, n: u16) void {
+  if (q_busy) {
+    q_ptr = b;
+    q_len = n;
+    return;
+  }
+  q_busy = true;
+  qmc.send_n(b, n);
+}
+
+task r_sent() void {
+  r_busy = false;
+  rs_out += 1;
+  if (!LOOP) {
+    stats[12] = rs_out;
+  }
+  if (r_len != 0) {
+    const n = r_len;
+    r_len = 0;
+    r_send(r_ptr, n);
+    return;
+  }
+  end_check();
+}
+
+task q_sent() void {
+  q_busy = false;
+  qs_out += 1;
+  if (!LOOP) {
+    stats[13] = qs_out;
+  }
+  if (q_len != 0) {
+    const n = q_len;
+    q_len = 0;
+    q_send(q_ptr, n);
+    return;
+  }
+  end_check();
+}
+
+// ---- the mixes, the shared expert's gate ----
+fn factor(comptime s: u16, comptime to: u16, scale: f32) void {
+  const a = p1[s] * M1;
+  const b = sm.rsqrt(a + EPS);
+  rr[to + s] = b * scale;
+}
+
+// (places known when compiled, no loop: the whole region waits for these four numbers)
+fn norm_factors(comptime m: u16) void {
+  const o = 6 * m;
+  const scale = c32[if (m == 2) 12 else 3 * m];
+  factor(0, o, scale);
+  factor(1, o, scale);
+  factor(2, o, scale);
+  factor(3, o, scale);
+  rr[o + 4] = @bitcast(f32, @as(u32, p1[4]));
+  r_send(@ptrcast([*]u32, &rr[o]), 4);
+  q_send(@ptrcast([*]u32, &rr[o]), 5);
+  for (@range(u16, 4)) |s| {                         // (after the sends: nobody waits for this)
+    if (!(p1[s] < 3.0e38)) { stats[15] += 1; }       // also a NaN
+    if (rr[o + s] > 256.0) { stats[9] += 1; }
+  }
+}
+
+noinline fn injection(m: u16) void {
+  const o = 6 * m;
+  for (@range(u16, 4)) |q| {
+    var a = rr[o] * p2[4 * q];
+    for (@range(u16, 1, 4, 1)) |s| { const b = rr[o + s] * p2[4 * q + s]; a = a + b; }
+    const x = a * c32[3 * m + 1];
+    inj[4 * m + q] = sm.sigmoid(x) * c32[3 * m + 2];
+  }
+  r_send(@ptrcast([*]u32, &inj[4 * m]), 4);
+}
+
+noinline fn ngram(s: u16) void {  // (an operation per line: what is not to be fused is not in one expression)
+  const k1 = ng_sums[s] * M1;
+  const k2 = k1 * c32[8];
+  const rk = sm.rsqrt(k2 + EPS);
+  const h1 = ng_sums[4 + s] * M1; const rh = sm.rsqrt(h1 + EPS);
+  const x = ng_sums[8 + s] * c32[9];
+  const y = x * rk;
+  const z = y * rh;
+  const g = z * RD;
+  var a = sm.abs(g);
+  if (a < 1.0e-6) { a = 1.0e-6; }
+  const q = a * sm.rsqrt(a);
+  const al = sm.sigmoid(if (g > 0.0) q else if (g < 0.0) -q else 0.0);
+  const v1 = ng_sums[12] * M1;
+  const v2 = v1 * c32[10];
+  const aa = al * al;
+  const v3 = aa * v2;
+  const r = sm.rsqrt(v3 + EPS);
+  ng_out[s] = al * c32[11];
+  const c = al * r; ng_out[4 + s] = c * c32[11];
+}
+
+var mds = @zeros([if (DRAFT) 4 else 0]f32);         // e^2, h^2; r_e, r_h
+var mfl = @zeros([if (DRAFT) 2 else 0]u16);          // the pass's first sums are due, the pass has the final mixer
+fn fin_now() bool { return FIN and (!DRAFT or mfl[1] != 0); }
+task stream_sums() void {
+  if (DRAFT) {
+    if (mfl[0] != 0) {
+      mfl[0] = 0; nrd.start_n(&p1, 5);
+      const a = mds[0] * M1; mds[2] = sm.rsqrt(a + EPS);
+      const b = mds[1] * M1;
+      const c = b * 0.25;
+      mds[3] = sm.rsqrt(c + EPS);
+      r_send(@ptrcast([*]u32, &mds[2]), 2); return;
+    }
+  }
+  if (NGRAM) {
+    if (ng_open) {
+      ng_open = false;
+      nrd.start_n(&p1, 5);
+      ngram(0);
+      ngram(1);
+      ngram(2);
+      ngram(3);
+      r_send(@ptrcast([*]u32, &ng_out), 8);
+      return;
+    }
+  }
+  nn += 1;
+  if (!LOOP) { stats[10] = nn; }
+  if (nn == 1) {
+    if (DRAFT) { mfl[1] = if ((@as(u32, p1[4]) & 0x100000) != 0) 1 else 0; }          // (bit 20 of the position)
+    stamp(0);
+    nrd.start_n(&p2, 16);
+    norm_factors(0);
+    stamp(1);
+    return;
+  }
+  if (nn == 2) {
+    nrd.start_n(&p1, 5);
+    injection(0);
+    return;
+  }
+  if (nn == 3) {
+    nrd.start_n(&p2, 16);
+    norm_factors(1);
+    return;
+  }
+  if (nn == 4) {
+    nrd.start_n(&p3, 1);
+    injection(1);
+    return;
+  }
+  if (FIN) {
+    if (nn == 6) { norm_factors(2); return; }        // the final mixer
+    if (fin_now()) { nrd.start_n(&p1, 5); }
+  }
+  p0 = sm.sigmoid(p3[0] * c32[7]);
+  have_p0 = true;
+  weights_out();
+}
+
+// ---- GDN ----
+task mid_sums() void {
+  nm += 1;
+  if (!LOOP) { stats[11] = nm; }
+  if (nm == 1) {
+    stamp(2);
+    @fadds(xr_2_32, ms_2_32, EPS);
+    mrd.start_n(&bd, 64);
+    rq.make();
+    @fmovs(sc_0_16, rv_16_16);                       // r_k
+    @fmuls(sc_16_16, rv_0_16, RN);                   // s_q
+    @fmuls(sc_32_16, ms_34_16, sc_0_16);
+    @fmuls(sc_32_16, sc_32_16, sc_16_16);
+    q_send(@ptrcast([*]u32, &sc), 48);
+    stamp(3);
+    return;
+  }
+  if (nm == 2) {
+    mrd.start_n(@ptrcast([*]f32, &ms[2]), 32);
+    q_send(@ptrcast([*]u32, &bd), 64);
+    return;
+  }
+  stamp(4);
+  @fmuls(xr_2_32, ms_2_32, MN);
+  @fadds(xr_2_32, xr_2_32, EPS);
+  rq.make();
+  q_send(@ptrcast([*]u32, &rv), 32);
+  stamp(5);
+}
+
+// ---- experts ----
+// exp of the 8 numbers in ex, all <= 0: 2^n times a polynomial of degree 3 (7.5e-5 relative), eight at a time
+var ex: [K]f32 align(8) = @zeros([K]f32);
+var ey: [K]f32 align(8) = @zeros([K]f32);
+var en = @zeros([K]i16);
+const en_K = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{K} -> en[i] });
+noinline fn exps() void {
+  @fmuls(ex_0_K, ex_0_K, 1.4426950408889634);
+  @fmaxs(ex_0_K, ex_0_K, -126.0);
+  @fs2xp16(en_K, ex_0_K);                                    // round to nearest even
+  @xp162fs(ey_0_K, en_K);
+  @fsubs(ex_0_K, ex_0_K, ey_0_K);
+  @fmuls(ey_0_K, ex_0_K, 0.0551716610789299);
+  @fadds(ey_0_K, ey_0_K, 0.2426111251115799); @fmuls(ey_0_K, ey_0_K, ex_0_K);
+  @fadds(ey_0_K, ey_0_K, 0.6932609677314758); @fmuls(ey_0_K, ey_0_K, ex_0_K);
+  @fadds(ey_0_K, ey_0_K, 0.9999280571937561);
+  @sll16(en_K, en_K, @as(u16, 7));
+  const hi = @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &ey), .extent = K,
+      .stride = 2 }), 1, u16);
+  @add16(hi, hi, en_K);
+}
+
+fn arm_side(comptime e: bool) void {
+  const at: u16 = if (e) E / 2 else 0;
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &best.lv[at]), .extent = E / 2 }),
+         @get_dsd(fabin_dsd,
+             .{ .extent = E / 2, .input_queue = @get_input_queue(if (e) ga_res.iq_e else ga_res.iq_w) }),
+         .{ .async = true, .ut_id = @get_ut_id(if (e) ga_res.ut_e else ga_res.ut_w),
+             .activate = @get_local_task_id(if (e) ga_res.t_e else ga_res.t_w) });
+}
+
+task west_in() void {
+  sides += 1;
+  if (!LOOP) {
+    stats[14] = sides;
+  }
+  choose();
+}
+
+task east_in() void {
+  sides += 1;
+  if (!LOOP) {
+    stats[14] = sides;
+  }
+  choose();
+}
+
+fn choose() void {
+  if (sides < 2) { return; }
+  stamp(6);
+  best.set();
+  for (@range(u16, K)) |k| { zk[k] = best.top; sel[k] = best.pop(); }
+  const hw = @ptrcast([*]u16, &ids);
+  for (@range(u16, 4)) |k| { hw[k] = sel[2 * k] | (sel[2 * k + 1] << 8); }
+  r_send(&ids, 2);
+  stamp(7);
+  @activate(t_step);
+}
+
+const t_step = @get_local_task_id(t_step_id);
+task softmax() void {
+  @fsubs(ex_0_K, zk_0_K, zk[0]);
+  @fmuls(ex_0_K, ex_0_K, c32[6]);
+  exps();
+  var sum: f32 = ey[0];
+  for (@range(u16, 1, K, 1)) |k| { sum = sum + ey[k]; }
+  const inv = sm.inverse(sum);
+  @fmuls(p_1_K, ey_0_K, inv);
+  have_soft = true;
+  weights_out();
+}
+
+fn weights_out() void {
+  if (!have_p0 or !have_soft) { return; }
+  have_p0 = false; have_soft = false;
+  p[0] = p0;
+  q_send(@ptrcast([*]u32, &p), 9);
+  stamp(8);
+}
+
+fn arm() void {
+  nn = 0;
+  nm = 0;
+  sides = 0;
+  rs_out = 0;
+  qs_out = 0;
+  if (DRAFT) {
+    mfl[0] = 1;
+    nrd.start_n(&mds, 2);
+  } else if (NGRAM) {
+    ng_open = true;
+    nrd.start_n(&ng_sums, 13);
+  } else {
+    nrd.start_n(&p1, 5);
+  }
+  if (!SP) { mrd.start_n(@ptrcast([*]f32, &ms[2]), 48); }
+  arm_side(false); arm_side(true);
+}
+
+const QS: u16 = (if (SP) @as(u16, 3) else 6) + (if (FIN) @as(u16, 1) else 0);
+const RS: u16 = (if (NGRAM) @as(u16, 6) else 5) + (if (FIN) @as(u16, 1) else 0);
+fn end_check() void {
+  if (DRAFT) {
+    if (rs_out < 6 + mfl[1] or qs_out < 3 + mfl[1]) {
+      return;
+    }
+  } else if (rs_out < RS or qs_out < QS) {
+    return;
+  }
+  if (!LOOP) {
+    for (@range(u16, 2)) |m| {
+      for (@range(u16, 4)) |i| {
+        dbg[8 * m + i] = rr[6 * m + i];
+        dbg[8 * m + 4 + i] = inj[4 * m + i];
+      }
+    }
+    @fmovs(dbg_16_9, p_0_9);
+    dbg[25] = @bitcast(f32, ids[0]); dbg[26] = @bitcast(f32, ids[1]);
+    if (FIN) { for (@range(u16, 4)) |i| { dbg[28 + i] = rr[12 + i]; } }
+    if (DRAFT) { dbg[32] = mds[2]; dbg[33] = mds[3]; }
+  }
+  arm();
+  if (!LOOP) { if (rc.pass_done() and !free) { sys_mod.unblock_cmd_stream(); } }
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!LOOP) { tsc.enable_tsc(); }
+  if (!armed) { armed = true; arm(); }
+  if (!LOOP) { free = op == 1; }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void {
+  if (LOOP or free) {
+    sys_mod.unblock_cmd_stream();
+  } else if (rc.run()) {
+    sys_mod.unblock_cmd_stream();
+  }
+}
+
+comptime {
+  @comptime_assert(NG * 16 == E);
+  @bind_local_task(stream_sums, @get_local_task_id(n_rd_res.done));
+  if (!SP) { @bind_local_task(mid_sums, @get_local_task_id(m_rd_res.done)); }
+  @bind_local_task(r_sent, @get_local_task_id(r_mc_res.done));
+  @bind_local_task(q_sent, @get_local_task_id(q_mc_res.done));
+  @bind_local_task(west_in, @get_local_task_id(ga_res.t_w));
+  @bind_local_task(east_in, @get_local_task_id(ga_res.t_e));
+  @bind_local_task(softmax, t_step);
+  @initialize_queue(@get_input_queue(ga_res.iq_w), .{ .color = @get_color(ga.c_w) });
+  @initialize_queue(@get_input_queue(ga_res.iq_e), .{ .color = @get_color(ga.c_e) });
+  @export_symbol(c32_ptr, "c32");
+  @export_symbol(dbg_ptr, "dbg");
+  @export_symbol(z_ptr, "z");
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init); @export_symbol(f_run);
+}

@@ -1,0 +1,186 @@
+// experts.csl: the experts' weights in a cell: 4-bit tiles -> f16 -> products, and the workspace all vector work of the
+// cell shares. No fabric, no tasks. Module of csl/cell.csl; tests/micro/prod_pe.csl runs it on one PE.
+// (The formats and the arithmetic of csl/tiles.csl in 2.2 KB less memory: one workspace instead of a buffer per step,
+// the scales copied like the slices.)
+//
+// A cell holds, of every expert, one tile of each matrix: 16 hidden values x 4 channels. Codes u = code + 8 (0 .. 15),
+// one f16 scale per tile:
+//   A slice, 32 words: [g 4][o 8] nibble i from the top: input 4 g + i, output o (o = 0 .. 3 the gate's channels, 4 ..
+//     7 up's)
+//   B slice, 16 words: [r 16]     nibble c from the top: channel c, hidden output r
+//   scales, 3 words: gate, up, down, each times 2^20
+// Slice 0 is the shared expert, slice 1 + e expert e. A block works on S = 9 slices: the shared one and the 8 of the
+// router's choice, in this order.
+//
+// A nibble at bits 7 .. 4 of an f16 is the (subnormal) number u 2^-20, exact on the CS-3: unpacking is shifts and
+// masks, without a conversion. A's nibbles 0 and 3 come out at bits 3 .. 0, which saves a shift or a mask: u 2^-24, and
+// their inputs are 16 times as large, so the products are the same. The offset of 8 is one number per row of products,
+// the same for all
+// outputs: -8 2^-20 times the sum of the inputs; it is the sums' start value. The tile's scale is applied to the
+//   finished sums (A) or to the activations (B).
+// Products: out += column x, one f32 rounding per add, columns in order; 2 per cycle.
+//
+// The workspace ws: nothing in it lives longer than from prepare_a to products_a, from prepare_b to products_b, or than
+// one task (csl/cell.csl: the mixes' products, the state's). In f32 units:
+//   A: tile 0 .. 575, copied slices 576 .. 719, after the expansion free for the scales;   B: tile 0 .. 287, copied
+//     slices 288 .. 359, then scratch
+param EX: u16;                       // experts held, a power of two: numbers are taken modulo it
+param w: [*]u16;  // the cell's words: A slices [EX + 1][32], B slices [EX + 1][16], scales [EX + 1][3]
+param ids: [*]u16;                   // the 8 chosen experts
+
+const S: u16 = 9;
+const AS: u16 = 32; const BS: u16 = 16;
+const NA: u16 = S * 8;                               // sums of a block (A)
+const NX: u16 = 16;                                  // hidden values of a row
+const NB: u16 = S * 4;                               // activations of a block
+const AT_B: u16 = (EX + 1) * AS;
+const AT_S: u16 = AT_B + (EX + 1) * BS;
+const NA_I: i16 = @as(i16, NA);
+const OFFSET: f32 = -7.62939453125e-06;              // -8 2^-20
+
+var ws: [720]f32 align(16) = @zeros([720]f32);
+var sc: [28]f16 = @zeros([28]f16);                   // scales of the block's slices, [slice][gate, up, down]
+var acts: [NB]f16 align(16) = @zeros([NB]f16);       // activations times the down scales
+
+fn pw(p: [*]u16, at: u16) [*]u16 { return @ptrcast([*]u16, &p[at]); }
+fn f16_at(p: [*]f16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn f32_at(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn v(comptime from: u16, comptime n: u16) mem1d_dsd {
+  const o = @as(i16, from);
+  return @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> ws[o + i] });
+}
+
+fn words(at: u16) [*]u16 { return @ptrcast([*]u16, &ws[at]); }
+
+// Fixed operands: constants of the module, loaded by one instruction (csl/mid.csl says why)
+const ws_362_18 = v(362, 18);
+const ws_362_9 = v(362, 9);
+const ws_362_NB = v(362, NB);
+const ws_371_9 = v(371, 9);
+const ws_380_18 = v(380, 18);
+const ws_578_16 = v(578, 16);
+const ws_578_2 = v(578, 2);
+const ws_578_4 = v(578, 4);
+const ws_578_8 = v(578, 8);
+const ws_578_NA = v(578, NA);
+const ws_580_2 = v(580, 2);
+const ws_582_4 = v(582, 4);
+const ws_586_8 = v(586, 8);
+const scales_a = @get_dsd(mem4d_dsd, .{ .tensor_access = |k, j, i|{S, 2, 4} -> sc[3 * k + j] });
+const scales_b = @get_dsd(mem4d_dsd, .{ .tensor_access = |c, k|{4, S} -> sc[3 * k + 2] });
+const acts_NB = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NB} -> acts[i] });
+
+// ---- the block's slices (n words each, at w[at ..]) behind each other ----
+const c_dst = @get_dsr(dsr_dest, 3); const c_src = @get_dsr(dsr_src1, 3);
+noinline fn copy(at: u16, n: u16, to: [*]u16) void {
+  @load_to_dsr(c_dst, @get_dsd(mem1d_dsd, .{ .base_address = to, .extent = n }), .{ .save_address = true });
+  @load_to_dsr(c_src, @get_dsd(mem1d_dsd, .{ .base_address = w, .extent = n }), .{ .save_address = false });
+  var from = at;
+  var k: u16 = 0;
+  while (true) : (k += 1) {
+    @set_dsr_base_addr(c_src, pw(w, from));
+    @mov16(c_dst, c_src);
+    if (k == S - 1) { return; }
+    from = at + n + (ids[k] & (EX - 1)) * n;
+  }
+}
+
+const v_src = @get_dsr(dsr_src0, 8); const v_dst = @get_dsr(dsr_dest, 8);
+const v_xs = @get_xdsr(11); const v_xd = @get_xdsr(10);
+const v_s0 = @get_sr(15);
+var anchor = @zeros([2]u16);  // shape of the descriptors below; their addresses are set at run time
+
+fn mask(p: [*]u16, n: u16) void {
+  const t = @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n });
+  @and16(t, t, @as(u16, 0x00F0));
+}
+
+// ---- A: gate and up ----
+noinline fn prepare_a() void {                       // ws = [input 16][slice][o 8], u 2^-20 or 2^-24 (x_by)
+  copy(0, AS, words(576));
+  copy(AT_S, 3, @ptrcast([*]u16, &sc));
+  @load_to_dsr_xdsr_sr(v_src, v_xs, .{v_s0}, @get_dsd(mem4d_dsd,
+      .{ .tensor_access = |g, s, o|{4, S, 8} -> anchor[32 * s + 8 * g + o] }), .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(v_dst, v_xd, .{}, @get_dsd(mem4d_dsd,
+      .{ .tensor_access = |g, i|{4, NA} -> anchor[4 * NA_I * g + i] }), .{ .save_address = false });
+  @set_dsr_base_addr(v_src, words(576));
+  const p = words(0);
+  @set_dsr_base_addr(v_dst, p);                @slr16(v_dst, v_src, @as(u16, 12));
+  @set_dsr_base_addr(v_dst, pw(p, 2 * NA));    @and16(v_dst, v_src, @as(u16, 0x00F0));
+  @set_dsr_base_addr(v_dst, pw(p, 3 * NA));    @and16(v_dst, v_src, @as(u16, 0x000F));
+  // nibble 1 needs both: the shift, then the mask where it lies
+  @set_dsr_base_addr(v_dst, pw(p, NA));        @slr16(v_dst, v_src, @as(u16, 4));
+  @load_to_dsr_xdsr_sr(v_src, v_xs, .{}, @get_dsd(mem4d_dsd,
+      .{ .tensor_access = |g, i|{4, NA} -> anchor[4 * NA_I * g + i] }), .{ .save_address = false });
+  @set_dsr_base_addr(v_src, pw(p, NA));        @and16(v_dst, v_src, @as(u16, 0x00F0));
+}
+
+const x_by: [16]f16 align(16) = [16]f16{ 16.0, 1.0, 1.0, 16.0, 16.0, 1.0, 1.0, 16.0, 16.0, 1.0, 1.0, 16.0, 16.0, 1.0,
+    1.0, 16.0 };
+var xt: [16]f16 align(16) = @zeros([16]f16);         // the inputs times x_by
+const xt_16 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> xt[i] });
+const x_by_16 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> x_by[i] });
+var start: f32 = 0.0;                                // what the sums of a block (A) start with
+noinline fn start_a(xs: [*]f16) void {               // before the choice is known: once per input
+  @fh2s(ws_578_16, f16_at(xs, 16));                 // the inputs' sum, by halving
+  @fadds(ws_578_8, ws_578_8, ws_586_8);
+  @fadds(ws_578_4, ws_578_4, ws_582_4);
+  @fadds(ws_578_2, ws_578_2, ws_580_2);
+  start = (ws[578] + ws[579]) * OFFSET;
+  @fmulh(xt_16, f16_at(xs, 16), x_by_16);
+}
+
+// a = [slice][o 8] sums: over the 16 inputs, times the tile's scale
+noinline fn products_a(comptime a: mem1d_dsd) void {            // the inputs: start_a's
+  @fmovs(a, start);
+  products(a, NA, words(0), @ptrcast([*]f16, &xt), NX);
+  @fh2s(ws_578_NA, scales_a);
+  @fmuls(a, a, ws_578_NA);
+}
+
+// ---- B: down ----
+noinline fn prepare_b() void {                       // ws = [channel 4][slice][r 16], u 2^-20
+  copy(AT_B, BS, words(288));
+  @load_to_dsr(v_src, @get_dsd(mem1d_dsd, .{ .base_address = words(288), .extent = S * BS }),
+      .{ .save_address = false });
+  // walks through the four planes
+  @load_to_dsr(v_dst, @get_dsd(mem1d_dsd, .{ .base_address = words(0), .extent = S * BS }), .{ .save_address = true });
+  @slr16(v_dst, v_src, @as(u16, 8));
+  @slr16(v_dst, v_src, @as(u16, 4));
+  @mov16(v_dst, v_src);
+  @sll16(v_dst, v_src, @as(u16, 4));
+  mask(words(0), NB * 16);
+}
+
+// out[r 16] = sum over the block's activations ps[channel 4][slice]
+noinline fn products_b(comptime out: mem1d_dsd, ps: [*]f16) void {
+  @fmulh(acts_NB, f16_at(ps, NB), scales_b);
+  @fh2s(ws_362_NB, acts_NB);  // their sum: 36 -> 18 -> 9 by halving, then one after the other
+  @fadds(ws_362_18, ws_362_18, ws_380_18);
+  @fadds(ws_362_9, ws_362_9, ws_371_9);
+  var t: f32 = ws[362];
+  var k: u16 = 1;
+  while (k < S) : (k += 1) { t = t + ws[362 + k]; }
+  @fmovs(out, t * OFFSET);
+  products(out, 16, words(0), &acts, NB);
+}
+
+// ---- products ----
+const g_dst = @get_dsr(dsr_dest, 2);
+const g_acc = @get_dsr(dsr_src0, 2);
+const g_col = @get_dsr(dsr_src1, 2);
+fn mac(x: f16) void { @fmachs(g_dst, g_acc, g_col, x); }
+var anchor_f = @zeros([2]f16);
+// the loop of products, one copy: g_dst, g_acc and the column's shape g_col are loaded by the caller
+noinline fn columns(t: [*]u16, xs: [*]f16, n: u16) void {
+  @set_dsr_base_addr(g_col, @ptrcast([*]f16, t));
+  @map(mac, f16_at(xs, n));
+}
+
+// o[0 .. rows) += sum over the n inputs c of column c of t times xs[c]
+fn products(comptime o: mem1d_dsd, comptime rows: u16, t: [*]u16, xs: [*]f16, n: u16) void {
+  @load_to_dsr(g_dst, o, .{ .save_address = false });
+  @load_to_dsr(g_acc, o, .{ .save_address = false });
+  @load_to_dsr(g_col, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{rows} -> anchor_f[i] }), .{ .save_address = true });
+  columns(t, xs, n);
+}

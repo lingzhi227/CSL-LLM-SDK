@@ -1,0 +1,4 @@
+prompt,state_MB,wafer_reads_it_itself_s,gpu_prefill_vllm_s,virtual_sdk_s,virtual_direct_s,real_gpu_prefill_hf_s,real_gpu_to_files_s,real_network_s,real_open_and_check_s,real_convert_s,real_wafer_load_s,real_total_s
+8000,200,0.98,0.53,22.2,0.53,2.2333,1.48,37.35,1.083,1.85,20.954,65.0
+32000,790,4.22,4.15,21.34,4.16,17.709,1.72,134.68,4.493,7.096,24.499,190.2
+130000,3198,20.6,48.45,50.31,48.47,,,,,,,

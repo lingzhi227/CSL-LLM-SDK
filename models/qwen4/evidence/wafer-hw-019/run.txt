@@ -1,0 +1,206 @@
+[     5.6 s] starting SdkRuntime (artifact upload, program load)
+Event 2026-12-22 07:01:27 +0000 UTC reason=InconsistentVersion wsjob=wsjob-qph5eotvf3ne8msxdc9mhy message='Warning: client semantic version 1.14.0 is inconsistent with cluster server semantic version 1.20.2, there's a risk job could fail due to inconsistent setup.'
+Could not find coordinator IP:port in cluster details
+Empty ingress service url. Falling back to default server: [address]
+[  3501.2 s] runtime up
+[  3512.6 s] layer 0: 495 MiB sent
+[  3521.9 s] layer 1: 535 MiB sent
+[  3532.0 s] layer 2: 495 MiB sent
+[  3540.7 s] layer 3: 488 MiB sent
+[  3551.3 s] layer 4: 495 MiB sent
+[  3561.8 s] layer 5: 495 MiB sent
+[  3570.8 s] layer 6: 495 MiB sent
+[  3579.8 s] layer 7: 488 MiB sent
+[  3589.9 s] layer 8: 495 MiB sent
+[  3599.7 s] layer 9: 495 MiB sent
+[  3608.4 s] layer 10: 495 MiB sent
+[  3617.9 s] layer 11: 488 MiB sent
+[  3630.3 s] layer 12: 495 MiB sent
+[  3639.6 s] layer 13: 495 MiB sent
+[  3649.0 s] layer 14: 495 MiB sent
+[  3657.9 s] layer 15: 488 MiB sent
+[  3666.6 s] layer 16: 495 MiB sent
+[  3675.7 s] layer 17: 495 MiB sent
+[  3685.5 s] layer 18: 495 MiB sent
+[  3693.8 s] layer 19: 488 MiB sent
+[  3702.4 s] layer 20: 495 MiB sent
+[  3711.1 s] layer 21: 495 MiB sent
+[  3721.6 s] layer 22: 495 MiB sent
+[  3730.5 s] layer 23: 488 MiB sent
+[  3739.8 s] layer 24: 495 MiB sent
+[  3751.1 s] layer 25: 495 MiB sent
+[  3762.8 s] layer 26: 495 MiB sent
+[  3772.5 s] layer 27: 488 MiB sent
+[  3783.0 s] layer 28: 495 MiB sent
+[  3791.9 s] layer 29: 495 MiB sent
+[  3802.1 s] layer 30: 495 MiB sent
+[  3812.2 s] layer 31: 488 MiB sent
+[  3823.0 s] layer 32: 495 MiB sent
+[  3833.2 s] layer 33: 495 MiB sent
+[  3842.9 s] layer 34: 495 MiB sent
+[  3853.1 s] layer 35: 488 MiB sent
+[  3862.6 s] layer 36: 495 MiB sent
+[  3872.5 s] layer 37: 495 MiB sent
+[  3884.9 s] layer 38: 495 MiB sent
+[  3894.0 s] layer 39: 496 MiB sent
+[  3904.1 s] M: 512 MiB sent
+[  3908.6 s] n-gram table: head 0 sent
+[  3913.5 s] n-gram table: head 1 sent
+[  3918.8 s] n-gram table: head 2 sent
+[  3923.7 s] n-gram table: head 3 sent
+[  3928.5 s] n-gram table: head 4 sent
+[  3933.5 s] n-gram table: head 5 sent
+[  3938.5 s] n-gram table: head 6 sent
+[  3943.3 s] n-gram table: head 7 sent
+[  3947.7 s] n-gram table: head 8 sent
+[  3952.7 s] n-gram table: head 9 sent
+[  3957.2 s] n-gram table: head 10 sent
+[  3961.9 s] n-gram table: head 11 sent
+[  3966.8 s] n-gram table: head 12 sent
+[  3971.0 s] n-gram table: head 13 sent
+[  3976.2 s] n-gram table: head 14 sent
+[  3980.8 s] n-gram table: head 15 sent
+[  4015.6 s] all parts sent: 26.1 GiB in 514 s
+[  4038.5 s] every part read back
+[  4038.5 s] f_init done
+[  4038.8 s] chat_lisbon@0@36000: 41 prompt tokens, first token after 0.00 s, 200 tokens, 718 tokens per second after the first, counters {'results': 240, 'generated': 200, 'done': 1, 'start': 7202139, 'fed_guesses': 0, 'right': 0, 'position': 0, 'next_position': 240, 'why': 2, 'taken_back': 0, 'questions': 0, 'answers': 0, 'old': 0, 'lost': 0, 'chained': 0}
+[  4038.9 s] chat_lisbon@7@36000: 41 prompt tokens, first token after 0.00 s, 200 tokens, 1231 tokens per second after the first, counters {'results': 240, 'generated': 200, 'done': 1, 'start': 225485706, 'fed_guesses': 792, 'right': 91, 'position': 0, 'next_position': 240, 'why': 2, 'taken_back': 701, 'questions': 847, 'answers': 847, 'old': 55, 'lost': 0, 'chained': 58}
+[  4038.9 s] chat_lisbon@7@36000: the same tokens as chat_lisbon@0@36000: True
+[  4039.2 s] code_lru@0@36000: 47 prompt tokens, first token after 0.00 s, 200 tokens, 718 tokens per second after the first, counters {'results': 246, 'generated': 200, 'done': 1, 'start': 364119457, 'fed_guesses': 0, 'right': 0, 'position': 0, 'next_position': 246, 'why': 2, 'taken_back': 0, 'questions': 847, 'answers': 847, 'old': 55, 'lost': 0, 'chained': 58}
+[  4039.4 s] code_lru@7@36000: 47 prompt tokens, first token after 0.00 s, 200 tokens, 1783 tokens per second after the first, counters {'results': 246, 'generated': 200, 'done': 1, 'start': 584503814, 'fed_guesses': 552, 'right': 131, 'position': 0, 'next_position': 246, 'why': 2, 'taken_back': 421, 'questions': 1454, 'answers': 1454, 'old': 110, 'lost': 0, 'chained': 124}
+[  4039.4 s] code_lru@7@36000: the same tokens as code_lru@0@36000: True
+[  4039.7 s] math_trains@0@36000: 92 prompt tokens, first token after 0.01 s, 200 tokens, 718 tokens per second after the first, counters {'results': 291, 'generated': 200, 'done': 1, 'start': 731797553, 'fed_guesses': 0, 'right': 0, 'position': 0, 'next_position': 291, 'why': 2, 'taken_back': 0, 'questions': 1454, 'answers': 1454, 'old': 110, 'lost': 0, 'chained': 124}
+[  4039.9 s] math_trains@7@36000: 92 prompt tokens, first token after 0.01 s, 200 tokens, 1675 tokens per second after the first, counters {'results': 291, 'generated': 200, 'done': 1, 'start': 962516776, 'fed_guesses': 579, 'right': 125, 'position': 0, 'next_position': 291, 'why': 2, 'taken_back': 454, 'questions': 2097, 'answers': 2097, 'old': 174, 'lost': 0, 'chained': 191}
+[  4039.9 s] math_trains@7@36000: the same tokens as math_trains@0@36000: True
+[  4040.2 s] chinese_history@0@36000: 37 prompt tokens, first token after 0.00 s, 200 tokens, 718 tokens per second after the first, counters {'results': 236, 'generated': 200, 'done': 1, 'start': 1065359677, 'fed_guesses': 0, 'right': 0, 'position': 0, 'next_position': 236, 'why': 2, 'taken_back': 0, 'questions': 2097, 'answers': 2097, 'old': 174, 'lost': 0, 'chained': 191}
+[  4040.3 s] chinese_history@7@36000: 37 prompt tokens, first token after 0.00 s, 200 tokens, 1474 tokens per second after the first, counters {'results': 236, 'generated': 200, 'done': 1, 'start': 1296589208, 'fed_guesses': 656, 'right': 112, 'position': 0, 'next_position': 236, 'why': 2, 'taken_back': 544, 'questions': 2818, 'answers': 2818, 'old': 239, 'lost': 0, 'chained': 257}
+[  4040.3 s] chinese_history@7@36000: the same tokens as chinese_history@0@36000: True
+[  4040.6 s] json_tool@0@36000: 51 prompt tokens, first token after 0.00 s, 156 tokens, 718 tokens per second after the first, counters {'results': 206, 'generated': 156, 'done': 1, 'start': 1418573495, 'fed_guesses': 0, 'right': 0, 'position': 0, 'next_position': 206, 'why': 1, 'taken_back': 0, 'questions': 2818, 'answers': 2818, 'old': 239, 'lost': 0, 'chained': 257}
+[  4040.7 s] json_tool@7@36000: 51 prompt tokens, first token after 0.00 s, 156 tokens, 2008 tokens per second after the first, counters {'results': 206, 'generated': 156, 'done': 1, 'start': 1592365386, 'fed_guesses': 382, 'right': 110, 'position': 0, 'next_position': 206, 'why': 1, 'taken_back': 272, 'questions': 3243, 'answers': 3243, 'old': 282, 'lost': 0, 'chained': 303}
+[  4040.7 s] json_tool@7@36000: the same tokens as json_tool@0@36000: True
+[  4041.4 s] long_8000@0@36000: 8000 prompt tokens, first token after 0.42 s, 200 tokens, 672 tokens per second after the first, counters {'results': 4103, 'generated': 200, 'done': 1, 'start': 1833853495, 'fed_guesses': 0, 'right': 0, 'position': 4096, 'next_position': 8199, 'why': 2, 'taken_back': 0, 'questions': 3243, 'answers': 3243, 'old': 282, 'lost': 0, 'chained': 303}
+[  4041.4 s] long_8000@0@36000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 4095: 1)
+[  4042.0 s] long_8000@7@36000: 8000 prompt tokens, first token after 0.42 s, 200 tokens, 1626 tokens per second after the first, counters {'results': 4103, 'generated': 200, 'done': 1, 'start': 2397488385, 'fed_guesses': 559, 'right': 129, 'position': 4096, 'next_position': 8199, 'why': 2, 'taken_back': 430, 'questions': 3862, 'answers': 3862, 'old': 342, 'lost': 0, 'chained': 364}
+[  4042.0 s] long_8000@7@36000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 4095: 1)
+[  4042.0 s] long_8000@7@36000: the same tokens as long_8000@0@36000: True
+[  4044.2 s] long_32000@0@36000: 32000 prompt tokens, first token after 1.77 s, 200 tokens, 662 tokens per second after the first, counters {'results': 3527, 'generated': 200, 'done': 1, 'start': 3939215768, 'fed_guesses': 0, 'right': 0, 'position': 28672, 'next_position': 32199, 'why': 2, 'taken_back': 0, 'questions': 3862, 'answers': 3862, 'old': 342, 'lost': 0, 'chained': 364}
+[  4044.2 s] long_32000@0@36000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 28671: 1)
+[  4046.3 s] long_32000@7@36000: 32000 prompt tokens, first token after 1.77 s, 200 tokens, 1650 tokens per second after the first, counters {'results': 3527, 'generated': 200, 'done': 1, 'start': 1307138934, 'fed_guesses': 544, 'right': 131, 'position': 28672, 'next_position': 32199, 'why': 2, 'taken_back': 413, 'questions': 4469, 'answers': 4469, 'old': 405, 'lost': 0, 'chained': 427}
+[  4046.3 s] long_32000@7@36000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 28671: 1)
+[  4046.3 s] long_32000@7@36000: the same tokens as long_32000@0@36000: True
+[  4050.6 s] long_64000@0@36000: 64000 prompt tokens, first token after 3.64 s, 200 tokens, 651 tokens per second after the first, counters {'results': 2759, 'generated': 200, 'done': 1, 'start': 165170539, 'fed_guesses': 0, 'right': 0, 'position': 61440, 'next_position': 64199, 'why': 2, 'taken_back': 0, 'questions': 4469, 'answers': 4469, 'old': 405, 'lost': 0, 'chained': 427}
+[  4050.6 s] long_64000@0@36000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 61439: 1)
+[  4054.7 s] long_64000@7@36000: 64000 prompt tokens, first token after 3.64 s, 200 tokens, 1525 tokens per second after the first, counters {'results': 2759, 'generated': 200, 'done': 1, 'start': 3370271423, 'fed_guesses': 575, 'right': 126, 'position': 61440, 'next_position': 64199, 'why': 2, 'taken_back': 449, 'questions': 5106, 'answers': 5106, 'old': 467, 'lost': 0, 'chained': 490}
+[  4054.7 s] long_64000@7@36000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 61439: 1)
+[  4054.7 s] long_64000@7@36000: the same tokens as long_64000@0@36000: True
+[  4061.2 s] long_100000@0@36000: 100000 prompt tokens, first token after 5.78 s, 200 tokens, 651 tokens per second after the first, counters {'results': 1895, 'generated': 200, 'done': 1, 'start': 3866625032, 'fed_guesses': 0, 'right': 0, 'position': 98304, 'next_position': 100199, 'why': 2, 'taken_back': 0, 'questions': 5106, 'answers': 5106, 'old': 467, 'lost': 0, 'chained': 490}
+[  4061.2 s] long_100000@0@36000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 98303: 1)
+[  4067.7 s] long_100000@7@36000: 100000 prompt tokens, first token after 5.78 s, 200 tokens, 1546 tokens per second after the first, counters {'results': 1895, 'generated': 200, 'done': 1, 'start': 241539259, 'fed_guesses': 569, 'right': 127, 'position': 98304, 'next_position': 100199, 'why': 2, 'taken_back': 442, 'questions': 5737, 'answers': 5737, 'old': 529, 'lost': 0, 'chained': 553}
+[  4067.7 s] long_100000@7@36000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 98303: 1)
+[  4067.7 s] long_100000@7@36000: the same tokens as long_100000@0@36000: True
+[  4074.8 s] long_109000@0@36000: 109000 prompt tokens, first token after 6.32 s, 200 tokens, 649 tokens per second after the first, counters {'results': 2703, 'generated': 200, 'done': 1, 'start': 1148936920, 'fed_guesses': 0, 'right': 0, 'position': 106496, 'next_position': 109199, 'why': 2, 'taken_back': 0, 'questions': 5737, 'answers': 5737, 'old': 529, 'lost': 0, 'chained': 553}
+[  4074.8 s] long_109000@0@36000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 106495: 1)
+[  4081.8 s] long_109000@7@36000: 109000 prompt tokens, first token after 6.32 s, 200 tokens, 1538 tokens per second after the first, counters {'results': 2703, 'generated': 200, 'done': 1, 'start': 2247673483, 'fed_guesses': 567, 'right': 127, 'position': 106496, 'next_position': 109199, 'why': 2, 'taken_back': 440, 'questions': 6368, 'answers': 6368, 'old': 593, 'lost': 0, 'chained': 618}
+[  4081.8 s] long_109000@7@36000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 106495: 1)
+[  4081.8 s] long_109000@7@36000: the same tokens as long_109000@0@36000: True
+[  4082.2 s] chat_lisbon@0@26000: 41 prompt tokens, first token after 0.00 s, 200 tokens, 718 tokens per second after the first, counters {'results': 240, 'generated': 200, 'done': 1, 'start': 2507869514, 'fed_guesses': 0, 'right': 0, 'position': 0, 'next_position': 240, 'why': 2, 'taken_back': 0, 'questions': 6368, 'answers': 6368, 'old': 593, 'lost': 0, 'chained': 618}
+[  4082.2 s] chat_lisbon@0@26000: the same tokens as chat_lisbon@0@36000: True
+[  4082.4 s] chat_lisbon@7@26000: 41 prompt tokens, first token after 0.00 s, 200 tokens, 1231 tokens per second after the first, counters {'results': 240, 'generated': 200, 'done': 1, 'start': 2779790865, 'fed_guesses': 792, 'right': 91, 'position': 0, 'next_position': 240, 'why': 2, 'taken_back': 701, 'questions': 7215, 'answers': 7215, 'old': 648, 'lost': 0, 'chained': 675}
+[  4082.4 s] chat_lisbon@7@26000: the same tokens as chat_lisbon@0@36000: True
+[  4082.8 s] code_lru@0@26000: 47 prompt tokens, first token after 0.00 s, 200 tokens, 718 tokens per second after the first, counters {'results': 246, 'generated': 200, 'done': 1, 'start': 2961389052, 'fed_guesses': 0, 'right': 0, 'position': 0, 'next_position': 246, 'why': 2, 'taken_back': 0, 'questions': 7215, 'answers': 7215, 'old': 648, 'lost': 0, 'chained': 675}
+[  4082.8 s] code_lru@0@26000: the same tokens as code_lru@0@36000: True
+[  4083.0 s] code_lru@7@26000: 47 prompt tokens, first token after 0.00 s, 200 tokens, 1783 tokens per second after the first, counters {'results': 246, 'generated': 200, 'done': 1, 'start': 3221460905, 'fed_guesses': 552, 'right': 131, 'position': 0, 'next_position': 246, 'why': 2, 'taken_back': 421, 'questions': 7822, 'answers': 7822, 'old': 703, 'lost': 0, 'chained': 739}
+[  4083.0 s] code_lru@7@26000: the same tokens as code_lru@0@36000: True
+[  4083.4 s] math_trains@0@26000: 92 prompt tokens, first token after 0.01 s, 200 tokens, 718 tokens per second after the first, counters {'results': 291, 'generated': 200, 'done': 1, 'start': 3364247507, 'fed_guesses': 0, 'right': 0, 'position': 0, 'next_position': 291, 'why': 2, 'taken_back': 0, 'questions': 7822, 'answers': 7822, 'old': 703, 'lost': 0, 'chained': 739}
+[  4083.4 s] math_trains@0@26000: the same tokens as math_trains@0@36000: True
+[  4083.5 s] math_trains@7@26000: 92 prompt tokens, first token after 0.01 s, 200 tokens, 1673 tokens per second after the first, counters {'results': 291, 'generated': 200, 'done': 1, 'start': 3645007365, 'fed_guesses': 580, 'right': 125, 'position': 0, 'next_position': 291, 'why': 2, 'taken_back': 455, 'questions': 8465, 'answers': 8465, 'old': 766, 'lost': 0, 'chained': 806}
+[  4083.5 s] math_trains@7@26000: the same tokens as math_trains@0@36000: True
+[  4083.9 s] chinese_history@0@26000: 37 prompt tokens, first token after 0.00 s, 200 tokens, 718 tokens per second after the first, counters {'results': 236, 'generated': 200, 'done': 1, 'start': 3786376667, 'fed_guesses': 0, 'right': 0, 'position': 0, 'next_position': 236, 'why': 2, 'taken_back': 0, 'questions': 8465, 'answers': 8465, 'old': 766, 'lost': 0, 'chained': 806}
+[  4083.9 s] chinese_history@0@26000: the same tokens as chinese_history@0@36000: True
+[  4084.1 s] chinese_history@7@26000: 37 prompt tokens, first token after 0.00 s, 200 tokens, 1472 tokens per second after the first, counters {'results': 236, 'generated': 200, 'done': 1, 'start': 4043359791, 'fed_guesses': 657, 'right': 112, 'position': 0, 'next_position': 236, 'why': 2, 'taken_back': 545, 'questions': 9186, 'answers': 9186, 'old': 830, 'lost': 0, 'chained': 873}
+[  4084.1 s] chinese_history@7@26000: the same tokens as chinese_history@0@36000: True
+[  4084.4 s] json_tool@0@26000: 51 prompt tokens, first token after 0.00 s, 156 tokens, 718 tokens per second after the first, counters {'results': 206, 'generated': 156, 'done': 1, 'start': 4196503063, 'fed_guesses': 0, 'right': 0, 'position': 0, 'next_position': 206, 'why': 1, 'taken_back': 0, 'questions': 9186, 'answers': 9186, 'old': 830, 'lost': 0, 'chained': 873}
+[  4084.4 s] json_tool@0@26000: the same tokens as json_tool@0@36000: True
+[  4084.5 s] json_tool@7@26000: 51 prompt tokens, first token after 0.00 s, 156 tokens, 2005 tokens per second after the first, counters {'results': 206, 'generated': 156, 'done': 1, 'start': 115452552, 'fed_guesses': 382, 'right': 110, 'position': 0, 'next_position': 206, 'why': 1, 'taken_back': 272, 'questions': 9611, 'answers': 9611, 'old': 873, 'lost': 0, 'chained': 920}
+[  4084.5 s] json_tool@7@26000: the same tokens as json_tool@0@36000: True
+[  4085.3 s] long_8000@0@26000: 8000 prompt tokens, first token after 0.41 s, 200 tokens, 672 tokens per second after the first, counters {'results': 4103, 'generated': 200, 'done': 1, 'start': 393566954, 'fed_guesses': 0, 'right': 0, 'position': 4096, 'next_position': 8199, 'why': 2, 'taken_back': 0, 'questions': 9611, 'answers': 9611, 'old': 873, 'lost': 0, 'chained': 920}
+[  4085.3 s] long_8000@0@26000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 4095: 1)
+[  4085.3 s] long_8000@0@26000: the same tokens as long_8000@0@36000: True
+[  4085.9 s] long_8000@7@26000: 8000 prompt tokens, first token after 0.41 s, 200 tokens, 1627 tokens per second after the first, counters {'results': 4103, 'generated': 200, 'done': 1, 'start': 991933829, 'fed_guesses': 559, 'right': 129, 'position': 4096, 'next_position': 8199, 'why': 2, 'taken_back': 430, 'questions': 10230, 'answers': 10230, 'old': 933, 'lost': 0, 'chained': 981}
+[  4085.9 s] long_8000@7@26000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 4095: 1)
+[  4085.9 s] long_8000@7@26000: the same tokens as long_8000@0@36000: True
+[  4088.2 s] long_32000@0@26000: 32000 prompt tokens, first token after 1.76 s, 200 tokens, 662 tokens per second after the first, counters {'results': 3527, 'generated': 200, 'done': 1, 'start': 2567875498, 'fed_guesses': 0, 'right': 0, 'position': 28672, 'next_position': 32199, 'why': 2, 'taken_back': 0, 'questions': 10230, 'answers': 10230, 'old': 933, 'lost': 0, 'chained': 981}
+[  4088.2 s] long_32000@0@26000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 28671: 1)
+[  4088.2 s] long_32000@0@26000: the same tokens as long_32000@0@36000: True
+[  4090.3 s] long_32000@7@26000: 32000 prompt tokens, first token after 1.76 s, 200 tokens, 1649 tokens per second after the first, counters {'results': 3527, 'generated': 200, 'done': 1, 'start': 4277602622, 'fed_guesses': 544, 'right': 131, 'position': 28672, 'next_position': 32199, 'why': 2, 'taken_back': 413, 'questions': 10837, 'answers': 10837, 'old': 996, 'lost': 0, 'chained': 1044}
+[  4090.3 s] long_32000@7@26000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 28671: 1)
+[  4090.3 s] long_32000@7@26000: the same tokens as long_32000@0@36000: True
+[  4094.6 s] long_64000@0@26000: 64000 prompt tokens, first token after 3.63 s, 200 tokens, 651 tokens per second after the first, counters {'results': 2759, 'generated': 200, 'done': 1, 'start': 3082839584, 'fed_guesses': 0, 'right': 0, 'position': 61440, 'next_position': 64199, 'why': 2, 'taken_back': 0, 'questions': 10837, 'answers': 10837, 'old': 996, 'lost': 0, 'chained': 1044}
+[  4094.6 s] long_64000@0@26000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 61439: 1)
+[  4094.6 s] long_64000@0@26000: the same tokens as long_64000@0@36000: True
+[  4098.7 s] long_64000@7@26000: 64000 prompt tokens, first token after 3.63 s, 200 tokens, 1524 tokens per second after the first, counters {'results': 2759, 'generated': 200, 'done': 1, 'start': 2008115403, 'fed_guesses': 575, 'right': 126, 'position': 61440, 'next_position': 64199, 'why': 2, 'taken_back': 449, 'questions': 11474, 'answers': 11474, 'old': 1058, 'lost': 0, 'chained': 1107}
+[  4098.7 s] long_64000@7@26000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 61439: 1)
+[  4098.7 s] long_64000@7@26000: the same tokens as long_64000@0@36000: True
+[  4105.3 s] long_100000@0@26000: 100000 prompt tokens, first token after 5.77 s, 200 tokens, 651 tokens per second after the first, counters {'results': 1895, 'generated': 200, 'done': 1, 'start': 2564017611, 'fed_guesses': 0, 'right': 0, 'position': 98304, 'next_position': 100199, 'why': 2, 'taken_back': 0, 'questions': 11474, 'answers': 11474, 'old': 1058, 'lost': 0, 'chained': 1107}
+[  4105.3 s] long_100000@0@26000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 98303: 1)
+[  4105.3 s] long_100000@0@26000: the same tokens as long_100000@0@36000: True
+[  4111.7 s] long_100000@7@26000: 100000 prompt tokens, first token after 5.77 s, 200 tokens, 1545 tokens per second after the first, counters {'results': 1895, 'generated': 200, 'done': 1, 'start': 3222952721, 'fed_guesses': 569, 'right': 127, 'position': 98304, 'next_position': 100199, 'why': 2, 'taken_back': 442, 'questions': 12105, 'answers': 12105, 'old': 1120, 'lost': 0, 'chained': 1170}
+[  4111.7 s] long_100000@7@26000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 98303: 1)
+[  4111.7 s] long_100000@7@26000: the same tokens as long_100000@0@36000: True
+[  4119.0 s] long_109000@0@26000: 109000 prompt tokens, first token after 6.31 s, 200 tokens, 649 tokens per second after the first, counters {'results': 2703, 'generated': 200, 'done': 1, 'start': 4213338040, 'fed_guesses': 0, 'right': 0, 'position': 106496, 'next_position': 109199, 'why': 2, 'taken_back': 0, 'questions': 12105, 'answers': 12105, 'old': 1120, 'lost': 0, 'chained': 1170}
+[  4119.0 s] long_109000@0@26000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 106495: 1)
+[  4119.0 s] long_109000@0@26000: the same tokens as long_109000@0@36000: True
+[  4126.2 s] long_109000@7@26000: 109000 prompt tokens, first token after 6.31 s, 200 tokens, 1538 tokens per second after the first, counters {'results': 2703, 'generated': 200, 'done': 1, 'start': 1131734346, 'fed_guesses': 567, 'right': 127, 'position': 106496, 'next_position': 109199, 'why': 2, 'taken_back': 440, 'questions': 12736, 'answers': 12736, 'old': 1184, 'lost': 0, 'chained': 1235}
+[  4126.2 s] long_109000@7@26000: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 106495: 1)
+[  4126.2 s] long_109000@7@26000: the same tokens as long_109000@0@36000: True
+[  4126.5 s] chat_lisbon@0@0: 41 prompt tokens, first token after 0.00 s, 200 tokens, 718 tokens per second after the first, counters {'results': 240, 'generated': 200, 'done': 1, 'start': 1417478687, 'fed_guesses': 0, 'right': 0, 'position': 0, 'next_position': 240, 'why': 2, 'taken_back': 0, 'questions': 12736, 'answers': 12736, 'old': 1184, 'lost': 0, 'chained': 1235}
+[  4126.5 s] chat_lisbon@0@0: the same tokens as chat_lisbon@0@36000: True
+[  4126.8 s] chat_lisbon@7@0: 41 prompt tokens, first token after 0.00 s, 200 tokens, 1231 tokens per second after the first, counters {'results': 240, 'generated': 200, 'done': 1, 'start': 1728227164, 'fed_guesses': 792, 'right': 91, 'position': 0, 'next_position': 240, 'why': 2, 'taken_back': 701, 'questions': 13583, 'answers': 13583, 'old': 1239, 'lost': 0, 'chained': 1293}
+[  4126.8 s] chat_lisbon@7@0: the same tokens as chat_lisbon@0@36000: True
+[  4127.2 s] code_lru@0@0: 47 prompt tokens, first token after 0.00 s, 200 tokens, 718 tokens per second after the first, counters {'results': 246, 'generated': 200, 'done': 1, 'start': 1932867128, 'fed_guesses': 0, 'right': 0, 'position': 0, 'next_position': 246, 'why': 2, 'taken_back': 0, 'questions': 13583, 'answers': 13583, 'old': 1239, 'lost': 0, 'chained': 1293}
+[  4127.2 s] code_lru@0@0: the same tokens as code_lru@0@36000: True
+[  4127.4 s] code_lru@7@0: 47 prompt tokens, first token after 0.00 s, 200 tokens, 1785 tokens per second after the first, counters {'results': 246, 'generated': 200, 'done': 1, 'start': 2225096408, 'fed_guesses': 551, 'right': 131, 'position': 0, 'next_position': 246, 'why': 2, 'taken_back': 420, 'questions': 14190, 'answers': 14190, 'old': 1295, 'lost': 0, 'chained': 1357}
+[  4127.4 s] code_lru@7@0: the same tokens as code_lru@0@36000: True
+[  4127.9 s] math_trains@0@0: 92 prompt tokens, first token after 0.01 s, 200 tokens, 718 tokens per second after the first, counters {'results': 291, 'generated': 200, 'done': 1, 'start': 2393637773, 'fed_guesses': 0, 'right': 0, 'position': 0, 'next_position': 291, 'why': 2, 'taken_back': 0, 'questions': 14190, 'answers': 14190, 'old': 1295, 'lost': 0, 'chained': 1357}
+[  4127.9 s] math_trains@0@0: the same tokens as math_trains@0@36000: True
+[  4128.1 s] math_trains@7@0: 92 prompt tokens, first token after 0.01 s, 200 tokens, 1673 tokens per second after the first, counters {'results': 291, 'generated': 200, 'done': 1, 'start': 2711349546, 'fed_guesses': 581, 'right': 125, 'position': 0, 'next_position': 291, 'why': 2, 'taken_back': 456, 'questions': 14833, 'answers': 14833, 'old': 1357, 'lost': 0, 'chained': 1424}
+[  4128.1 s] math_trains@7@0: the same tokens as math_trains@0@36000: True
+[  4128.5 s] chinese_history@0@0: 37 prompt tokens, first token after 0.00 s, 200 tokens, 718 tokens per second after the first, counters {'results': 236, 'generated': 200, 'done': 1, 'start': 2891775064, 'fed_guesses': 0, 'right': 0, 'position': 0, 'next_position': 236, 'why': 2, 'taken_back': 0, 'questions': 14833, 'answers': 14833, 'old': 1357, 'lost': 0, 'chained': 1424}
+[  4128.5 s] chinese_history@0@0: the same tokens as chinese_history@0@36000: True
+[  4128.7 s] chinese_history@7@0: 37 prompt tokens, first token after 0.00 s, 200 tokens, 1472 tokens per second after the first, counters {'results': 236, 'generated': 200, 'done': 1, 'start': 3185754674, 'fed_guesses': 657, 'right': 112, 'position': 0, 'next_position': 236, 'why': 2, 'taken_back': 545, 'questions': 15554, 'answers': 15554, 'old': 1421, 'lost': 0, 'chained': 1491}
+[  4128.7 s] chinese_history@7@0: the same tokens as chinese_history@0@36000: True
+[  4129.1 s] json_tool@0@0: 51 prompt tokens, first token after 0.00 s, 156 tokens, 718 tokens per second after the first, counters {'results': 206, 'generated': 156, 'done': 1, 'start': 3371385097, 'fed_guesses': 0, 'right': 0, 'position': 0, 'next_position': 206, 'why': 1, 'taken_back': 0, 'questions': 15554, 'answers': 15554, 'old': 1421, 'lost': 0, 'chained': 1491}
+[  4129.1 s] json_tool@0@0: the same tokens as json_tool@0@36000: True
+[  4129.3 s] json_tool@7@0: 51 prompt tokens, first token after 0.00 s, 156 tokens, 2006 tokens per second after the first, counters {'results': 206, 'generated': 156, 'done': 1, 'start': 3622399508, 'fed_guesses': 382, 'right': 110, 'position': 0, 'next_position': 206, 'why': 1, 'taken_back': 272, 'questions': 15979, 'answers': 15979, 'old': 1464, 'lost': 0, 'chained': 1538}
+[  4129.3 s] json_tool@7@0: the same tokens as json_tool@0@36000: True
+[  4130.1 s] long_8000@0@0: 8000 prompt tokens, first token after 0.41 s, 200 tokens, 672 tokens per second after the first, counters {'results': 4103, 'generated': 200, 'done': 1, 'start': 3924046369, 'fed_guesses': 0, 'right': 0, 'position': 4096, 'next_position': 8199, 'why': 2, 'taken_back': 0, 'questions': 15979, 'answers': 15979, 'old': 1464, 'lost': 0, 'chained': 1538}
+[  4130.1 s] long_8000@0@0: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 4095: 1)
+[  4130.1 s] long_8000@0@0: the same tokens as long_8000@0@36000: True
+[  4130.8 s] long_8000@7@0: 8000 prompt tokens, first token after 0.41 s, 200 tokens, 1626 tokens per second after the first, counters {'results': 4103, 'generated': 200, 'done': 1, 'start': 274622785, 'fed_guesses': 559, 'right': 129, 'position': 4096, 'next_position': 8199, 'why': 2, 'taken_back': 430, 'questions': 16598, 'answers': 16598, 'old': 1524, 'lost': 0, 'chained': 1599}
+[  4130.8 s] long_8000@7@0: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 4095: 1)
+[  4130.8 s] long_8000@7@0: the same tokens as long_8000@0@36000: True
+[  4133.2 s] long_32000@0@0: 32000 prompt tokens, first token after 1.76 s, 200 tokens, 662 tokens per second after the first, counters {'results': 3527, 'generated': 200, 'done': 1, 'start': 1929786143, 'fed_guesses': 0, 'right': 0, 'position': 28672, 'next_position': 32199, 'why': 2, 'taken_back': 0, 'questions': 16598, 'answers': 16598, 'old': 1524, 'lost': 0, 'chained': 1599}
+[  4133.2 s] long_32000@0@0: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 28671: 1)
+[  4133.2 s] long_32000@0@0: the same tokens as long_32000@0@36000: True
+[  4135.3 s] long_32000@7@0: 32000 prompt tokens, first token after 1.76 s, 200 tokens, 1650 tokens per second after the first, counters {'results': 3527, 'generated': 200, 'done': 1, 'start': 3673028280, 'fed_guesses': 544, 'right': 131, 'position': 28672, 'next_position': 32199, 'why': 2, 'taken_back': 413, 'questions': 17205, 'answers': 17205, 'old': 1587, 'lost': 0, 'chained': 1662}
+[  4135.3 s] long_32000@7@0: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 28671: 1)
+[  4135.3 s] long_32000@7@0: the same tokens as long_32000@0@36000: True
+[  4139.6 s] long_64000@0@0: 64000 prompt tokens, first token after 3.63 s, 200 tokens, 651 tokens per second after the first, counters {'results': 2759, 'generated': 200, 'done': 1, 'start': 2509544732, 'fed_guesses': 0, 'right': 0, 'position': 61440, 'next_position': 64199, 'why': 2, 'taken_back': 0, 'questions': 17205, 'answers': 17205, 'old': 1587, 'lost': 0, 'chained': 1662}
+[  4139.6 s] long_64000@0@0: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 61439: 1)
+[  4139.6 s] long_64000@0@0: the same tokens as long_64000@0@36000: True
+[  4143.8 s] long_64000@7@0: 64000 prompt tokens, first token after 3.63 s, 200 tokens, 1524 tokens per second after the first, counters {'results': 2759, 'generated': 200, 'done': 1, 'start': 1481787506, 'fed_guesses': 575, 'right': 126, 'position': 61440, 'next_position': 64199, 'why': 2, 'taken_back': 449, 'questions': 17842, 'answers': 17842, 'old': 1649, 'lost': 0, 'chained': 1725}
+[  4143.8 s] long_64000@7@0: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 61439: 1)
+[  4143.8 s] long_64000@7@0: the same tokens as long_64000@0@36000: True
+[  4150.4 s] long_100000@0@0: 100000 prompt tokens, first token after 5.77 s, 200 tokens, 651 tokens per second after the first, counters {'results': 1895, 'generated': 200, 'done': 1, 'start': 2071683064, 'fed_guesses': 0, 'right': 0, 'position': 98304, 'next_position': 100199, 'why': 2, 'taken_back': 0, 'questions': 17842, 'answers': 17842, 'old': 1649, 'lost': 0, 'chained': 1725}
+[  4150.4 s] long_100000@0@0: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 98303: 1)
+[  4150.4 s] long_100000@0@0: the same tokens as long_100000@0@36000: True
+[  4156.9 s] long_100000@7@0: 100000 prompt tokens, first token after 5.77 s, 200 tokens, 1546 tokens per second after the first, counters {'results': 1895, 'generated': 200, 'done': 1, 'start': 2767002739, 'fed_guesses': 569, 'right': 127, 'position': 98304, 'next_position': 100199, 'why': 2, 'taken_back': 442, 'questions': 18473, 'answers': 18473, 'old': 1711, 'lost': 0, 'chained': 1788}
+[  4156.9 s] long_100000@7@0: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 98303: 1)
+[  4156.9 s] long_100000@7@0: the same tokens as long_100000@0@36000: True
+[  4164.2 s] long_109000@0@0: 109000 prompt tokens, first token after 6.31 s, 200 tokens, 649 tokens per second after the first, counters {'results': 2703, 'generated': 200, 'done': 1, 'start': 3785074927, 'fed_guesses': 0, 'right': 0, 'position': 106496, 'next_position': 109199, 'why': 2, 'taken_back': 0, 'questions': 18473, 'answers': 18473, 'old': 1711, 'lost': 0, 'chained': 1788}
+[  4164.2 s] long_109000@0@0: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 106495: 1)
+[  4164.2 s] long_109000@0@0: the same tokens as long_109000@0@36000: True
+[  4171.3 s] long_109000@7@0: 109000 prompt tokens, first token after 6.31 s, 200 tokens, 1538 tokens per second after the first, counters {'results': 2703, 'generated': 200, 'done': 1, 'start': 666355276, 'fed_guesses': 567, 'right': 127, 'position': 106496, 'next_position': 109199, 'why': 2, 'taken_back': 440, 'questions': 19104, 'answers': 19104, 'old': 1775, 'lost': 0, 'chained': 1853}
+[  4171.3 s] long_109000@7@0: the drafting layer behind layer 39 after the parts of the prompt by at most 1 positions (at 106495: 1)
+[  4171.3 s] long_109000@7@0: the same tokens as long_109000@0@36000: True
+RUN-DONE

@@ -1,0 +1,89 @@
+// gate.csl: one PE at the end of the root line of the vocabulary head (docs/vocab.md). Vectors x, 32 words of each of
+// TC pieces, come along one or two chains of roots: from the last region (main) and, with DRAFT, from the drafting
+// layer M (docs/design.md section 6). The gate puts them on the bus to all roots, whole, one after the other: the one
+// whose first word came first; after a vector the other source has the right of way.
+// With DRAFT it tells the driver the kind of every vector before it goes on the bus, one word on a colour of its own: 0
+// main, 1 draft. The head keeps that order, so the driver pairs its results with these words.
+// Nothing can interleave: the bus has this one sender. A waiting vector waits on its chain by back-pressure; both
+// sources send all of a vector once they have begun, and the head always drains (the driver takes every result).
+// Host symbol: stats (u32): vectors passed on: main, draft.
+param memcpy_params;
+param TC: u16;
+param DRAFT: bool;
+param c;                             // .chain [2] (main, draft) .bus .kind
+param res;                           // .iq [2] .ut_first [2] .t_first [2] .oq .ut .t .oq_k
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const W: u16 = 32 * TC;
+const SOURCES: u16 = if (DRAFT) 2 else 1;
+var stats = @zeros([2]u32);
+var stats_ptr: [*]u32 = &stats;
+var first = @zeros([2]u32);                          // the first word of each source's next vector
+var ready = [2]bool{ false, false };
+var busy: bool = false;
+var now_k: u16 = 0;                                  // the source of the vector on the bus
+var kind = @zeros([1]u32);
+
+fn listen(comptime k: u16) void {
+  if (k < SOURCES) {
+    @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> first[@as(i16, k) + i] }),
+        @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(res.iq[k]) }),
+           .{ .async = true, .ut_id = @get_ut_id(res.ut_first[k]), .activate = @get_local_task_id(res.t_first[k]) });
+  }
+}
+
+fn pass(comptime k: u16) void {
+  busy = true;
+  now_k = k;
+  ready[k] = false;
+  if (DRAFT) {
+    kind[0] = k;
+    @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(if (DRAFT) res.oq_k else res.oq) }),
+        @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> kind[i] }));
+  }
+  const bus = @get_dsd(fabout_dsd, .{ .extent = W, .output_queue = @get_output_queue(res.oq) });
+  @mov32(@set_dsd_length(bus, 1), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> first[@as(i16, k) + i] }));
+  @mov32(@set_dsd_length(bus, W - 1), @get_dsd(fabin_dsd,
+      .{ .extent = W - 1, .input_queue = @get_input_queue(res.iq[k]) }),
+         .{ .async = true, .ut_id = @get_ut_id(res.ut), .activate = @get_local_task_id(res.t) });
+}
+
+fn go() void {
+  if (busy) { return; }
+  if (DRAFT and ready[1] and (now_k == 0 or !ready[0])) { pass(1); return; }  // (now_k: the source of the last vector)
+  if (ready[0]) { pass(0); return; }
+  if (DRAFT and ready[1]) { pass(1); }
+}
+
+task first_main() void { ready[0] = true; go(); }
+task first_draft() void { ready[1] = true; go(); }
+task passed() void {
+  busy = false; stats[now_k] += 1;
+  if (now_k == 0) { listen(0); } else { listen(1); }
+  go();
+}
+
+var armed: bool = false;
+fn f_init(op: i16) void {
+  if (!armed) {
+    armed = true;
+    listen(0);
+    listen(1);
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(passed, @get_local_task_id(res.t));
+  @bind_local_task(first_main, @get_local_task_id(res.t_first[0]));
+  @initialize_queue(@get_input_queue(res.iq[0]), .{ .color = @get_color(c.chain[0]) });
+  if (DRAFT) {
+    @bind_local_task(first_draft, @get_local_task_id(res.t_first[1]));
+    @initialize_queue(@get_input_queue(res.iq[1]), .{ .color = @get_color(c.chain[1]) });
+    @initialize_queue(@get_output_queue(res.oq_k), .{ .color = @get_color(c.kind) });
+  }
+  @initialize_queue(@get_output_queue(res.oq), .{ .color = @get_color(c.bus) });
+  @export_symbol(stats_ptr, "stats");
+  @export_symbol(f_init);
+  @export_symbol(f_run);
+}

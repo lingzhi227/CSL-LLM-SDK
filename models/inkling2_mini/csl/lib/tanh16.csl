@@ -1,0 +1,31 @@
+// tanh16.csl: -tanh(KF y) of f32 numbers, worked out in f16 (four numbers per cycle and operation), in place. No fabric, no tasks.
+//   h = -(KF y cut to [-4, 4]),  z = h h,  tanh x = x P(z) / Q(z), P of degree 1, Q of degree 2 (fitted for the largest error), 1 / Q by the bit trick and two Newton steps
+// Largest error 2e-3 (mostly where tanh is near 1: f16 has steps of 5e-4 there), mean 3e-4. A table of 4,096 entries has 9e-4 and 1.7e-4, but every read takes 8 to 17 cycles.
+// Twin: host/arith.py tanh16. N: the most numbers at once; run(v, n): n known at compile time.
+param N: u16;
+param KF: f16;
+const P0: f16 = 0.99878349; const P1: f16 = 0.08132155; const Q1: f16 = -0.41148709; const Q2: f16 = -0.00634682;          // (Q negative: the Newton step then needs no change of sign)
+const M: u16 = 0xF775;                               // 1 / Q from the bits b of -Q: 0x7774 + 0x8000 - b = ~b + M
+var h: [N + 4]f16 align(16) = @zeros([N + 4]f16);    // operands of an operation lie 4 words (modulo 8) apart
+var z: [N + 8]f16 align(16) = @zeros([N + 8]f16);
+var a: [N + 4]f16 align(16) = @zeros([N + 4]f16);
+var b: [N + 8]f16 align(16) = @zeros([N + 8]f16);
+var i: [N + 4]f16 align(16) = @zeros([N + 4]f16);
+var t: [N + 8]f16 align(16) = @zeros([N + 8]f16);
+fn run(v: [*]f32, comptime n: u16) void {
+  const f = @get_dsd(mem1d_dsd, .{ .base_address = v, .extent = n });
+  const hv = @get_dsd(mem1d_dsd, .{ .tensor_access = |k|{n} -> h[k] }); const zv = @get_dsd(mem1d_dsd, .{ .tensor_access = |k|{n} -> z[4 + k] });
+  const av = @get_dsd(mem1d_dsd, .{ .tensor_access = |k|{n} -> a[k] }); const bv = @get_dsd(mem1d_dsd, .{ .tensor_access = |k|{n} -> b[4 + k] });
+  const iv = @get_dsd(mem1d_dsd, .{ .tensor_access = |k|{n} -> i[k] }); const tv = @get_dsd(mem1d_dsd, .{ .tensor_access = |k|{n} -> t[4 + k] });
+  @fs2h(hv, f);
+  @fmulh(hv, hv, KF);
+  @fmaxh(hv, hv, -4.0); @fnegh(hv, hv); @fmaxh(hv, hv, -4.0);
+  @fmulh(zv, hv, hv);
+  @fmulh(av, zv, P1); @faddh(av, av, P0);
+  @fmulh(bv, zv, Q2); @faddh(bv, bv, Q1); @fmulh(bv, bv, zv); @faddh(bv, bv, -1.0);
+  @xor16(iv, bv, 0xFFFF); @add16(iv, iv, M);
+  @fmulh(tv, iv, bv); @faddh(tv, tv, 2.0); @fmulh(iv, iv, tv);
+  @fmulh(tv, iv, bv); @faddh(tv, tv, 2.0); @fmulh(iv, iv, tv);
+  @fmulh(tv, av, iv); @fmulh(tv, hv, tv);
+  @fh2s(f, tv);
+}

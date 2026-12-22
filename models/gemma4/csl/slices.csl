@@ -1,0 +1,120 @@
+// slices.csl: the weight kernels of a cell: 4-bit slices -> f16 tiles -> exact products. No fabric, no tasks. Module of csl/cell.csl; tests/micro/cell_pe.csl runs it on one PE.
+//
+// A slice, 16 inputs x 8 outputs, 40 words: codes[g 4][o 8], nibble i from the top: input 4 g + i, output o, stored as u = code + 8;  steps[o 8], f16, times 2^20
+// B slice,  8 inputs x 8 outputs, 24 words: codes[c' 2][r 8], nibble k: input 2 k + c', output r, two's complement;  steps[r 8], f16
+// Slices are worked on in batches of 4, e = slice of the batch.
+//
+// A: a nibble at bits 7 .. 4 of an f16 is the (subnormal) number u 2^-20. So unpacking is three shifts and a mask, no conversion, and the sums of u 2^-20 x times the step 2^20 are exact but for
+//   the f32 sums' own rounding. The offset of 8 is either taken out of the tile (unbias, exact), or is the sums' start value -8 2^-20 sum x (offset_of).
+// B: weight = f16(code step).
+// Products: out += column x, one f32 rounding per add, columns in order. 2 per cycle.
+//
+// Descriptors of more than one dimension go through one fixed set of registers: the compiler would give each its own stride registers and run out of them.
+param EX: u16;                       // experts held, a power of two: an id is taken modulo it
+param ids: [*]u32;                   // 8 bytes
+param w: [*]u16;                     // the cell's words
+
+const NX: u16 = 16;
+const E: u16 = 4;
+const N: u16 = 8 * E;                                // sums, activations of a batch
+const AS: u16 = 40; const BS: u16 = 24;              // words of a slice
+const AS_I: i16 = @as(i16, AS); const BS_I: i16 = @as(i16, BS);
+const A_COPY: u16 = 512;                             // where the chosen slices are copied to, behind an A tile
+const B_COPY: u16 = 672;
+
+var tile: [1024]u16 align(16) = @zeros([1024]u16);   // an A tile has 512 words, a B tile 256
+var mult: [4 + N]f16 align(16) = @zeros([4 + N]f16); // steps, 4 words off the tile's alignment (no bank conflict)
+var st: [2 + N]f32 align(16) = @zeros([2 + N]f32);
+
+fn pw(p: [*]u16, at: u16) [*]u16 { return @ptrcast([*]u16, &p[at]); }
+fn u16_at(p: [*]u16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn f32_at(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+
+// ---- tile[to ..] = the chosen experts' slices behind each other: those of rank e0 .. e0 + 3, of the slices (n words each) at w[at ..] ----
+const c_dst = @get_dsr(dsr_dest, 3); const c_src = @get_dsr(dsr_src1, 3);
+fn one(at: u16, id: u16, n: u16) void {
+  @set_dsr_base_addr(c_src, pw(w, at + (id & (EX - 1)) * n));
+  @mov16(c_dst, c_src);
+}
+noinline fn copy(e0: u16, at: u16, n: u16, to: u16) void {
+  @load_to_dsr(c_dst, u16_at(pw(&tile, to), n), .{ .save_address = true });
+  @load_to_dsr(c_src, u16_at(&tile, n), .{ .save_address = false });
+  const h = @ptrcast([*]u16, ids);
+  const a = h[e0 >> 1]; const b = h[(e0 >> 1) + 1];
+  one(at, a, n); one(at, a >> 8, n); one(at, b, n); one(at, b >> 8, n);
+}
+
+const v_src = @get_dsr(dsr_src0, 8); const v_dst = @get_dsr(dsr_dest, 8); const v_vec = @get_dsr(dsr_src1, 8);
+const v_xs = @get_xdsr(11); const v_xd = @get_xdsr(10); const v_xv = @get_xdsr(9);
+const v_s0 = @get_sr(15); const v_s1 = @get_sr(14);
+
+// ---- A ----
+// tile[at ..][input 16][e 4][o 8] = u 2^-20 of the 4 slices at s
+noinline fn expand_a(at: u16, s: [*]u16) void {
+  @load_to_dsr_xdsr_sr(v_src, v_xs, .{v_s0}, @get_dsd(mem4d_dsd, .{ .tensor_access = |g, e, o|{4, E, 8} -> tile[AS_I * e + 8 * g + o] }), .{ .save_address = false });
+  @set_dsr_base_addr(v_src, s);
+  @load_to_dsr_xdsr_sr(v_dst, v_xd, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |g, i|{4, N} -> tile[4 * @as(i16, N) * g + i] }), .{ .save_address = false });
+  const p = pw(&tile, at);
+  @set_dsr_base_addr(v_dst, p);            @slr16(v_dst, v_src, @as(u16, 8));
+  @set_dsr_base_addr(v_dst, pw(p, N));     @slr16(v_dst, v_src, @as(u16, 4));
+  @set_dsr_base_addr(v_dst, pw(p, 2 * N)); @mov16(v_dst, v_src);
+  @set_dsr_base_addr(v_dst, pw(p, 3 * N)); @sll16(v_dst, v_src, @as(u16, 4));
+  const t = u16_at(p, NX * N);
+  @and16(t, t, @as(u16, 0x00F0));
+}
+noinline fn unbias(at: u16) void {                   // the offset out of the tile: code 2^-20
+  const t = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, pw(&tile, at)), .extent = NX * N });
+  @fsubh(t, t, @bitcast(f16, @as(u16, 0x0080)));     // 8 2^-20
+}
+noinline fn offset_of(xs: [*]f16) f32 {              // -8 2^-20 times the sum of the 16 inputs, summed by halving
+  const f = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> st[2 + i] });
+  @fh2s(f, @get_dsd(mem1d_dsd, .{ .base_address = xs, .extent = 16 }));
+  const a = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> st[2 + i] }); @fadds(a, a, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> st[10 + i] }));
+  const b = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> st[2 + i] }); @fadds(b, b, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> st[6 + i] }));
+  const c = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> st[2 + i] }); @fadds(c, c, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> st[4 + i] }));
+  return (st[2] + st[3]) * -7.62939453125e-06;
+}
+noinline fn scale_a(acc: [*]f32, s: [*]u16) void {   // acc[e 4][o 8] *= steps of the 4 A slices at s
+  @load_to_dsr_xdsr_sr(v_vec, v_xv, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |e, o|{E, 8} -> tile[AS_I * e + o] }), .{ .save_address = false });
+  @set_dsr_base_addr(v_vec, pw(s, 32));
+  const f = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> st[2 + i] });
+  @fh2s(f, v_vec);
+  const a = f32_at(acc, N);
+  @fmuls(a, a, f);
+}
+
+// ---- B ----
+// tile[at ..][k 4][e 4][c' 2][r 8] = f16(code step) of the 4 B slices at s
+noinline fn expand_b(at: u16, s: [*]u16) void {
+  @load_to_dsr_xdsr_sr(v_src, v_xs, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |e, i|{E, 16} -> tile[BS_I * e + i] }), .{ .save_address = false });
+  @set_dsr_base_addr(v_src, s);
+  @load_to_dsr(v_dst, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16 * E} -> tile[i] }), .{ .save_address = true });     // walks through the four planes
+  @set_dsr_base_addr(v_dst, pw(&tile, at));
+  @sar16(v_dst, v_src, @as(u16, 12));
+  @sll16(v_dst, v_src, @as(u16, 4));
+  @sll16(v_dst, v_src, @as(u16, 8));
+  @sll16(v_dst, v_src, @as(u16, 12));
+  const low = u16_at(pw(&tile, at + 16 * E), 48 * E);
+  @sar16(low, low, @as(u16, 12));
+  const t = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, pw(&tile, at)), .extent = 64 * E });
+  @xp162fh(t, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]i16, pw(&tile, at)), .extent = 64 * E }));
+  @load_to_dsr_xdsr_sr(v_vec, v_xv, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |e, r|{E, 8} -> tile[BS_I * e + r] }), .{ .save_address = false });
+  @set_dsr_base_addr(v_vec, pw(s, 16));
+  @mov16(u16_at(@ptrcast([*]u16, &mult[4]), N), v_vec);
+  @load_to_dsr_xdsr_sr(v_vec, v_xv, .{v_s0, v_s1}, @get_dsd(mem4d_dsd, .{ .tensor_access = |k, e, c, r|{4, E, 2, 8} -> mult[4 + 8 * e + r] }), .{ .save_address = false });
+  @fmulh(t, t, v_vec);
+}
+
+// ---- products ----
+// out[0 .. rows) += sum over the n inputs c of column c of t times xs[c]
+const g_dst = @get_dsr(dsr_dest, 2);
+const g_acc = @get_dsr(dsr_src0, 2);
+const g_col = @get_dsr(dsr_src1, 2);
+fn mac(x: f16) void { @fmachs(g_dst, g_acc, g_col, x); }
+noinline fn products(out: [*]f32, rows: u16, t: [*]u16, xs: [*]f16, n: u16) void {
+  const o = f32_at(out, rows);
+  @load_to_dsr(g_dst, o, .{ .save_address = false });
+  @load_to_dsr(g_acc, o, .{ .save_address = false });
+  @load_to_dsr(g_col, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, t), .extent = rows }), .{ .save_address = true });
+  @map(mac, @get_dsd(mem1d_dsd, .{ .base_address = xs, .extent = n }));
+}

@@ -1,0 +1,88 @@
+// A chunk's sums a16[i][h] (f16, 14 dims x 16 heads) times 2^k[h], added to acc[i][h] (f32): what the widening and adding up cost, and cheaper ways.
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const NH: u16 = 16; const D: u16 = 14; const NA: u16 = NH * D;
+const NH_I: i16 = 16; const NA_I: i16 = 224;
+var a16: [NA]f16 align(16) = @zeros([NA]f16);
+var s16: [272]f16 align(16) = @zeros([272]f16);
+var s32: [272]f32 align(16) = @zeros([272]f32);
+var acc: [3 * NA]f32 align(16) = @zeros([3 * NA]f32);         // the three ways' results
+var part: [NA]f32 align(16) = @zeros([NA]f32);
+var ks: [NH]i16 align(16) = @zeros([NH]i16);                  // k << 7
+var sc: [NH]f16 align(16) = @zeros([NH]f16);                  // 2^k as f16
+var scs: [NH]f32 align(16) = @zeros([NH]f32);
+var cycles = @zeros([32]u32);
+var a16_ptr: [*]f16 = &a16; var acc_ptr: [*]f32 = &acc; var ks_ptr: [*]i16 = &ks; var sc_ptr: [*]f16 = &sc; var cycles_ptr: [*]u32 = &cycles;
+
+var t_buf = @zeros([tsc.tsc_size_words]u16);
+noinline fn now() u32 { tsc.get_timestamp(&t_buf); return @as(u32, t_buf[0]) | (@as(u32, t_buf[1]) << 16); }
+
+const pv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NA} -> part[i] });
+const pn = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NA} -> a16[i] });
+fn high(p: [*]f32) mem1d_dsd {
+  return @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, p), .extent = NA, .stride = 2 }), 1, u16);
+}
+noinline fn now_way() void {                                  // as cache.csl: widen, exponents, add
+  @fh2s(pv, pn);
+  @add16(high(&part), high(&part), @get_dsd(mem4d_dsd, .{ .tensor_access = |i, h|{D, NH} -> ks[h] }));
+  const av = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NA} -> acc[i] });
+  @fadds(av, av, pv);
+}
+// one multiply-add per head, the vector runs over the dims (strided)
+const d1 = @get_dsr(dsr_dest, 2); const a1 = @get_dsr(dsr_src0, 2); const b1 = @get_dsr(dsr_src1, 2);
+const d2 = @get_dsr(dsr_dest, 3); const a2 = @get_dsr(dsr_src0, 3); const b2 = @get_dsr(dsr_src1, 3);
+fn way_h(x: f16) void { @fmachs(d1, a1, b1, x); }
+fn way_s(x: f32) void { @fmacs(d2, a2, b2, x); }
+noinline fn wide_mac() void {                                 // f32 += f16 * f16, no widening
+  var h: u16 = 0;
+  while (h < NH) : (h += 1) {
+    @load_to_dsr(d1, @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> acc[NA_I + NH_I * i] }), @as(i16, h), f32), .{ .save_address = false });
+    @load_to_dsr(a1, @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> acc[NA_I + NH_I * i] }), @as(i16, h), f32), .{ .save_address = false });
+    @load_to_dsr(b1, @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> a16[NH_I * i] }), @as(i16, h), f16), .{ .save_address = false });
+    way_h(sc[h]);
+  }
+}
+noinline fn widen_mac() void {                                // widen, then f32 += f32 * f32
+  @fh2s(pv, pn);
+  var h: u16 = 0;
+  while (h < NH) : (h += 1) {
+    const v = @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> acc[2 * NA_I + NH_I * i] }), @as(i16, h), f32);
+    @load_to_dsr(d2, v, .{ .save_address = false });
+    @load_to_dsr(a2, v, .{ .save_address = false });
+    @load_to_dsr(b2, @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> part[NH_I * i] }), @as(i16, h), f32), .{ .save_address = false });
+    way_s(scs[h]);
+  }
+}
+// exponents by multiplication: zeros stay zeros, 2^k may be below 1
+var sf: [NH]f32 align(16) = @zeros([NH]f32);                  // 2^k, made of the packet's k << 7
+fn sf_hi() mem1d_dsd { return @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &sf), .extent = NH, .stride = 2 }), 1, u16); }
+const sf4 = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, h|{D, NH} -> sf[h] });
+noinline fn mul_way() void {                                  // as now_way, with a multiplication
+  @add16(sf_hi(), @get_dsd(mem1d_dsd, .{ .tensor_access = |h|{NH} -> ks[h] }), @as(u16, 0x3F80));
+  @fh2s(pv, pn);
+  @fmuls(pv, pv, sf4);
+  const av = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NA} -> acc[i] });
+  @fadds(av, av, pv);
+}
+fn f_run() void {
+  tsc.enable_tsc();
+  @fh2s(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> scs[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> sc[i] }));
+  var t = now(); cycles[0] = now() - t;
+  t = now(); @fmovh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{272} -> s16[i] }), 0.0); cycles[1] = now() - t;
+  t = now(); @fh2s(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{256} -> s32[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{256} -> s16[i] })); cycles[2] = now() - t;
+  t = now(); @fh2s(pv, pn); cycles[3] = now() - t;
+  t = now(); @add16(high(&part), high(&part), @get_dsd(mem4d_dsd, .{ .tensor_access = |i, h|{D, NH} -> ks[h] })); cycles[4] = now() - t;
+  t = now(); now_way(); cycles[5] = now() - t;
+  t = now(); @fmuls(pv, pv, sf4); cycles[8] = now() - t;
+  t = now(); @add16(sf_hi(), @get_dsd(mem1d_dsd, .{ .tensor_access = |h|{NH} -> ks[h] }), @as(u16, 0x3F80)); cycles[9] = now() - t;
+  t = now(); wide_mac(); cycles[6] = now() - t;
+  t = now(); widen_mac(); cycles[7] = now() - t;
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NA} -> acc[i] }), 0.0);
+  t = now(); mul_way(); cycles[10] = now() - t;
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(a16_ptr, "a16"); @export_symbol(acc_ptr, "acc"); @export_symbol(ks_ptr, "ks"); @export_symbol(sc_ptr, "sc"); @export_symbol(cycles_ptr, "cycles");
+  @export_symbol(f_run);
+}
