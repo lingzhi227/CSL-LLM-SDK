@@ -13,6 +13,16 @@ What cost time in this engine or would have. The lessons of the earlier engines:
   two operands in the same memory bank (half speed), descriptors built at run time (6 cycles and 6 instructions per operand).
 * Critical path first: in every PE that others wait for, make what can be made ahead ahead of time, and let the critical step find its operands in fixed buffers. Mixing of the states in two parts, bundles in two parts and the stream PE's `ahead` task took the period of a visit from 19.5 to 17.1 thousand cycles in the small wafer.
 
+## Long contexts and conversations
+
+* **A reference for long texts has to be tried at every size it will meet.** `ref/far.py` gave the CPU's verdicts on short texts and failed at 32K: its pieces of positions must divide the chunk (a power of two). The text of 200,000 tokens costs 4.4 hours on 24 cores: test the sizes first.
+* **Going back in a conversation needs help from the wafer.** Going back to an earlier position was free as long as only wrong guesses did it (7 positions). The chat service goes back over a whole answer, which overwrites what the first positions after the cut still need: 3 rows of the convolutions' histories (16 kept) and the window's
+  oldest keys and values (64 slots to spare). No test saw it, because the device tests only went back by a few positions, and the service's answers read well; the token gate of the service's own record did. So: gate what the service has said, not only what the speed test has; and for every piece of state write down how far back it stays valid.
+* **A test for such a fault needs its counter-test.** `test_closed.py --no-back` leaves the new tag bit out and has to fail; the equality with a new conversation (`run_model.py --talks`) needs no reference and is exact.
+* **One failed token does not say whether the device or the model is at fault.** `needles32k`, position 31,804, 6.24 below the reference's choice. What settled it: a few filler tokens put in near the text's beginning, on the wafer and in the exact reference. A wrong place of the caches would show in one arrangement only;
+  here the exact model itself changes its choice ([results](results.md#one-token-far-off)). Several arithmetics and the leads (`gate.py`) say the same: the official one moves with the number of threads.
+* **Look at the kind of layer a size check has linked** (`LA`, `APPS` in its first line): `--full 0,1` was read as three layers and "did not fit".
+
 ## CSL and cslc 2.10.1
 
 * No arrays of pointers; no `@fmins` (max, change of sign, max); `@zeros` does not take bool.

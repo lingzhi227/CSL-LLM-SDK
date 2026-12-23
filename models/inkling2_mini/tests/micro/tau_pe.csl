@@ -1,0 +1,19 @@
+// csl/tau.csl on one PE
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const k = @import_module("../../csl/tau.csl");
+const N: u16 = 512;
+var t = @zeros([N]u32); var y = @zeros([N]f32); var tm = @zeros([1]u32);
+var t_ptr: [*]u32 = &t; var y_ptr: [*]f32 = &y; var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  const t0 = now();
+  var i: u16 = 0;
+  while (i < N) : (i += 1) { y[i] = k.tau(t[i]); }
+  tm[0] = now() - t0;
+  sys_mod.unblock_cmd_stream();
+}
+comptime { @export_symbol(t_ptr, "t"); @export_symbol(y_ptr, "y"); @export_symbol(tm_ptr, "tm"); @export_symbol(f_init); @export_symbol(f_run); }

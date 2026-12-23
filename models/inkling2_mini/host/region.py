@@ -70,6 +70,28 @@ class RegionOnDevice:
         """constants and tables of the band and the ring. layers: (record, 1 / scale of the A matrices) of the attention layers"""
         for sym, x, y, w, h, data in pool_data.uploads(self.plan.pool, [L for L, _ in layers], [k for _, k in layers]): self.put(sym, data, x, y, w, h)
 
+    def load_old(self, heads):
+        """everything that the old pool holds, from the twins of the KV heads (ref/pool_engine.py Head): for tests at long context"""
+        for g, h in enumerate(heads):
+            for sym, x, y, w, n, data in pool_data.old_uploads(self.plan.pool, g, h.oK, h.oV, h.ofk, h.ofv): self.put(sym, data, x, y, w, n)
+
+    def old_differs(self, heads, pos, ps):
+        """what the old pool kept of position pos, against the twins: per KV head {what: differing words} of the page that owns it"""
+        p, o = self.plan.pool, []
+        for g, h in enumerate(heads):
+            (r, c), j = divmod(pos % h.PO, 4), pos // h.PO
+            bad = {}
+            for s in range(8):
+                held = lambda q: tuple(x[:, s, 4 * r + c] for x in q) if h.int8 else q[:, s, 4 * r + c]
+                want = pool_data.pack_old(held(h.oK), held(h.oV), p.CM)
+                got = self.get("w", p.gx[g] + p.dx[pool_data.column_of(s, c)], p.yo + r, 1, 1, len(want) // 2, U32)[0, 0].view(np.uint16)
+                at = np.where(got != want)[0]
+                if len(at): bad[f"slice {s}"] = [len(at), [(int(i), hex(got[i]), hex(want[i])) for i in at[:4]]]
+            f = self.get("c32", p.gx[g] + p.dx[pool_data.SOFT + c], p.yo + r, 1, 1, 2 + 2 * h.ofk[:, 0].size, F32)[0, 0][2:].reshape(2, p.passes, p.SP)[:, ps, j]
+            if f[0] != h.ofk[ps, 4 * r + c, j] or f[1] != h.ofv[ps, 4 * r + c, j]: bad["fk, fv"] = [f.tolist(), float(h.ofk[ps, 4 * r + c, j]), float(h.ofv[ps, 4 * r + c, j])]
+            if bad: o.append((g, bad))
+        return o
+
     def load_packed(self, d, ctl, bands=12):
         """d: gen/pack.py region_data, perhaps from tools/convert.py's files"""
         p = self.plan

@@ -47,7 +47,8 @@ var full: bool = false;
 const n5_v = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{5} -> n5[i] });
 const l_v = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> l[i] });
 const t_ret = @get_local_task_id(res.t_ret);
-fn tau() f32 { return 1.0; }                         // full layers: 1 + 0.1 ln(max((position + 1) / 8192, 1)); where it comes from is open. The only place
+const ta = @import_module("tau.csl");
+var grow: f32 = 1.0;                                 // tau of the position in full layers (csl/tau.csl), 1 in the others; made in begin(), while the sums are on their way
 fn clip(n: f32, limit2: f32, limit: f32) f32 { if (n <= limit2) { return 1.0; } return limit * rsqrt(n); }          // n: the sum of squares
 
 fn init() void {}
@@ -65,15 +66,17 @@ fn begin(app: u16, layer: u16) void {
   h = 0;
   receive();
   if (ROOT) {
-    fl.where(@ptrcast([*]u16, &where), rec[0] & 0xFFFFF, app, layer);
+    const w = @ptrcast([*]u16, &where);
+    fl.where(w, rec[0], app, layer);
+    if (FULL != 0) { if (full and (rec[0] & 0xFFFFF) >= 30000) { w[1] |= 0x400; } }
     if (OLD) { if (full) {
-      const w = @ptrcast([*]u16, &where);
       if ((w[1] & 0x100) != 0) { w[1] |= 0x200; }
       ofl.make(rec[0] & 0xFFFFF, app / LA);
       @mov32(@get_dsd(fabout_dsd, .{ .extent = 2, .output_queue = @get_output_queue(res.oq_o) }), @get_dsd(mem1d_dsd, .{ .base_address = &ofl.head, .extent = 2 }));
     } }
     @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(res.oq_q) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> where[i] }));
   }
+  if (C < 3 and FULL != 0) { grow = if (full) ta.tau(rec[0] & 0xFFFFF) else 1.0; }
 }
 
 fn receive() void { @fmovs(l_v, @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(res.iq_ret) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_ret), .activate = t_ret }); }
@@ -86,7 +89,7 @@ fn sums() void {
   const rel = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> y[i] });
   @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> prod[i] }), rel, rel);
   half(8); half(4); half(2); half(1);
-  @fmuls(rel, rel, clip(prod[0], 64.0, 8.0) * (tau() * CEXP));
+  @fmuls(rel, rel, clip(prod[0], 64.0, 8.0) * (grow * CEXP));
   @fs2h(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> r16[i] }), rel);
   const own = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &r16), .extent = 8 });
   const n = 8 * (2 - C);
@@ -107,7 +110,7 @@ fn half(comptime n: u16) void {
 fn factors() void {
   @fmovs(n5_v, @get_dsd(fabin_dsd, .{ .extent = 5, .input_queue = @get_input_queue(res.iq_nw) }));
   @fadds(n5_v, n5_v, @get_dsd(fabin_dsd, .{ .extent = 5, .input_queue = @get_input_queue(res.iq_ne) }));
-  const s = tau() * 0.12751743082459868;             // log2(e) / sqrt(128)
+  const s = grow * 0.12751743082459868;              // log2(e) / sqrt(128)
   for (@range(u16, 3)) |h| { pkt[h] = clip(n5[h], 512.0, 22.627416997969522) * s; }
   pkt[3] = clip(n5[3], 512.0, 22.627416997969522);
   const v = n5[4] * 0.0078125;

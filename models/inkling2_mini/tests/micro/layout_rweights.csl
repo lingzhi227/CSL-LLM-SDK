@@ -4,5 +4,5 @@ layout {
   @set_rectangle(1, 1);
   @set_tile_code(0, 0, "rweights_pe.csl", .{ .memcpy_params = memcpy.get_params(0), .S = S });
   @export_name("fac", [*]f32, true); @export_name("arms", [*]f32, true); @export_name("p", [*]u32, true); @export_name("l", [*]f32, true); @export_name("tm", [*]u32, true);
-  @export_name("f_init", fn()void); @export_name("f_run", fn()void);
+  @export_name("f_init", fn()void); @export_name("f_run", fn(i16)void);
 }

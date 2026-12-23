@@ -7,7 +7,7 @@
 //     codes[o 16], nibble n: channel n, output o;                          scales[8]: word k = [output k + 8 | output k]
 // A scale is an E4M3 number; its byte at bits 14 .. 7 is the f16 number times 2^-8, exact.
 //
-// expand_a(at, half): tile[input 16][expert 8][output 8] of the chosen experts' slices at w[at ..], of the first or the last four: code 2^-14.  scale_a(acc): acc[e][o] times scale 2^-8 (the caller's factor carries 2^22 and the expert's own).
+// expand_a(at, half): tile[input 16][expert 8][output 8] of the chosen experts' slices at w[at ..], of the first or the last four: code 2^-14.  scale_a(acc, to): to[e][o] f32 = the f16 sums acc[e][o] times scale 2^-8, in f16 (the caller's factor carries 2^22 and the expert's own).
 // expand_b(at): tile[channel 4][expert 8][output 16] = code scale 2^-8, exact (6 significant bits).
 param EX: u16;                       // experts held, a power of two: an id is taken modulo it
 param ids: [*]u32;                   // 8 bytes, rank 0 first
@@ -21,7 +21,6 @@ const AS_I: i16 = @as(i16, AS); const BS_I: i16 = @as(i16, BS);
 
 var tile: [1024 + 8 * 36]u16 align(16) = @zeros([1024 + 8 * 36]u16);
 var mult: [4 + 8 * 16]f16 align(16) = @zeros([4 + 8 * 16]f16);       // scales, 4 words off the tile's alignment: no bank conflict
-var st: [2 + 64]f32 align(16) = @zeros([2 + 64]f32);
 
 fn pw(p: [*]u16, at: u16) [*]u16 { return @ptrcast([*]u16, &p[at]); }
 fn u16_at(p: [*]u16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
@@ -79,8 +78,7 @@ noinline fn expand_a(at: u16, half: u16) void {
   @sar16(v_dst, v_src, @as(u16, 3));
   @and16(v_dst, v_src, @as(u16, 0x8E00));
 }
-const all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> st[2 + i] });
-noinline fn scale_a(acc: [*]f32) void {
+noinline fn scale_a(acc: [*]f16, to: [*]f32) void {
   const s = @get_dsd(mem4d_dsd, .{ .tensor_access = |e, k|{K, 4} -> tile[1024 + AS_I * e + 32 + k] });
   const m = @ptrcast([*]u16, &mult);
   const g = @get_dsd(mem4d_dsd, .{ .tensor_access = |e, k|{K, 4} -> mult[4 + 8 * e + k] });
@@ -91,9 +89,9 @@ noinline fn scale_a(acc: [*]f32) void {
   @slr16(v_dst, v_src, @as(u16, 1));
   const b = u16_at(pw(m, 4), 64);
   @and16(b, b, @as(u16, 0x7F80));
-  @fh2s(all, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> mult[4 + i] }));
   const a = @get_dsd(mem1d_dsd, .{ .base_address = acc, .extent = 64 });
-  @fmuls(a, a, all);
+  @fmulh(a, a, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> mult[4 + i] }));
+  @fh2s(@get_dsd(mem1d_dsd, .{ .base_address = to, .extent = 64 }), a);
 }
 
 noinline fn expand_b(at: u16) void {

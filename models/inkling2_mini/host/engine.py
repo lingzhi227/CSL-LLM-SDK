@@ -14,6 +14,7 @@ from ..gen.vocab import D, LMAX, PMAX, X, Vocab
 U32, F32, F16 = np.uint32, np.float32, np.float16
 CLOCK = 749e6                                                          # Hz, of the CS-3's PEs
 NONE = 0xFFFFFFFF
+SNAPSHOT, BACK = 1 << 27, 1 << 28                                       # tag bits of a turn's first position (docs/pool.md, the way back)
 STALL = 120.0                                                          # seconds without a new token after which a turn is given up
 RESULTS, NEW, DONE, START, WAVES, GUESSES, RIGHT, NEXT, END = range(9)           # csl/driver.csl cnt
 
@@ -90,12 +91,13 @@ class Strip:
     # ---- turns ----
     def driver(self, sym, n): return self.dev.get(sym, self.p.XL, self.p.yd, 1, 1, n, U32)[0, 0]
 
-    def start_turn(self, prompt, max_new, position, before=(NONE, NONE), stops=(), wave=6, guesses=0):
-        """position: of the prompt's first token; before: the token before it and the one before that; wave: positions of a prompt's wave; guesses: of a wave, at most"""
+    def start_turn(self, prompt, max_new, position, before=(NONE, NONE), stops=(), wave=6, guesses=0, flags=0):
+        """position: of the prompt's first token; before: the token before it and the one before that; wave: positions of a prompt's wave; guesses: of a wave, at most;
+        flags: SNAPSHOT or BACK"""
         assert 0 < len(prompt) <= PMAX and len(stops) <= 4 and 1 <= wave <= 8 and 0 <= guesses <= 7 and position + len(prompt) + max_new <= self.p.tokens_known
         stops = (list(stops) + [NONE] * 4)[:4]
         self.dev.put("prompt", np.array(prompt, U32), self.p.XL, self.p.yd, 1, 1)
-        self.dev.put("ctl", np.array([0, len(prompt), max_new, position, *before, wave, guesses, *stops], U32), self.p.XL, self.p.yd, 1, 1)
+        self.dev.put("ctl", np.array([0, len(prompt), max_new, position, *before, wave, guesses, *stops, flags], U32), self.p.XL, self.p.yd, 1, 1)
         self.dev.launch("f_run")
 
     def end_soon(self):
@@ -140,16 +142,18 @@ class Engine:
         """wave: positions of a prompt's wave; guesses: of a wave, at most; buffer: tokens of a prompt that go to the driver at once"""
         self.buffer, self.s, self.max_positions, self.wave, self.most = buffer, strip, min(max_positions, strip.p.tokens_known), wave, guesses
         self.text: List[int] = []                                      # the tokens the wafer has been fed
-        self.mark = 0
+        self.mark = self.flags = 0
         self.guesses = (0, 0)
+        self.logits = []                                               # of the last turn, per token [its logit, the runner-up's]
 
-    def new_conversation(self): self.text = []
-    def checkpoint(self): self.mark = len(self.text)
-    def restore(self): self.text = self.text[:self.mark]              # (the next turn starts at that position: nothing on the wafer has to change)
+    def new_conversation(self): self.text, self.flags = [], 0
+    def checkpoint(self): self.mark, self.flags = len(self.text), self.flags or SNAPSHOT           # (with BACK the wafer has the snapshot of this position already)
+    def restore(self): self.text, self.flags = self.text[:self.mark], BACK
 
     def _start(self, ids, max_new, stops=(), guesses=0):
         before = ([NONE, NONE] + self.text)[-2:]
-        self.s.start_turn(ids, max_new, len(self.text), (before[1], before[0]), stops, self.wave, guesses)
+        self.s.start_turn(ids, max_new, len(self.text), (before[1], before[0]), stops, self.wave, guesses, self.flags)
+        self.flags = 0
         self.text += ids
 
     def feed(self, ids: Sequence[int]):
@@ -188,5 +192,6 @@ class Engine:
         self.guesses = (int(c[GUESSES]), int(c[RIGHT]))
         g = np.array(out, U32).reshape(-1, 4)
         tokens = [int(v) for v in g[:, 0]]
+        self.logits = g[:, 1:3].astype(U32).view(F32).tolist()
         self.text += tokens[:-1]
         return tokens, g[:, 3].astype(np.int64), before + ((int(g[0, 3]) - int(c[START])) & 0xFFFFFFFF)

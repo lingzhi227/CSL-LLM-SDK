@@ -46,8 +46,9 @@ columns of regions, 162 wide (145 stream line and cells, 1 band, 16 ring), and t
 * The loop R3 .. R8 is a ring of neighbours: vertical steps go straight (289 hops), the two steps inside a band (R3 to R4, R6 to R7) connect mirrored regions by ways that lie in each other. The junction is in the free rows between R8 and R3.
 * Every hand-off has 145 parallel ways of one colour, routers only: from the stream line along y to a row of its own, along x, along y to the next stream line (`gen/wafer.py`). The longest (R1 to R2) takes about 900 hops; what counts is the loop: about 2,000 hops per pass.
   The generator checks that the ways of a hand-off do not meet and gives each hand-off a colour that is free on every PE it crosses.
-* **Kept free in this release:** the fields marked *old* (room for the old pools of the full-attention layers, for contexts beyond 1,024 positions: 53 lines per set of keys and values, three sets in R5 and R8, one in R2 and R13;
-  with 16-bit keys and values about 120,000 positions, with 8 bits about 240,000, estimate) and *draft* (53 x 580 PEs for the checkpoint's draft model). Both are on the roadmap.
+* The fields marked *old* hold the old pools of the full-attention layers, the keys and values of all positions behind the ring: 53 lines per set, three sets in R5 and R8, one in R2 and R13. With 8-bit codes they have room for 217,088 positions
+  ([band, ring and old pool](pool.md#the-old-pool-full-attention-layers)).
+* **Kept free:** the field *draft* (53 x 580 PEs), for the checkpoint's draft model ([roadmap](../../../docs/roadmap.md)).
 
 ## 3. One position's way
 
@@ -65,7 +66,7 @@ A **visit** is one run of a region's blocks for one position and one pass. A pos
 | 4 | in the loop: block 2 of the pass before (raw at the start of a pass, then normalised) |
 | 5 | h, the current sum |
 
-**Tag** (u32): bits 0 - 19 position, 20 - 21 pass, 22 - 25 positions in the wave, 26 "no result wanted". A block is *gated* in a pass > 0 of a looped layer.
+**Tag** (u32): bits 0 - 19 position, 20 - 21 pass, 22 - 25 positions in the wave, 26 "no result wanted", 27 make a snapshot, 28 go back to it ([the way back](pool.md#the-way-back)). A block is *gated* in a pass > 0 of a looped layer.
 
 **Waves.** Regions are a pipeline paced by back-pressure. Region 3 has two sources, region 2 and region 8, and no arbiter: the driver sends positions in waves of n (1 to 8). A *junction* (one PE per stream PE,
 between region 8 and region 3) takes n bundles from region 2, then n from region 8, then again n from region 8, then the next wave. Region 8 sends passes 0 and 1 to the junction and pass 2 to region 9. Every region holds two bundles
@@ -82,7 +83,8 @@ Because every PE sees the visits of an application in the order of the positions
 | expert weights, NVFP4 | cell | 4-bit code expanded to f16 = value 2^-14 (exact); the E4M3 scale multiplies the f32 sums (gate, up) or the f16 weights (down, exact); the expert's factor is applied at the mid PE |
 | expert weights, MXFP8 | cell | E4M3 expanded to f16 = value 2^-8 (exact) |
 | other matrices | cell | f16 2^k, exact (`experiments/E0-formats`) |
-| keys, values | ring | f16 |
+| keys, values | ring, the newest 1,088 positions | f16 |
+| keys, values of the full-attention layers | old pool, every position | 8-bit codes, one f16 scale per position, slice of 16 dims and kind |
 
 *Factors are applied late.* A matrix product starts from an input that is not normalised yet; the factor r of the norm, which needs a sum over the whole vector, is multiplied to the finished sums at the mid or band PEs. The clips of q and k and the
 norm of v are factors too; they are applied in the softmax PEs (section 7).
@@ -155,9 +157,8 @@ No maximum is exchanged: |score| <= 45.3 tau + |B|, so 2^y stays inside f32 (`ex
 
 Every slot of a page is computed in every step (hidden ones are masked), so the work of a step does not depend on how many positions the ring holds.
 
-**Full-attention layers** (5, 11, 17, 23) use the ring in the same way: in this release they see the newest 1,024 positions, which is all of a conversation of up to 1,024 tokens, so
-they compute the model's full attention there. For longer contexts they need an *old pool* of all earlier positions without the relative-position bias, behind the ring (section 2; [band and ring](pool.md),
-last part). It is not part of this release.
+**Full-attention layers** (5, 11, 17, 23) use the ring in the same way for the newest 1,024 positions. All earlier ones lie in the *old pool* behind the ring (section 2), which the same packet reaches; they have no
+relative-position bias. Its sums come back through the ring's last line and are the beginning of the ring's own ([the old pool](pool.md#the-old-pool-full-attention-layers)).
 
 ## 8. The vocabulary strip, the driver, guesses
 
@@ -175,9 +176,12 @@ conversation where the same tokens occurred (the lookup column keeps the text). 
 
 ## 10. Measured
 
-The whole model, run `model-hw-002`: 751.4 tokens/s plain, about 997,000 cycles per token for 48 layer applications, the strip and the hand-offs ([results](results.md)).
+The whole model: 770 tokens/s plain at the start of a conversation, about 973,000 cycles per token for 48 layer applications, the strip and the hand-offs; 605 after 200,000 positions, because the old pools have more to
+read ([results](results.md)). The blocks of each region's last visit after the first text (position 446, plain; `tests/run_model.py` logs them), in cycles; regions 10 - 13 have one MXFP8 layer; regions 3 - 8 in their third pass, gated:
 
-During development, on earlier versions of the region programs (CS-3 runs `region-hw-001 .. 003`: one full-size region, real layers 6 and 7, bit for bit equal to
-`ref/region_engine.py`, stubs instead of band and ring), the visits of a region with two NVFP4 layers took, block by block (attention, experts, attention, experts):
-6,855, 10,580, 6,572, 10,532 cycles ungated and 14,888, 15,811, 13,788, 14,757 gated. The programs of this release are faster (later work on the stream, root and mid PEs);
-their per-block times on the CS-3 were not recorded separately.
+| region | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| attention | 8,037 | 7,731 | 8,356 | 13,188 | 10,962 | 10,515 | 10,534 | 11,074 | 10,497 | 7,885 | 7,792 | 8,376 | 8,390 | 9,967 |
+| experts | 8,360 | 8,319 | 9,129 | 12,128 | 12,186 | 13,079 | 12,249 | 12,197 | 13,024 | 8,381 | 8,003 | 8,002 | 8,009 | 8,622 |
+| attention | 7,331 | 7,295 | 8,708 | 9,854 | 9,845 | 11,071 | 9,922 | 9,924 | 11,080 | 7,386 | | | | |
+| experts | 7,894 | 7,856 | 7,873 | 10,505 | 10,539 | 10,631 | 10,623 | 10,571 | 10,577 | 7,911 | | | | |

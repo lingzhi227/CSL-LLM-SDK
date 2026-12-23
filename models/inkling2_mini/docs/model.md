@@ -66,7 +66,7 @@ and again a convolution of 4 taps before the sum.
 The Hugging Face code multiplies the experts out to BF16 and keeps the activations as they are. The GPU servers quantise the activations too (NVFP4 / MXFP8, per position). Our yardstick is the Hugging Face computation in f32 with the
 exact values of the codes; `experiments/E1-numerics` says how far the BF16 chain and the quantised activations are from it.
 
-## The draft model (`mtp.safetensors`, 0.64 GB, BF16; not used by this release)
+## The draft model (`mtp.safetensors`, 0.64 GB, BF16; not used)
 
 A block of 8 positions (the last token and 7 masks) goes through 3 dense layers (24 heads, MLP 9,216) that see the block itself and keys and values made from the target's hidden states after applications 5, 23, 41 and 48
 (layers 0 and 2 the last 1,024 positions, layer 1 all). A recurrent head of rank 256 then turns the 7 hidden vectors into 7 tokens, one after the other, with the target's own output table. Reference: vLLM `models/inkling2/nvidia/dspark.py`.

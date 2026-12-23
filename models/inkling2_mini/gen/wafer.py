@@ -40,12 +40,12 @@ WAFER = (755, 1170)                              # PEs a program can use
 
 @dataclass(frozen=True)
 class Kind:
-    """blocks of a region; gates: looped layers; fmt: of the expert weights; full: per attention block, whether it attends to everything; old: lines of old pool"""
+    """blocks of a region; gates: looped layers; fmt: of the expert weights; full: per attention block, whether it attends to everything; old: its old pool (gen/pool.py: lines, slots per page and pass, slots of a chunk, bits)"""
     blocks: str
     gates: bool = False
     fmt: int = 4
     full: Tuple[bool, ...] = ()
-    old: int = 0
+    old: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -56,8 +56,8 @@ class Spot:
     right: bool                                  # local y runs east
 
 
-KINDS = dict(plain=Kind("amam", full=(False, False)), full=Kind("amam", full=(False, True), old=53), loop=Kind("amam", gates=True, full=(False, False)), loopf=Kind("amam", gates=True, full=(False, True), old=162),
-             m8=Kind("am", fmt=8, full=(False,)), m8f=Kind("am", fmt=8, full=(True,), old=53))
+KINDS = dict(plain=Kind("amam", full=(False, False)), full=Kind("amam", full=(False, True), old=(53, 1024, 64, 8)), loop=Kind("amam", gates=True, full=(False, False)), loopf=Kind("amam", gates=True, full=(False, True), old=(162, 336, 64, 8)),
+             m8=Kind("am", fmt=8, full=(False,)), m8f=Kind("am", fmt=8, full=(True,), old=(53, 1024, 64, 8)))
 SPOTS = [Spot("plain", 539, 2, True), Spot("plain", 539, 0, True), Spot("full", 214, 0, False),
          Spot("loop", 376, 0, False), Spot("loop", 377, 0, True), Spot("loopf", 377, 1, True), Spot("loop", 377, 2, True), Spot("loop", 376, 2, False), Spot("loopf", 376, 1, False),
          Spot("plain", 214, 2, False), Spot("m8", 161, 3, False), Spot("m8", 162, 3, True), Spot("m8", 485, 3, False), Spot("m8f", 486, 3, True)]
@@ -120,7 +120,7 @@ class WaferPlan:
         """strip: (first column, tokens per row, lookup (Vocab.look)) of the vocabulary strip; empty: the host gives and takes the bundles (csl/endpoint.csl)"""
         self.W, self.H, self.spots, self.kinds, self.loop, self.gaps, self.model, self.experts, self.ring, self.strip = W, H, list(spots), dict(kinds), tuple(loop), tuple(gaps), model, experts, tuple(ring), tuple(strip)
         self.width, self.height = size
-        self.type: Dict[str, RegionPlan] = {n: RegionPlan(W, H, k.blocks, gates=k.gates, model=model, looped=True, experts=experts, fmt=k.fmt, kf=1 / FG if model == "CS3" else 1.0, ring=self.ring, full=k.full)
+        self.type: Dict[str, RegionPlan] = {n: RegionPlan(W, H, k.blocks, gates=k.gates, model=model, looped=True, experts=experts, fmt=k.fmt, kf=1 / FG if model == "CS3" else 1.0, ring=self.ring, full=k.full, old=k.old if self.ring else ())
                                             for n, k in self.kinds.items() if any(s.kind == n for s in self.spots)}
         self.plans = [self.type[s.kind] for s in self.spots]
         p = self.p0 = self.plans[0]
@@ -143,7 +143,7 @@ class WaferPlan:
     # ---- areas ----
     def lines(self, r) -> int:
         """local rows of region r: cells, mid line, band, ring, old pool"""
-        return self.RH + 1 + (self.ring[0] if self.ring else 0) + self.kinds[self.spots[r].kind].old
+        return self.plans[r].TH
 
     def _cover(self):
         """who has which PE: region + 1, 100 the junction"""
@@ -152,10 +152,8 @@ class WaferPlan:
         def take(x, y, w, h, v):
             assert 0 <= x and x + w <= self.width and 0 <= y and y + h <= self.height and not any(any(q[x:x + w]) for q in o[y:y + h]), f"area {v}: {(x, y, w, h)} is outside or taken"
             for q in o[y:y + h]: q[x:x + w] = bytes([v]) * w
-        self.empty = []                                                          # rectangles inside regions without programs of their own
         for r, at in enumerate(self.lays):
             take(*at.rect(0, 0, self.RW, self.lines(r)), r + 1)
-            if self.plans[r].TH < self.lines(r): self.empty.append(at.rect(0, self.plans[r].TH, self.RW, self.lines(r) - self.plans[r].TH))
         x, _, w, _ = self.lays[self.loop[0]].rect(self.XC, 0, 1, self.RH)
         take(x, self.yj, w, 1, 100)
         # where bundles come from and go to: the second row below region 0 (the fourth, if the junction is there), the second one above the last region
@@ -287,7 +285,7 @@ class WaferPlan:
         for name, pes, k in (("source", self.entry, "entry"), ("sink", self.exit, "exit")) if not self.vocab else ():
             x0, x1 = min(x for x, _ in pes), max(x for x, _ in pes)
             o.append(f"  for (@range(u16, {x0}, {x1 + 1}, 1)) |x| {{ @set_tile_code(x, {pes[0][1]}, \"{csl_dir}/endpoint.csl\", .{{ .memcpy_params = memcpy.get_params(x), .SOURCE = {str(k == 'entry').lower()}, .CAP = {CAP}, .c = {c[k]}, .res = {en} }}); }}")
-        o += ["  // PEs without a task"] + [f"  for (@range(u16, {y}, {y + h}, 1)) |y| {{ for (@range(u16, {x}, {x + w}, 1)) |x| {{ @set_tile_code(x, y, \"{csl_dir}/idle.csl\", .{{ .memcpy_params = memcpy.get_params(x) }}); }} }}" for x, y, w, h in self.free() + self.empty]
+        o += ["  // PEs without a task"] + [f"  for (@range(u16, {y}, {y + h}, 1)) |y| {{ for (@range(u16, {x}, {x + w}, 1)) |x| {{ @set_tile_code(x, y, \"{csl_dir}/idle.csl\", .{{ .memcpy_params = memcpy.get_params(x) }}); }} }}" for x, y, w, h in self.free()]
         for k, w in self.ways.items(): routes += w.text(not (self.vocab and k == "entry"), not (self.vocab and k == "exit")) if ways else []          # (the vocabulary's lines route their own PEs)
         names = dict(p.EXPORTS + ((("bundles", "[*]u32"),) if not self.vocab else ()))
         for n, t in self.vocab.EXPORTS if self.vocab else (): assert names.setdefault(n, t) == t, f"symbol {n} has two types"
@@ -322,16 +320,18 @@ class WaferPlan:
 
 
 def plan_from_json(d: dict) -> WaferPlan:
-    return WaferPlan(d["W"], d["H"], [Spot(*s) for s in d["spots"]], {k: Kind(v[0], v[1], v[2], tuple(v[3]), v[4]) for k, v in d["kinds"].items()}, d["loop"], d["gaps"], tuple(d["size"]), d["model"], d["experts"], d["ring"], d["strip"])
+    return WaferPlan(d["W"], d["H"], [Spot(*s) for s in d["spots"]], {k: Kind(v[0], v[1], v[2], tuple(v[3]), tuple(v[4])) for k, v in d["kinds"].items()}, d["loop"], d["gaps"], tuple(d["size"]), d["model"], d["experts"], d["ring"], d["strip"])
 
 
-def small(W, H, blocks="am", ring=(2, 5, 8), experts=8, model="SIM", strip=()) -> WaferPlan:
-    """Six regions with every kind of hand-off: one before the loop, four in it, one behind it:   A  < R0  < R1  R2 >     B  . < R4  R3 >     C  < R5"""
+def small(W, H, blocks="am", ring=(2, 5, 8), experts=8, model="SIM", strip=(), old=()) -> WaferPlan:
+    """Six regions with every kind of hand-off: one before the loop, four in it, one behind it:   A  < R0  < R1  R2 >     B  . < R4  R3 >     C  < R5
+    old: an old pool for R4 (3 passes) and R5, whose last attention layers attend to everything then: where other regions have neighbours, these have room"""
     full = (False,) * blocks.count("a")
-    kinds = dict(plain=Kind(blocks, full=full), loop=Kind(blocks, gates=True, full=full))
+    kinds = dict(plain=Kind(blocks, full=full), loop=Kind(blocks, gates=True, full=full), plainf=Kind(blocks, full=(*full[1:], True), old=old), loopf=Kind(blocks, gates=True, full=(*full[1:], True), old=old))
+    f, L = "f" if old else "", old[0] if old else 0
     q = RegionPlan(W, H, blocks, gates=False, model=model, looped=True, experts=experts)
     T = q.RH + 1 + (ring[0] if ring else 0)                                                       # lines of a region
-    spots = [Spot("plain", T - 1, 0, False), Spot("loop", 2 * T - 1, 0, False), Spot("loop", 2 * T, 0, True), Spot("loop", 2 * T, 1, True), Spot("loop", 2 * T - 1, 1, False), Spot("plain", T - 1, 2, False)]
+    spots = [Spot("plain", T - 1, 0, False), Spot("loop", 2 * T - 1, 0, False), Spot("loop", 2 * T, 0, True), Spot("loop", 2 * T, 1, True), Spot("loop" + f, 2 * T - 1, 1, False), Spot("plain" + f, T - 1 + L, 2, False)]
     gaps = (1, 6, 3, 1)
     return WaferPlan(W, H, spots, kinds, (1, 4), gaps, (3 * T + (H // 3 + 5 if strip else 0), sum(gaps) + 3 * q.RW), model, experts, ring, (3 * T + 3, *strip) if strip else ())          # (strip: tokens per row, lookup)
 
@@ -339,10 +339,10 @@ def small(W, H, blocks="am", ring=(2, 5, 8), experts=8, model="SIM", strip=()) -
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--small", action="store_true"); a.add_argument("--W", type=int, default=288); a.add_argument("--H", type=int, default=144); a.add_argument("--blocks", default="am"); a.add_argument("--ex", type=int, default=8)
-    a.add_argument("--ring", default="2:5:8", help="of --small"); a.add_argument("--strip", action="store_true", help="with the vocabulary: the closed loop")
+    a.add_argument("--ring", default="2:5:8", help="of --small"); a.add_argument("--old", default="", help="of --small: lines:slots per page and pass:slots of a chunk:bits"); a.add_argument("--strip", action="store_true", help="with the vocabulary: the closed loop")
     a.add_argument("--out", required=True); a.add_argument("--no-ways", action="store_true", help="for the link check"); a.add_argument("--compile", action="store_true"); a.add_argument("--channels", type=int, default=8)
     a = a.parse_args()
-    w = small(a.W, a.H, a.blocks, tuple(int(v) for v in a.ring.split(":")) if a.ring else (), experts=a.ex, strip=(4, (3, 3, 4)) if a.strip else ()) if a.small else WaferPlan(a.W, a.H, strip=(701, 172, (8, 6, 16)) if a.strip else ())
+    w = small(a.W, a.H, a.blocks, tuple(int(v) for v in a.ring.split(":")) if a.ring else (), experts=a.ex, strip=(4, (3, 3, 4)) if a.strip else (), old=tuple(int(v) for v in a.old.split(":")) if a.old else ()) if a.small else WaferPlan(a.W, a.H, strip=(701, 172, (8, 6, 16)) if a.strip else ())
     d = ROOT / a.out
     d.mkdir(parents=True, exist_ok=True)
     (d / "layout.csl").write_text(w.layout(os.path.relpath(ROOT / DIR / "csl", d), not a.no_ways))

@@ -24,12 +24,12 @@ In softmax column c < 3: `[rel[16] of query head h = c | sink of h = c | ..]`, f
 
     k(t) = conv of the raw k over the positions t .. t - 3, the raw one itself included, scaled; window layer: 4 constants per dim that contain everything;  full layer: ((static[lag][dim] + kdyn[lag]) summed over the lags + raw) / 3
     v(t) the same
-    fq[h] = min(1, CLIP / (|q_h| + 1e-6)) tau;  fk = min(1, CLIP / (|k| + 1e-6));  fv = rsqrt(mean v^2 + 1e-6)            over the head's 128 dims;  CLIP = sqrt(512);  tau = 1 (window layers)
+    fq[h] = min(1, CLIP / (|q_h| + 1e-6)) tau;  fk = min(1, CLIP / (|k| + 1e-6));  fv = rsqrt(mean v^2 + 1e-6)            over the head's 128 dims;  CLIP = sqrt(512)
     r_h = rel_h min(1, 8 / (|rel_h| + 1e-6)) tau
     score[h][u] = fq[h] fk(u) (q_h . k_u) / sqrt(128) + sum_i r_h[i] P[i][t - u]
     p = softmax over the visible positions and the sink logit;  o_h = sum_u p fv(u) v_u;   up: sigmoid(gate) o, the column's 4 dims of the three heads
 
-tau(t) for full layers: 1 + 0.1 ln(max((t + 1) / 8192, 1)). It is 1 below position 8,192, so for every position of this release; `csl/bsoft.csl tau()` returns 1, the one place to change it.
+tau(t) = 1 in window layers, 1 + 0.1 ln(max((t + 1) / 8192, 1)) in full ones. The softmax PEs of the band make it from the tag's position while the sums are on their way (`csl/tau.csl`, 85 cycles, 1.0e-6 off at the most).
 
 ## Protocol (per step)
 
@@ -58,31 +58,52 @@ head h + 1, weights of head h and values of head h - 1 are made at the same time
 **Differences from the first specification**, and why: heads one after the other instead of 2 x 3 x S numbers at once (3,235 -> 2,204 cycles per step at R = 2, S = 17); the sums exchanged between the four columns instead of collected at the head PE and
 sent back (two phases of 12 words instead of 48 words three times; o is rounded to f16 once, after the gate, not twice); no bias constant of the exponents (next paragraph).
 
-**Numeric window.** |q . k| fq fk / sqrt(128) <= 45.3 tau, |B| is a few units: |y| <= 100 for every tau that the context allows. f32 has room for 2^-100 .. 2^111 (all slots and the sink) without a bias, because the exponent of a page's sum is taken out and put back by
+**Numeric window.** |q . k| fq fk / sqrt(128) <= 45.3 tau and |B| <= 16 tau (what the weights allow; 15.1 was seen), so |y| <= 88.4 tau after the multiplication with log2 e (56 was seen). Window layers stay below 100. In full layers y may pass 100 from position
+30,400 on: from 30,000 on the softmax PEs cut it at 100 as well (`[where]` says so; 14 cycles per head). f32 has room for 2^-100 .. 2^111 (all slots and the sink) without a bias, because the exponent of a page's sum is taken out and put back by
 multiplication: what leaves the range at the lower end becomes zero. Hidden slots weigh 2^-110. The sink is cut at 110 / log2 e. `csl/rweights.csl` has the numbers.
 
 **Why nothing can lock.** Every PE does its sends and receives in one fixed order per step, the same for all PEs of a role. Blocking operations only wait for neighbours of the same slice or group that have the same to do at the same time, and the west phase of an exchange is over before the east phase
 begins, so none of them needs a buffer. All other transfers run on microthreads; one that finds its receiver busy waits in the network on its own colour
 and holds up nobody else. The first word of the next step (`where`) may find a ring PE that is still busy with its last send: it waits in the same way, and that PE needs nothing more from the band PEs that have gone on.
 
-## The old pool (full-attention layers): not in this release
+## The way back
 
-For contexts beyond 1,024 positions; the floorplan keeps room for it, the code below is a first version, tested in the simulator only, and it is **not part of the production program**.
+What a position leaves behind in every application, and how far back the text may be cut without help:
+
+| state | where | good for |
+|---|---|---|
+| convolution inputs of the last 16 positions | stream PEs (block totals), slice PEs of the band (raw k, v) | 12 positions |
+| ring of 1,088 positions, 1,024 visible | cache PEs (k, v), softmax PEs (fk, fv) | 64 positions |
+| old pool, a slot per position | | any number |
+
+Wrong guesses need 7. A conversation needs more: the chat format drops the model's thoughts, so the next request parts from the resident text at the last prompt's end, a whole answer back. Then the first positions would convolve with the dropped answer, and the slots of the window's oldest positions hold
+the dropped answer's keys. (Without the help below the service's follow-ups failed the token gate: [lessons](lessons.md).)
+
+So the wafer makes a **snapshot** of the first two rows of the table when it is told to: tag bit 27 on the position before which the text may be cut later (the prompt's last token). Every PE copies its state of the application when that position comes by, before it uses it:
+three rows of the convolutions, all slots of the ring's page (`csl/rscan.csl`, `csl/rsoftmax.csl`; bits 27 and 28 of `where` are those of the tag). Tag bit 28 on the first position after the cut copies it back. There is one snapshot; it can be gone back to any number of times, until the next one is made.
+Verified on the CS-3 bit for bit against texts that never had the dropped answer: small closed loop, full-size region, whole wafer up to 200,000 positions ([results](results.md)).
+The driver puts the bits into the first tag of a turn (`ctl[12]`), `host/engine.py` `checkpoint()` and `restore()` ask for them, and `framework/serve/session.py` knows no other position to go back to.
+Cost: 6.5 KB in a cache PE of a looped region (10 KB are still free), 2.3 KB in its stream PEs, a few hundred cycles in the two marked positions.
+
+## The old pool (full-attention layers)
 
 Layers 5, 11, 17, 23 attend to every position. The ring serves them like a window layer: the newest EXT = 1,024 positions, with the relative-position bias. Behind the ring lie the lines of the *old pool*: all positions at distance >= EXT, without that bias. A region has at most one full-attention layer,
-and it is the last attention block of the region (R2: layer 5, R5: 11, R8: 17 with three passes each, R13: 23). `csl/{ocache,oscan,osoftmax,oweights,ofill}.csl`, `gen/pool.py` (`old=(L, SP, CM)`).
+and it is the last attention block of the region (R2: layer 5, R5: 11, R8: 17 with three passes each, R13: 23). `csl/{ocache,oscan,osoftmax,oweights,ofill}.csl`, `gen/pool.py` (`old=(L, SP, CM, bits)`).
 
 * **Place**: lines y = H + 2 + R .. H + 1 + R + L; production L = 162 (R5, R8) and 53 (R2, R13). Column roles and the four interleaved pages per line are those of the ring: page (r, c) = 4 r + c, PO = 4 L pages of SP slots per pass; position u is on page u mod PO, in slot u div PO of its pass.
 * A position is written to the old pool in the step that makes it (and to the ring), so nothing moves later and going back needs no bookkeeping. Visible at step t: u <= t - EXT, the first n slots of a page: a prefix, no masks per slot.
 * **Packet**, only in steps of the full-attention layer, on a colour of its own (ring lines: routers only). Ahead, from the head PEs and from softmax PE c = 0: `[page of t | pass << 12, slot | page, slot of t - EXT or 0xFFFF]` 2 words (`csl/ofill.csl`). Then the 40 words of protocol step 2, down the
   softmax columns the 5 factors of step 3. The head PE takes the packet into memory for this and sends it twice (about 60 cycles later into the ring).
   **For t < EXT the packet is sent as well**, because the position has to be stored; the pool's step ends with that, nothing comes back, and the band does not wait.
-* **Units** of one chunk (CM slots) and query head, chunks outside. Cache PE: scores `T[m]` into the line, at most three units under way; values `acc[h] += g sum V w`. Softmax PE: `y = ((T_west + T_east) fk[j]) fq[h]`, weights as in the ring, l[h] summed over the chunks. Scores go before values, so both always have
-  something to do. A page without a visible slot sends zeros into the tree and nothing else.
+* **Chunks** of CM = 64 slots (with codes a multiple of 16: `gen/pool.py` refuses others). Cache PE: the scores of a chunk for all three heads at once, `T[h][m]` into the line, at most two chunks under way; then the values, `acc[h] += g[h] sum V w[h]`, for all three heads at once: what is unpacked serves three times. Softmax PE, one query head of a
+  chunk after the other: `y = ((T_west + T_east) fk[j]) fq[h]`, weights as in the ring, l[h] summed over the chunks. Scores go before values, so both always have something to do. A page without a visible slot sends zeros into the tree and nothing else.
 * **Sums**: 48 f32 (l: 3) through a two-level tree along the column. Its root, the first old line, sends them on into the **last ring line**, where they are the beginning of the ring's own chain up the column: ring PEs of that line add them in steps that `[where]` marks. So the band needs neither a
   colour nor a queue nor a rule for them. (The first specification brought them to the band PE, whose six input queues are all taken in these regions.)
-* **K lies per chunk** `[dim][slot CM]`, V `[slot][dim]`: the largest stride is CM (64). SP is a multiple of CM.
-* Formats: keys and values f16. 8 bits as a compile parameter later (`experiments/E1-numerics` decides the codec).
+* **Formats** (`csl/oscan.csl`): keys and values as **codes of 8 bits**, or f16 (compile parameter). Codes: one scale per slot, slice and kind: `s16 = max |x| 16 / 127` (f16), `code = x (16 / s16)` rounded to even, so x is about code s16 / 16 and a slot takes 36 bytes instead of 64. The page that owns a
+  position makes them at the end of the step (470 cycles, nobody waits).
+* **Arithmetic**: scores inside a slice and the values' sums over a chunk are made in f16 (one rounding per product and sum), everything across PEs and chunks in f32. `experiments/E1-numerics` cannot tell either of it from f32 sums of f16 numbers. Order, for a twin: dims 0, 8, 1, 9, .. 7, 15;  slots one after the other.
+  Codes: `T = fma(T, 2^8 code, f16(2^-12 q))`, at the end `T = f16(T s16)`;  `w = f16(w s16)`, `part = fma(part, 2^8 code, w)`, `acc = fma(acc, part, g)` in f32. The weights carry 2^(-1 - k) and g 2^(k - 11) (f16: 2^(5 - k) and 2^(k - 5)), k the exponent of the chunk's sum: no f16 sum can overflow.
+* **Layout**: K per chunk `[dim][slot]` (codes: dims p and p + 8 in a word), V `[slot][dim]` (codes: slots j and j + 8 in a word). The largest stride is CM (a descriptor's stride is an i8). The slots of a pass, SP, are a multiple of 16; a pass's last chunk may be shorter than CM.
 
 ## Colours, queues
 
@@ -92,7 +113,7 @@ and it is the last attention block of the region (R2: layer 5, R5: 11, R8: 17 wi
 | ring | 15 (+ 1 that passes) | packets 1, up 2, scores 2 per page of a line, weights 1 per page |
 | old pool | 17 | packets 1, tree 4 (one of them the ring's `up`), scores 8, weights 4 |
 
-(The old pool's row: not in this release.) Three colours can be kept free on all of them (`gen/pool.py test_pool` reserves them, `gen/wafer.py` needs them). `band.dyn` and the old pool's are allocated last: regions with and without them have the same colours otherwise. A slice PE uses six input queues with a full-attention layer, all there are.
+Three colours can be kept free on all of them (`gen/pool.py test_pool` reserves them, `gen/wafer.py` needs them). `band.dyn` and the old pool's are allocated last: regions with and without them have the same colours otherwise. A slice PE uses six input queues with a full-attention layer, all there are.
 
 ## Measured
 
@@ -103,30 +124,34 @@ Simulator, during development (the programs have changed a little since); from t
 | window layer | 2 | 17 | | 2,204 | pool-s17 |
 | window layer, **production ring** | 16 | 17 | | **2,388** | pool-prod |
 | window layer | 2 | 4 | | 1,727 | pool-w2 |
-| full layer with an old pool of one line, chunks of 64 | 2 | 17 | 14 | 4,030 | pool-tn |
-| the same | 2 | 17 | 185 (120,000 positions, 162 lines) | 16,923 | pool-tn |
+| full layer with an old pool of 8 bits, 53 lines, chunks of 64 | 2 | 17 | 2 | 4,566 | pool-l53 |
+| the same, 1 line | 2 | 3 | 396 | 28,414 | pool-tr |
+| the same, 1 line | 2 | 3 | 1,001 | 64,176 | pool-t8 |
+| the same, 2 lines, **production ring** | 16 | 17 | 185 | 16,470 | pool-h1 |
 
 Where the 2,204 go (cycles after the first sum left): 60 sums in, 170 packet at the cache PEs, 520 factors at the softmax PE, 710 first scores there: the softmax PE is busy from here on, 1,070 / 1,380 / 1,710 weights of the three heads made, 1,760 last weights at the cache PEs, 1,990 last values made,
 2,060 in the band PE, 2,204. R = 16: 184 more, the way down and up 14 more lines. So the length of a step is: first scores + 3 x about 330 (weights of one head) + 230 (values of one head) + ways.
 
-Old pool, chunks of 64: kernels 662 (scores) and 695 (values) per chunk and head (`tests/micro/*oscan*`), weights about 920 in the softmax PE (`*oweights*`), so the cache PEs set the pace; in the pool a chunk and head take about 1,750: transfers on the microthreads slow the kernels down by 200, the rest is control.
-A step takes about 0.95 cycles per product of scores and values. Longer contexts than one chunk per page: 5,200 cycles per 64 slots.
+Old pool with codes, a chunk of 64 slots, three heads: kernels 1,430 (scores) and 1,920 (values) cycles (`tests/micro/*oscan*`; f16 1,340 and 1,280), weights about 2,800 in the softmax PE (`*oweights*`), so the cache PEs set the pace; in the pool a chunk takes about 3,820, 60 cycles per slot. On the CS-3
+(one full-size region with layers 10 and 11, 162 lines) the sums of the full layer come back after 29,000 cycles with 334 slots per page.
 
-**Bytes** (end of `.data.hi`; a PE has 49,152, and some hundred are its stack), 6 applications, tables of 2 layers, S = 17, R = 16, 162 lines behind it have the same programs as 2:
+**Bytes** of the production program, the fullest PE of each kind (end of `.data.hi`, from the link check `tools/build.sh --link`; a PE has 49,152, and at least 512 are kept for its stack):
 
 | program | bytes | |
 |---|---|---|
-| cache PE of the ring | 32,192 | tables 16,896, keys and values 6,528 |
-| softmax PE of the ring | 8,976 | |
-| band, slice / softmax column | 15,632 / 12,688 | |
-| cache PE of the old pool, 576 slots, chunks of 64 | 46,000; in the closed loop 45,536 | keys and values 36,864, so 8.7 KB are something else, 3 KB of them memcpy |
-| .. chunks of 32 | closed loop 45,088 | 608 slots: 47,136 |
-| softmax PE of the old pool | 14,080 | |
+| cache PE of the ring | 38,528 | tables 16,896, keys and values 6,528, their snapshot 6,528 |
+| softmax PE of the ring | 9,776 | |
+| band | 16,592 | |
+| **cache PE of the old pool** | 48,560 | keys and values 36,864 (1 pass of 1,024 slots) or 36,288 (3 of 336); of the other 11.7 KB 3 are memcpy, 2.6 buffers of scores, weights and unpacked numbers, 1 the task table |
+| softmax PE of the old pool | 17,760 | |
+
+So the old pools of the production wafer hold **217,088 positions**: 53 lines x 4 x 1,024 (R2, R13), 162 x 4 x 336 = 217,728 (R5, R8). With f16 (592 slots in 1 pass, 192 in each of 3) it would be 124,416.
 
 ## Tests
 
 `tests/test_pool.py` in the simulator against `ref/pool_engine.py`, bit for bit, one KV head with a line of feeders that play the mid PEs (`csl/feeder.csl`: all begin a step together; inputs are made there from a few stored ones, and the host reads check sums, because transfers are what a small simulation spends
-its time on). `tests/make_pool.py` compares the twin, without a device, with `ref/model.py`: 1,300 positions, window layer, and full layer with ring and old pool: largest error 4e-3 of a vector's largest number with the 16-bit formats, 1.2e-4 with f32 in their place (the polynomial of 2^x).
+its time on). `tests/make_pool.py` compares the twin, without a device, with `ref/model.py`: 1,300 positions, window layer, and full layer with ring and old pool:
+largest error of a vector, as a part of its largest number, 4e-3 with the 16-bit formats (median 8e-4), 1.1e-2 with the old pool's 8-bit codes (the same median), 1.2e-4 with f32 in their place (the polynomial of 2^x).
 
 | run | what | steps |
 |---|---|---|
@@ -134,7 +159,12 @@ its time on). `tests/make_pool.py` compares the twin, without a device, with `re
 | pool-loop | window + full layer, 3 passes, waves of 2, ring of 24; back by 3, 5, 1 | 324 |
 | pool-f | full layer, 3 passes, full ring of random contents, the stream line inside the KV head | 12 |
 | pool-prod | R 16, S 17, window 1,024, full ring, from position 5,000 | 8 |
-| pool-ob | full layer with an old pool of 12 pages, chunks of 4: from position 0 over the window's end (20), pages without old slots; back over that border | 48 |
+| pool-i8 | full layer with an old pool in 8 bits from position 0 over the window's end, back by 3, 20, 7, columns of different pace | 60 |
+| pool-l8, pool-l8b | window + full layer, 3 passes, waves of 2, 8 bits, 48 slots in chunks of 32 + 16 and of 16 (closed-loop programs), random contents | 288 each |
+| pool-s80 | 8 bits, 80 slots in chunks of 64 + 16, 76 visible, random contents | 12 |
+| pool-h1 | R 16, S 17, window 1,024, old pool of 2 lines of 336 slots in 8 bits: positions 0 .. 3, 1,026 .. 1,028, 2,500 | 8 |
+| pool-tau | window + full layer at positions 8,180 .. 8,203 and 262,126 .. 262,141 | 48 and 32 |
+| pool-ob (f16, first kernels, as all below) | full layer with an old pool of 12 pages, chunks of 4: from position 0 over the window's end (20), pages without old slots; back over that border | 48 |
 | pool-loopo | window + full layer, 3 passes, waves of 2, old pool; over the window's end and back | 216 |
 | pool-o | old pool full of random contents, several chunks per page | 16 |
 | pool-o1 | 576 slots per page, chunks of 64, 3 passes, random contents, 185 visible: 64 + 64 + 57 | 9 |
@@ -148,4 +178,8 @@ Micro tests of the kernels at production size: `rscan` (S 17, 64 pages, 6 applic
 * **A kept register in an asynchronous operation works once**: afterwards it stands at the end of its vector. The first step was right, the second wrong.
 * **`@unblock` at the end of a task comes too late**: the next task has been chosen by then. At the beginning of the task it costs nothing, because tasks are not interrupted.
 * Descriptors are constants (one instruction) only if they are written out with the array's name; through a pointer or a function's argument they are built at run time (six instructions per operand): 771 -> 558 cycles for the same 25 operations.
-* A PE has no integer multiplication and no division: `%`, `/` and products by odd constants are calls.
+* A PE has no integer division: `%` and `/` are calls. (A 16-bit product is one instruction.)
+* **There are 16 descriptor registers of a kind for the whole program**, memcpy's and every microthread's included, and a move takes the same number on both sides. A kernel that keeps its operands in registers runs out of them inside the real PE, not in the test on one PE: load some for one thing and then for another (one cycle
+  each for constants).
+* **The reduction form `@fmaxh(&x, x, vector)`** gave a maximum that had missed an element; halving with vectors costs 25 cycles and is right.
+* Scalars from memory between vector operations cost 4 to 5 cycles each (address, load, wait); as arguments of `@map` they cost one. Two f16 numbers in one u32 argument save a register: 33 cycles per 6 products.

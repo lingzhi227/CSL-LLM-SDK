@@ -1,0 +1,19 @@
+// tau.csl: what the queries and relative positions of full-attention layers grow by at long context. No fabric, no tasks. Module of csl/bsoft.csl; tests/micro/tau_pe.csl runs it on one PE.
+//   tau(t) = 1 + 0.1 ln(max((t + 1) / 8192, 1)),  t < 2^20.     x = (t + 1) / 8192 = 2^k (1 + f):  0.1 ln x = k 0.1 ln 2 + f P(f), P of degree 4;  1.0e-6 off at the most
+fn tau(t: u32) f32 {
+  const n = @bitcast(f32, (t + 1) | 0x4B000000) - 8388608.0;                   // the integer as f32, exact: 2^23 + n has n in its low bits
+  if (n <= 8192.0) { return 1.0; }
+  var x = [1]f32{ n * 0.0001220703125 };
+  const hw = @ptrcast([*]u16, &x);
+  const k = @as(i16, hw[1] >> 7) - 127;
+  hw[1] = (hw[1] & 0x7F) | 0x3F80;
+  const f = x[0] - 1.0;
+  var p = f * 0.0032151868597739613;
+  p = p - 0.01360437147785381; p = p * f;
+  p = p + 0.0289455315533038; p = p * f;
+  p = p - 0.04919007761992521; p = p * f;
+  p = p + 0.09994944008555486; p = p * f;
+  const a = @as(f32, k) * 0.06931471805599453;
+  const b = a + p;
+  return b + 1.0;
+}

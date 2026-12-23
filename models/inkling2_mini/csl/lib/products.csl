@@ -1,6 +1,6 @@
 // products.csl: out += T x, an f16 matrix times an f16 vector into f32 sums. No fabric, no tasks.
 //   out[0 .. rows) += sum over the n inputs c of column c of T (rows contiguous values) times x[c], one f32 rounding per addition, inputs in order. rows * .5 + 5 cycles per input.
-// run(.., xs: a descriptor of the n scalars): they need not be contiguous.
+// run16: the sums in f16 as well, one f16 rounding per input (@fmach): rows * .25 + 5 cycles per input.
 const g_dst = @get_dsr(dsr_dest, 2);
 const g_acc = @get_dsr(dsr_src0, 2);
 const g_col = @get_dsr(dsr_src1, 2);
@@ -14,6 +14,14 @@ fn load(out: [*]f32, rows: u16, t: [*]u16) void {
 noinline fn run(out: [*]f32, rows: u16, t: [*]u16, xs: [*]f16, n: u16) void {
   load(out, rows, t);
   @map(mac, @get_dsd(mem1d_dsd, .{ .base_address = xs, .extent = n }));
+}
+fn mac16(x: f16) void { @fmach(g_dst, g_acc, g_col, x); }
+noinline fn run16(out: [*]f16, rows: u16, t: [*]u16, xs: [*]f16, n: u16) void {
+  const o = @get_dsd(mem1d_dsd, .{ .base_address = out, .extent = rows });
+  @load_to_dsr(g_dst, o, .{ .save_address = false });
+  @load_to_dsr(g_acc, o, .{ .save_address = false });
+  @load_to_dsr(g_col, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, t), .extent = rows }), .{ .save_address = true });
+  @map(mac16, @get_dsd(mem1d_dsd, .{ .base_address = xs, .extent = n }));
 }
 noinline fn run_stride(out: [*]f32, rows: u16, t: [*]u16, xs: [*]f16, n: u16, stride: i8) void {
   load(out, rows, t);

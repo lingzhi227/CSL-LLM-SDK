@@ -70,17 +70,15 @@ var running: bool = false;                           // a visit is under way
 var work: u16 = 0;                                   // what is left of the block: 1 mixing, 2 norms of the gated inputs, 4 choice
 
 // ---- records: one at a time on each line ----
-var r_what = @zeros([4]u16); var r_len = @zeros([4]u16); var r_in: u16 = 0; var r_out: u16 = 0; var r_busy: bool = false;          // stream line: 0 coefficients, 1 and 2 four ids each
+var r_len = @zeros([4]u16); var r_in: u16 = 0; var r_out: u16 = 0; var r_busy: bool = false;          // stream line: coefficients
 var q_what = @zeros([4]u16); var q_len = @zeros([4]u16); var q_in: u16 = 0; var q_out: u16 = 0; var q_busy: bool = false;          // mid line
 const HEAD: u16 = 0; const ZC: u16 = 1; const FAC: u16 = 2; const PF: u16 = 3;
-noinline fn to_stream(what: u16, n: u16) void { r_what[r_in & 3] = what; r_len[r_in & 3] = n; r_in += 1; pump_r(); }
+noinline fn to_stream(n: u16) void { r_len[r_in & 3] = n; r_in += 1; pump_r(); }
 noinline fn pump_r() void {
   if (r_busy or r_out == r_in) { return; }
   r_busy = true;
   const k = r_out & 3; r_out += 1;
-  var p = @ptrcast([*]u32, &mx.C[2]);
-  if (r_what[k] > 0) { p = @ptrcast([*]u32, &ids[r_what[k] - 1]); }
-  rmc.send_n(p, r_len[k]);
+  rmc.send_n(@ptrcast([*]u32, &mx.C[2]), r_len[k]);
 }
 noinline fn to_mid(what: u16, n: u16) void { q_what[q_in & 3] = what; q_len[q_in & 3] = n; q_in += 1; pump_q(); }
 noinline fn pump_q() void {
@@ -140,7 +138,7 @@ fn early() void {                                    // (a choice of experts goe
 
 task sums_in() void {
   if (phase == EARLY) { early_here = true; early(); return; }
-  if (phase == LAST) { mx.run(1, J, false, 0); mx.C[8] = mx.rx; to_stream(0, 7); work = 0; block_end(); return; }
+  if (phase == LAST) { mx.run(1, J, false, 0); mx.C[8] = mx.rx; to_stream(7); work = 0; block_end(); return; }
   if (GATES) { if (phase == YY) { norms(); return; } }
   stamp(0);
   const start = gated and (c & 32) != 0;             // the first block of the loop in a later pass
@@ -151,8 +149,8 @@ task sums_in() void {
   if (gated) {
     const o = fa(&mx.C, 2 + 8 * nq);
     for (@range(u16, 3)) |k| { if (k < nm) { o[2 * k] = mx.Ma[k]; o[2 * k + 1] = mx.Mb[k]; } }
-    to_stream(0, 8 * nq + 2 * nm);
-  } else { to_stream(0, if (nq == 1) @as(u16, 7) else 24); }
+    to_stream(8 * nq + 2 * nm);
+  } else { to_stream(if (nq == 1) @as(u16, 7) else 24); }
   if (!gated and !moe) { for_mid(); }
   stamp(1);
   debug_mix();
@@ -210,6 +208,9 @@ fn norms() void {                                    // of the gated inputs
 task west_in() void { sides += 1; choose(); }
 task east_in() void { sides += 1; choose(); }
 const t_step = @get_local_task_id(t_step_id);
+fn ids_out(comptime h: u16) void {                   // one word from this task itself, without a microthread whose end would have to wait for its turn (the coefficients left before the scores could come)
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(r_mc_res.oq) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> ids[i + @as(i16, h)] }));
+}
 fn choose() void {
   if (sides < 2) { return; }
   stamp(2);
@@ -217,10 +218,10 @@ fn choose() void {
   const h = @ptrcast([*]u16, &ids);
   for (@range(u16, 4)) |k| { sel[k] = best.pop(); val[k] = best.top; }
   h[0] = sel[0] | (sel[1] << 8); h[1] = sel[2] | (sel[3] << 8);
-  to_stream(1, 1);                                   // (the cells can begin with these)
+  ids_out(0);                                        // (the cells can begin with these)
   for (@range(u16, 4, K, 1)) |k| { sel[k] = best.pop(); val[k] = best.top; }
   h[2] = sel[4] | (sel[5] << 8); h[3] = sel[6] | (sel[7] << 8);
-  to_stream(2, 1);
+  ids_out(1);
   stamp(3);
   @activate(t_step);                                 // (the rest in a task of its own, so that a send's end is seen between them)
 }

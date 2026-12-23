@@ -3,7 +3,7 @@
 For researchers with access to the CS-3 cluster of the Argonne Leadership Computing Facility (ALCF). You build your own copy in a directory of yours; nothing depends on
 another project's files. Commands run on the user node `cer-usn-01`, from the repository root.
 
-This release holds 1,024 positions per conversation ([README](../README.md#known-limits)).
+A conversation can be up to 217,000 tokens long.
 
 ## 1. Set up once
 
@@ -15,10 +15,8 @@ export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.
 mkdir -p $P && cd $P && git clone https://github.com/lingzhi227/CSL-LLM-SDK && cd CSL-LLM-SDK
 ```
 
-Git asks for your GitHub user name and a personal access token while the repository is private.
-
 The weights are Hugging Face `thinkingmachines/Inkling-2-Mini` at revision `fcd43a4241eb71e9f56f5f4d4bb125438cc613d9`, Apache 2.0 (with Thinking Machines' acceptable use
-policy, linked from the model card). This release needs 19.6 GB of the 20.2 GB: everything but the draft model `mtp.safetensors`. On a machine with direct internet access,
+policy, linked from the model card). It needs 19.6 GB of the 20.2 GB: everything but the draft model `mtp.safetensors`. On a machine with direct internet access,
 either of
 
 ```sh
@@ -47,13 +45,13 @@ $P/venv-sdk/bin/python -m models.inkling2_mini.tools.convert $P/inkling-2-mini $
 
 ```sh
 sh models/inkling2_mini/tools/build.sh                                                                  # seconds; ends with "as recorded" twice
-nohup $P/venv-sdk/bin/python framework/tools/compile.py models/inkling2_mini > compile.log 2>&1 &       # about 16 minutes on the cluster, no CS-3
+nohup $P/venv-sdk/bin/python framework/tools/compile.py models/inkling2_mini > compile.log 2>&1 &       # about 20 minutes on the cluster, no CS-3
 tail -1 compile.log                                                                                     # "ARTIFACT .../artifacts/inkling2_mini/cs_<hash>.tar.gz"
 ```
 
 `build.sh` writes the layout (755 x 1,170 PEs) and its plan to `hw/inkling2_mini`; the generator checks that the hand-off ways between the regions do not meet and that each
 has a free colour on every PE it crosses. Then it compares the program with the one that was measured (`models/inkling2_mini/program.json`). `sh models/inkling2_mini/tools/build.sh --link`
-also links one PE of every program class (cslc of SDK 2.10.1 on the `PATH` or in `~/cerebras/sdk/2.10.1`; minutes): every program fits, the least stack room is 1,472 bytes.
+also links one PE of every program class (cslc of SDK 2.10.1 on the `PATH` or in `~/cerebras/sdk/2.10.1`; minutes): every program fits, the least stack room is 592 bytes.
 
 **e. Settings**, in a file `serve.env` in the repository root:
 
@@ -61,12 +59,12 @@ also links one PE of every program class (cslc of SDK 2.10.1 on the `PATH` or in
 INKLING_MODEL=/projects/<your-project>/csl-llm/inkling-2-mini
 INKLING_PACKED=/projects/<your-project>/csl-llm/inkling-packed
 INKLING_ARTIFACT=/projects/<your-project>/csl-llm/CSL-LLM-SDK/artifacts/inkling2_mini/cs_<hash>.tar.gz
-INKLING_POSITIONS=1000
+INKLING_POSITIONS=217000
 INKLING_PYTHON=/projects/<your-project>/csl-llm/venv-sdk/bin/python
 ```
 
 Optional: `INKLING_WAFER` (the directory with the program's `plan.json`, default `hw/inkling2_mini`), `INKLING_STATE` (log, key, pid; default `~/.inkling`), `INKLING_PORT`.
-`INKLING_POSITIONS` is what a conversation may use of the 1,024 positions; 1,000 is the value the service was run with.
+`INKLING_POSITIONS` is the longest conversation the service accepts; the program's pools hold 217,088 positions.
 
 ## 2. Start, chat, stop
 
@@ -77,9 +75,9 @@ models/inkling2_mini/serve/bin/inkling chat       # the terminal client (framewo
 models/inkling2_mini/serve/bin/inkling stop       # releases the CS-3 and waits until the job has ended
 ```
 
-After the queue, loading takes about 24 minutes: the program (about 20 minutes: 17,583 PE images), then the regions' weights (about 3.5 minutes) and the vocabulary. The
-server releases the CS-3 after 30 minutes without use (`--idle-release SECONDS`), at `--max-hold SECONDS` if you set it, on `stop` and on an error. `--record FILE` appends
-the token ids of every request to a file that `tests/gate.py` can judge.
+After the queue, loading takes about 25 to 40 minutes: the program (19,413 different PE images), then the regions' weights and the vocabulary (4 minutes, up to 19 when
+the user node is busy). The server releases the CS-3 after 30 minutes without use (`--idle-release SECONDS`), at `--max-hold SECONDS` if you set it, on `stop` and on an error.
+`--record FILE` appends the token ids of every request to a file that `tests/gate.py` can judge.
 
 To try the clients and the API without a CS-3: `models/inkling2_mini/serve/bin/inkling start --stub $PWD/models/inkling2_mini/tests/texts` (it replays the five recorded answers).
 
@@ -114,19 +112,28 @@ starts at position 0 without a reload. Requests run one after the other.
 
 ## 5. Reproduce the measured run
 
-The run `model-hw-002` (its records are in [`evidence/`](../evidence/README.md)), with your own artifact, on the user node:
+The run `walk-release-r1` (its records are in [`evidence/`](../evidence/README.md)), with your own artifact, on the user node:
 
 ```sh
-$P/venv-sdk/bin/python models/inkling2_mini/tests/run_model.py --dir hw/inkling2_mini --packed $P/inkling-packed --model $P/inkling-2-mini \
-    --texts models/inkling2_mini/tests/texts --new 400 --guesses 0,7 --out tokens.json --mode hw --artifact $P/CSL-LLM-SDK/artifacts/inkling2_mini/cs_<hash>.tar.gz
-cmp tokens.json models/inkling2_mini/evidence/model-hw-002/tokens.json && echo "the same tokens"
+M=models/inkling2_mini
+$P/venv-sdk/bin/python $M/tests/run_model.py --dir hw/inkling2_mini --packed $P/inkling-packed --model $P/inkling-2-mini \
+    --texts $M/tests/texts,$M/tests/long --recorded --new 1500 --guesses 0,7 --wave 8 --talks $M/evidence/service/requests.jsonl --far 1500 \
+    --out tokens.json --mode hw --artifact $P/CSL-LLM-SDK/artifacts/inkling2_mini/cs_<hash>.tar.gz
 ```
 
-About 25 minutes after the queue (load, then a few seconds for the ten answers). The speeds are in `tokens.speeds.json`. To run it as a job from your own machine instead,
-with a watchdog and an artifact cache, see `framework/tools/alcf_job.py` (`submit --layout hw/inkling2_mini/layout.csl --channels 16 --compile-mem 64`).
+It ends with OK if every token and logit is the recorded one, if the answers with guesses are the plain ones, and if every request that goes back in a conversation gives what it gives as a new one. After the load it takes about
+7 minutes. The speeds are in `tokens.speeds.json`. To run it as a job from your own machine instead, with a watchdog and an artifact cache, see `framework/tools/alcf_job.py` (`submit --layout hw/inkling2_mini/layout.csl --channels 16 --compile-mem 64`).
 
-The gate needs torch and the weights on any machine (`--chunk` limits the positions read at once):
+The service's acceptance, while the service runs and nobody else uses it:
 
 ```sh
-python models/inkling2_mini/tests/gate.py $P/inkling-2-mini tokens.json --out gate.json            # minutes on a CPU: the service's 482 tokens took 76 s on 6 cores
+python3 $M/tests/accept_service.py --port $($M/serve/bin/inkling port) --key-file ~/.inkling/key --out accept      # 10 seconds
 ```
+
+The gate needs torch and the weights on any machine:
+
+```sh
+python $M/tests/gate.py $P/inkling-2-mini tokens.json --dev cpu --out gate.json            # --dev cuda or mps on a GPU; --only NAME,.. for some texts
+```
+
+On 24 CPU cores a text of 32,000 tokens takes about 20 minutes, one of 200,000 tokens 4.4 hours.

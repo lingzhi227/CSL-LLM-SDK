@@ -1,0 +1,31 @@
+ok    streaming: the thinking, then the answer: 221 pieces, {'prompt_tokens': 39, 'completion_tokens': 228, 'total_tokens': 267, 'prompt_tokens_details': {'cached_tokens': 0}}
+ok    the conversation starts at position 0
+ok    second turn, earlier thinking sent back: everything before is on the chip: 266 of 280, used before 266
+ok    max_tokens
+ok    turn after a reply cut in its thinking, earlier thinking sent back: everything before is on the chip: 288 of 307, used before 288
+ok    turn after a whole reply, earlier thinking sent back: everything before is on the chip: 419 of 425, used before 419
+ok    the record shows the same ids in both turns
+ok    the same request again goes back to the checkpoint
+ok    ... and gives the same answer: 'You’re welcome!'
+ok    a turn without the last thinking goes back to the checkpoint before the reply: 424, the prompt before had 425
+ok    the next one without the last thinking goes back to the checkpoint before the reply: 440, the prompt before had 441
+ok    another conversation starts at position 0
+ok    the turn ends when the client leaves: 0.02 s and 29 tokens after the connection closed
+ok    after that the prompt is still on the chip: 36
+ok    two requests at once are both answered
+ok    plain completion: {'role': 'assistant', 'content': '17 + 25 = 42', 'reasoning': 'The user asks a simple arithmetic que
+ok    without a reasoning_effort it is the template's default
+ok    reasoning_effort 'minimal'
+ok    reasoning_effort 0
+ok    reasoning_effort 0.35
+ok    special tokens in a message are plain text
+ok    tools, a call and its result reach the prompt
+ok    refused: an image: 400 cannot render the messages: this service takes text only, not 'image_url'
+ok    refused: no messages: 400 messages must be a non-empty list of objects
+ok    refused: an unknown role: 400 cannot render the messages: unknown role 'narrator'
+ok    refused: a message without a role: 400 cannot render the messages: 'role' is missing
+ok    refused: an unknown effort: 400 cannot render the messages: unknown reasoning_effort 'much': one of none, minimal, low, medium, high, xhigh, max, or a number from 0 to 0.99
+ok    refused: a prompt that is too long: 400 the prompt has 217026 tokens, the wafer holds 217000
+ok    wrong key
+ok    reset
+30 checks, 0 wrong

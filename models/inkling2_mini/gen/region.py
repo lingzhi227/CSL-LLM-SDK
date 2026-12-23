@@ -55,6 +55,7 @@ class RegionPlan:
     kf: float = 1.0                   # scale of the gates' numbers (csl/stream.csl KF)
     ring: tuple = ()                  # lines of the ring, slots per page, window; empty: stubs
     full: tuple = ()                  # per attention block: whether it attends to everything
+    old: tuple = ()                   # old pool of the full-attention block: lines, slots per page and pass, slots of a chunk, bits (gen/pool.py); empty: none
 
     def __post_init__(self):
         assert self.W % 4 == 0 and self.H % 2 == 0 and self.W >= 2 * NG and set(self.blocks) <= set("am") and len(self.blocks) <= 16
@@ -91,8 +92,8 @@ class RegionPlan:
             self.TH = RH + 1
         self.pool = None
         if self.ring and self.LA:
-            self.pool = Pool(self.cell_x, RH, reg, self.links, self.full or (False,) * self.LA, PASSES if self.gates else 1, *self.ring, looped=self.looped)
-            self.TH = RH + 1 + self.ring[0]
+            self.pool = Pool(self.cell_x, RH, reg, self.links, self.full or (False,) * self.LA, PASSES if self.gates else 1, *self.ring, looped=self.looped, old=self.old, model=self.model)
+            self.TH = RH + 1 + self.ring[0] + self.pool.L
         self.check = check_routes(list(self.lines.values()))
         self._check_mid()
         self.res = self._resources()
@@ -161,7 +162,7 @@ class RegionPlan:
         return out
 
     def to_json(self) -> dict:
-        return dict(W=self.W, H=self.H, blocks=self.blocks, gates=self.gates, model=self.model, looped=self.looped, experts=self.experts, fmt=self.fmt, kf=self.kf, ring=self.ring, full=self.full, XC=self.XC, YC=self.YC, colors=self.reg.table(),
+        return dict(W=self.W, H=self.H, blocks=self.blocks, gates=self.gates, model=self.model, looped=self.looped, experts=self.experts, fmt=self.fmt, kf=self.kf, ring=self.ring, full=self.full, old=self.old, XC=self.XC, YC=self.YC, colors=self.reg.table(),
                     check=self.check, resources=self.res, segments={k: p.coll.info.get("segment") for k, p in self.lines.items()})
 
     # ---- layout text ----
@@ -266,7 +267,7 @@ class RegionPlan:
 
 
 def plan_from_json(d: dict) -> RegionPlan:
-    return RegionPlan(d["W"], d["H"], d["blocks"], d["gates"], d["model"], d["looped"], d["experts"], d["fmt"], d["kf"], tuple(d["ring"]), tuple(d["full"]))
+    return RegionPlan(d["W"], d["H"], d["blocks"], d["gates"], d["model"], d["looped"], d["experts"], d["fmt"], d["kf"], tuple(d["ring"]), tuple(d["full"]), tuple(d.get("old", ())))
 
 
 def compile_args(w: int, h: int, fabric: str = "", channels: int = 1) -> List[str]:
@@ -280,12 +281,12 @@ def main():
     p.add_argument("--W", type=int, required=True); p.add_argument("--H", type=int, required=True)
     p.add_argument("--blocks", default="m"); p.add_argument("--gates", action="store_true")
     p.add_argument("--ex", type=int, default=128, help="experts held (tests: a smaller power of two)")
-    p.add_argument("--ring", default=""); p.add_argument("--full", default="", help="per attention block 0 or 1"); p.add_argument("--fmt", type=int, default=4); p.add_argument("--kf", type=float, default=1.0)
+    p.add_argument("--ring", default=""); p.add_argument("--full", default="", help="per attention block 0 or 1"); p.add_argument("--old", default="", help="lines:slots:chunk:bits of the old pool"); p.add_argument("--fmt", type=int, default=4); p.add_argument("--kf", type=float, default=1.0)
     p.add_argument("--model", default="SIM", choices=["SIM", "CS3"]); p.add_argument("--looped", action="store_true", help="as in the closed loop (size checks)")
     p.add_argument("--out", required=True, help="build directory, relative to the repository root")
     p.add_argument("--compile", action="store_true"); p.add_argument("--fabric", default=""); p.add_argument("--channels", type=int, default=0, help="0: as many as the simulator bears")
     a = p.parse_args()
-    plan = RegionPlan(a.W, a.H, a.blocks, a.gates, a.model, a.looped, a.ex, a.fmt, a.kf, tuple(int(v) for v in a.ring.split(":")) if a.ring else (), tuple(c == "1" for c in a.full))
+    plan = RegionPlan(a.W, a.H, a.blocks, a.gates, a.model, a.looped, a.ex, a.fmt, a.kf, tuple(int(v) for v in a.ring.split(":")) if a.ring else (), tuple(c == "1" for c in a.full), tuple(int(v) for v in a.old.split(":")) if a.old else ())
     d = ROOT / a.out
     d.mkdir(parents=True, exist_ok=True)
     (d / "layout.csl").write_text(plan.layout(os.path.relpath(ROOT / DIR / "csl", d)))

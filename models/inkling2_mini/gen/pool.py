@@ -63,13 +63,15 @@ class Given(ColorRegistry):
 
 class Pool:
     """cell_x: x of every cell column; y0: the band's line; reg: the region's colors; links: the two colors to the mid PEs (down, up); full: per attention layer, whether it attends to everything (its taps then depend on the
-    position); passes: of a looped region; old: (lines, slots per page and pass, slots of a chunk) of the old pool; model: of the cost of its tree. Columns that are left over (tests) get stubs."""
+    position); passes: of a looped region; old: (lines, slots per page and pass, slots of a chunk, bits of a key's or value's number: 16 or 8) of the old pool; model: of the cost of its tree. Columns that are left over (tests) get stubs."""
 
     def __init__(self, cell_x, y0: int, reg: ColorRegistry, links, full=(False,), passes=1, R=R_PROD, S=S_PROD, win=WIN, looped=False, old=(), model="SIM"):
         self.y0, self.reg, self.links, self.full, self.passes, self.R, self.S, self.win, self.looped = y0, reg, tuple(links), tuple(bool(f) for f in full), passes, R, S, win, looped
         self.P, self.LA = 4 * R, len(self.full)
-        self.L, self.SP, self.CM = old or (0, 0, 0)
-        assert not self.L or (sum(self.full) == 1 and self.full[-1] and self.SP % self.CM == 0), "the old pool belongs to one layer, the region's last"
+        self.old = tuple(old)
+        self.L, self.SP, self.CM, self.bits = self.old or (0, 0, 0, 0)
+        assert not self.L or (sum(self.full) == 1 and self.full[-1]), "the old pool belongs to one layer, the region's last"
+        assert self.SP % 16 == 0 and self.bits in (0, 8, 16) and (self.bits != 8 or self.CM % 16 == 0), "codes of values lie in groups of 16 slots"
         assert win < self.P * S, "the ring has to be longer than the window"
         self.KVH = len(cell_x) // GROUP
         self.gx = [cell_x[GROUP * g] for g in range(self.KVH)]
@@ -194,7 +196,7 @@ class Pool:
 
     def _old_header(self):
         if not self.L: return []
-        arr = lambda f, ty: f"const OLD_{f} = [{self.L}]{ty}{{ " + ", ".join(csl_value(p[f]) for p in self.tree_cfg) + " };"
+        arr = lambda f, ty: f"const OLD{self.L}_{f} = [{self.L}]{ty}{{ " + ", ".join(csl_value(p[f]) for p in self.tree_cfg) + " };"
         return [arr(f, "bool") for f in ("acc", "fwd")] + [arr(f, "u16") for f in ("c_acc", "c_fwd", "c_out")]
 
     def body(self, csl_dir: str, at=HERE) -> List[str]: return self.tiles(csl_dir, at) + self.routes(at)
@@ -231,8 +233,8 @@ class Pool:
         o.append("    }")
         if self.L:
             o.append(f"    for (@range(u16, {self.L})) |r| {{")
-            tree = lambda n: f".tree = .{{ .is_reduce = true, .n = {n}, .acc = OLD_acc[r], .c_acc = OLD_c_acc[r], .fwd = OLD_fwd[r], .c_fwd = OLD_c_fwd[r], .out = true, .c_out = OLD_c_out[r] }}"
-            com, y = f".LOOP = {loop}, .SP = {self.SP}, .PASSES = {self.passes}, .CM = {self.CM}", f"{self.yo} + r"
+            tree = lambda n: f".tree = .{{ .is_reduce = true, .n = {n}, .acc = OLD{self.L}_acc[r], .c_acc = OLD{self.L}_c_acc[r], .fwd = OLD{self.L}_fwd[r], .c_fwd = OLD{self.L}_c_fwd[r], .out = true, .c_out = OLD{self.L}_c_out[r] }}"
+            com, y = f".LOOP = {loop}, .SP = {self.SP}, .PASSES = {self.passes}, .CM = {self.CM}, .INT8 = {csl_value(self.bits == 8)}", f"{self.yo} + r"
             for u in range(GROUP):
                 s, c = role(u)
                 if s is not None: o.append("      " + tile(x(u), y, "ocache", f"{com}, .c = .{{ .q = {self.co}, .si = {self.cso[2 * c + ((s + 1) & 1)]}, .so = {self.cso[2 * c + (s & 1)]}, .w = {self.cpo[c]}, .first = {csl_value(s in (0, 7))} }}, {tree(48)}, .res = pool_ocache_res, .tree_res = pool_ocache_tree_res"))
@@ -259,7 +261,7 @@ class Pool:
         for a, b in runs(self.spare): o.append(f"  for (@range(u16, {a}, {b}, 1)) |x| {{ {put('x', self.y0, self.links[0], Route('NORTH', ('RAMP',)))} {put('x', self.y0, self.links[1], Route('RAMP', ('NORTH',)))} }}")
         return o
 
-    def to_json(self): return dict(full=self.full, passes=self.passes, R=self.R, S=self.S, win=self.win, looped=self.looped, old=(self.L, self.SP, self.CM) if self.L else (), check=self.check, colors=self.reg.table(), resources=self.res)
+    def to_json(self): return dict(full=self.full, passes=self.passes, R=self.R, S=self.S, win=self.win, looped=self.looped, old=self.old, check=self.check, colors=self.reg.table(), resources=self.res)
 
 
 # ---- one KV head with a feeder line ----
@@ -296,7 +298,7 @@ def main():
     a.add_argument("--R", type=int, default=R_PROD); a.add_argument("--S", type=int, default=S_PROD); a.add_argument("--win", type=int, default=WIN)
     a.add_argument("--full", default="0", help="per attention layer 0 or 1, e.g. 01"); a.add_argument("--passes", type=int, default=1)
     a.add_argument("--steps", type=int, default=96, help="steps per launch"); a.add_argument("--gap", type=int, default=0)
-    a.add_argument("--old", default="", help="old pool: lines:slots per page and pass:slots of a chunk"); a.add_argument("--looped", action="store_true", help="as in the closed loop (for sizes)")
+    a.add_argument("--old", default="", help="old pool: lines:slots per page and pass:slots of a chunk:bits (16 or 8)"); a.add_argument("--looped", action="store_true", help="as in the closed loop (for sizes)")
     a.add_argument("--channels", type=int, default=1); a.add_argument("--out", required=True); a.add_argument("--compile", action="store_true")
     a = a.parse_args()
     j = dict(R=a.R, S=a.S, win=a.win, full=[c == "1" for c in a.full], passes=a.passes, steps=a.steps, gap=a.gap, looped=a.looped, old=[int(v) for v in a.old.split(":")] if a.old else [])

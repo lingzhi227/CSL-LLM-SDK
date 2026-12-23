@@ -68,6 +68,7 @@ var xs = @zeros([8]u32);                             // an expert block's x
 var ids = @zeros([2]u32);
 var acts = @zeros([16]u32);                          // from the column: activations, o, or z
 var acc_a: [64]f32 align(16) = @zeros([64]f32);
+var acc_h: [64]f16 align(16) = @zeros([64]f16);       // the experts' sums, before their scales
 var rs: [24]f32 align(8) = @zeros([if (RT) 24 else 1]f32);
 var zs: [12]f32 align(8) = @zeros([if (GATES) 12 else 1]f32);
 const FG: u16 = if (GATES) 96 else X;
@@ -194,9 +195,9 @@ fn attention() void {
 var summed: bool = false;                            // the experts' sums are made: what comes next are the B tiles
 task more() void {
   if (!summed) {
-    clear(&acc_a, 64);
-    pr.run(&acc_a, 64, &ex.tile, fp(&xs, 0), X);
-    ex.scale_a(&acc_a);
+    @fmovh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> acc_h[i] }), 0.0);
+    pr.run16(&acc_h, 64, &ex.tile, fp(&xs, 0), X);
+    ex.scale_a(&acc_h, &acc_a);
     stamp(3);
     summed = true;
     column(&acc_a, 64);

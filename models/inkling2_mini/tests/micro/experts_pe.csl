@@ -9,6 +9,7 @@ var w: [EX * (NA + NB)]u16 align(4) = @zeros([EX * (NA + NB)]u16);
 var ids = @zeros([2]u32);
 const k = @import_module(if (FMT == 4) "../../csl/nvfp4.csl" else "../../csl/mxfp8.csl", .{ .EX = EX, .ids = &ids, .w = &w });
 const pr = @import_module("../../csl/lib/products.csl");
+var acc_h: [64]f16 align(16) = @zeros([64]f16);
 var xs = @zeros([16]f16); var ps = @zeros([32]f16);
 var acc: [64]f32 align(16) = @zeros([64]f32); var out: [16]f32 align(8) = @zeros([16]f32);
 var tm = @zeros([8]u32);
@@ -17,16 +18,16 @@ var t_words = @zeros([2]u32);
 noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
 fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
 fn f_run() void {
-  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> acc[i] }), 0.0);
+  @fmovh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> acc_h[i] }), 0.0);
   @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> out[i] }), 0.0);
   tm[0] = now();
   k.expand_a(0, 0);
   tm[6] = now();
   k.expand_a(0, 1);
   tm[1] = now();
-  pr.run(&acc, 64, &k.tile, &xs, 16);
+  pr.run16(&acc_h, 64, &k.tile, &xs, 16);
   tm[2] = now();
-  k.scale_a(&acc);
+  k.scale_a(&acc_h, &acc);
   tm[3] = now();
   k.expand_b(EX * NA);
   tm[4] = now();

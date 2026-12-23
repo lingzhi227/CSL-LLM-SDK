@@ -1,25 +1,29 @@
 // csl/oscan.csl on one PE
-param memcpy_params; param SO: u16; param CM: u16;
+param memcpy_params; param SP: u16; param PASSES: u16; param CM: u16; param INT8: bool;
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const tsc = @import_module("<time>");
-const k = @import_module("../../csl/oscan.csl", .{ .SO = SO, .CM = CM });
-var ctl = @zeros([4]u32);                            // slot of the packet's k and v, query head, first slot of the chunk, its slots
-var tm = @zeros([4]u32);
-var T: [CM]f32 align(8) = @zeros([CM]f32);
-var wts = @zeros([1 + CM / 2]u32);
-var kv_ptr: [*]u16 = &k.kv; var pkt_ptr: [*]f16 = &k.pkt; var wts_ptr: [*]u32 = &wts; var T_ptr: [*]f32 = &T; var acc_ptr: [*]f32 = &k.acc; var ctl_ptr: [*]u32 = &ctl; var tm_ptr: [*]u32 = &tm;
+const fm = @import_module("../../csl/lib/fmath.csl");
+const k = @import_module("../../csl/oscan.csl", .{ .SP = SP, .PASSES = PASSES, .CM = CM, .INT8 = INT8, .fm = fm });
+var ctl = @zeros([4]u32);                            // first slot of the pass, slot of the packet's k and v, first slot of the chunk, its visible slots
+var tm = @zeros([5]u32);
+var T: [3 * CM]f16 align(4) = @zeros([3 * CM]f16);
+var wts = @zeros([3 * (1 + CM / 2)]u32);
+var kv_ptr: [*]u16 = &k.kv; var pkt_ptr: [*]f16 = &k.ex; var wts_ptr: [*]u32 = &wts; var T_ptr: [*]f16 = &T; var acc_ptr: [*]f32 = &k.acc; var ctl_ptr: [*]u32 = &ctl; var tm_ptr: [*]u32 = &tm;
 var t_words = @zeros([2]u32);
 noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
 fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
 fn f_run() void {
-  const h = @as(u16, ctl[1]); const j0 = @as(u16, ctl[2]); const m = @as(u16, ctl[3]);
+  const base = @as(u16, ctl[0]); const j0 = @as(u16, ctl[2]); const m = @as(u16, ctl[3]);
   tm[0] = now();
-  k.store(@as(u16, ctl[0]));
+  k.take();
   tm[1] = now();
-  k.scores(h, j0, m, &T);
+  k.store(base, @as(u16, ctl[1]));
   tm[2] = now();
-  k.values(h, j0, m, &wts);
+  @fmovs(@get_dsd(mem1d_dsd, .{ .base_address = &k.acc, .extent = 48 }), 0.0);
+  k.scores(base + j0, k.step(j0), m, &T);
   tm[3] = now();
+  k.values(base + j0, m, &wts);
+  tm[4] = now();
   sys_mod.unblock_cmd_stream();
 }
 comptime {

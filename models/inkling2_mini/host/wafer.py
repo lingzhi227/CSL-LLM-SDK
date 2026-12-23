@@ -56,6 +56,15 @@ class WaferOnDevice:
         self.tags = got[:, :, 0]
         return got[p.p0.cell_y, :, 1:].copy().view(F32).reshape(p.H, n, 6, 16).transpose(1, 2, 0, 3).reshape(n, 6, -1)
 
+    def visit_times(self):
+        """per region: cycles of the blocks of its last visit (stream PEs, median; the first one from the arrival of h on)"""
+        o = []
+        for rg in self.regions:
+            st = rg.get_stream("stats", 8 + rg.plan.NB, U32).astype(np.int64)
+            t = np.median(np.concatenate([st[:, :1], st[:, 8:]], 1) - st[:, :1], 0)
+            o.append([int(v) for v in np.diff(t)])
+        return o
+
     def state(self, have):
         """after a stall: which visit every stream line is in, and how far"""
         log(f"sink has {sorted(set(have.reshape(-1).tolist()))}")

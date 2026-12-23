@@ -2,9 +2,8 @@
 
 Real weights, real text, on the CPU. **Golden** (`ref/model.py`, f32 everywhere) is the yardstick; every other chain sees the same tokens (teacher forcing).
 
-The study also looks ahead: the rows on the *old pool* (8-bit keys and values for positions beyond 1,024) are for longer contexts, which are not in this release, and the
-long texts go beyond its 1,024 positions. "The wafer" in the section on far positions is the first run of the whole model's layers on the CS-3 (`wafer-hw-001`, the host gave
-the embeddings), a program before the one of this release.
+The rows on the *old pool* are about the full-attention layers' keys and values behind the newest 1,024 positions; the wafer keeps them as 8-bit codes. "The wafer" in the section on far positions is the first run of the whole model's layers on the CS-3 (`wafer-hw-001`, the host gave
+the embeddings), an earlier program.
 
 | file | |
 |---|---|
@@ -102,8 +101,8 @@ Not in the engine chain: the order of the additions, and that the band rounds o 
 
 ## Ranges
 
-Golden chain over the five transcripts, the 8,192-token text and the first 8,192 positions of the 32,768-token text: nothing here says anything about positions beyond 8,192, where tau leaves 1
-(this release holds 1,024). `summary.py --out ranges.json RANGES_*.json` prints these tables from the files `ranges.py` writes.
+Golden chain over the five transcripts, the 8,192-token text and the first 8,192 positions of the 32,768-token text: nothing here says anything about positions beyond 8,192, where tau leaves 1.
+`summary.py --out ranges.json RANGES_*.json` prints these tables from the files `ranges.py` writes.
 
 | value | range | in application | |
 |---|---:|---:|---|

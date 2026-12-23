@@ -7,7 +7,8 @@
 -212, 562 becomes 50, in the simulator as well. A test with a small page does not show it, because S often comes from the size of the page.
 
 So every program of the layout is taken with every set of its parameter values, and every `.stride` in it and in the modules it imports is computed, with the parameters that
-they get from it. What depends on a run-time value is reported, too: give the function an i8 argument instead, which cannot hold more. `tensor_access` needs no check (cslc
+they get from it. What depends on a run-time value is reported, too: give the function an i8 argument instead, which cannot hold more. One form is understood: a function
+`fn f(..) u16 { return if (X < Y) X else Y; }` with a constant Y is at most Y, and Y is what is checked. `tensor_access` needs no check (cslc
 refuses more than 127), nor does mem4d_dsd (right up to 511, measured in the simulator). Exit status 1 if a stride does not fit or could not be computed.
 """
 import re
@@ -23,13 +24,15 @@ LEAST, MOST = -256, 255
 DEFINITION = re.compile(rf"(?:export\s+)?(?:param|const)\s+({IDENT})\s*(?::[^=;]*)?=(.*);$", re.S)
 IMPORT = re.compile(r"@import_module\((.*)\)$", re.S)
 BLOCK = re.compile(r"(?:(?:export|inline|noinline)\s+)*(?:fn|task|comptime)\b")
+SMALLER = re.compile(rf"(?:inline\s+)?fn\s+({IDENT})\s*\(([^)]*)\)\s*u\d+\s*\{{\s*return\s+if\s*\(([^<>=]+)<([^<>=]+)\)(.+?)\belse\b(.+?);\s*\}}$", re.S)      # the smaller of two numbers, >= 0
 
 
 class File:
-    """A .csl file. consts: names at file level -> their text; strides: [(line, text, constants of the block before it, names of the block's arguments, those of 8 bits)]."""
+    """A .csl file. consts: names at file level -> their text; strides: [(line, text, constants of the block before it, names of the block's arguments, those of 8 bits)];
+    smaller: function that returns the smaller of two numbers -> (its arguments, the second number)."""
 
     def __init__(self, path, text):
-        self.path, self.consts, self.strides, self.inner_imports = path, {}, [], False
+        self.path, self.consts, self.strides, self.smaller, self.inner_imports = path, {}, [], {}, False
         text, i = strip_comments(text), 0
         while True:
             i += len(re.match(r"[\s;]*", text[i:])[0])
@@ -40,6 +43,9 @@ class File:
                 head = text.index("{", i)
                 end = match(text, head, "{", "}")
                 self.inner_imports |= '.csl"' in text[head:end]
+                m = SMALLER.match(text[i:end])
+                if m and m[3].split() == m[5].split() and m[4].split() == m[6].split():
+                    self.smaller[m[1]] = (re.findall(rf"({IDENT})\s*:", m[2]), m[4].strip())
             else:
                 end = statement_end(text, i)
                 m = DEFINITION.match(text[i:end])
@@ -132,6 +138,15 @@ def value(text, scope):
     return eval(to_py(t), {"__builtins__": {}}, scope)                     # pylint: disable=eval-used
 
 
+def at_most(text, scope):
+    """The largest value of a call of a function that returns the smaller of a run-time value and a constant. An exception if the text is not one."""
+    call = re.match(rf"({IDENT})\s*\(", text)
+    if match(text, call.end() - 1, "(", ")") != len(text):
+        raise ValueError("more than one call")
+    arguments, limit = scope.file.smaller[call[1]]
+    return int(value(limit, Scope({}, scope._base, outer=scope, unknown=arguments)))
+
+
 def look(scope, found, problems, program):
     """All strides of a file and of what it imports: found[(file, line, text)] = values, problems[(file, line, what)] = programs."""
     f = scope.file
@@ -140,7 +155,12 @@ def look(scope, found, problems, program):
         if re.fullmatch(r"[iu]8", arguments.get(bare, "").strip()):
             continue
         try:
-            v = int(value(text, Scope(before, scope._base, outer=scope, unknown=arguments.keys() - before.keys())))
+            try:
+                v = int(value(text, Scope(before, scope._base, outer=scope, unknown=arguments.keys() - before.keys())))
+            except Exception:                                              # pylint: disable=broad-except
+                v = at_most(bare, scope)
+                if re.match(r"@as\(\s*i8\b", text) and v > 127:
+                    raise                                                  # (the cast of a run-time value would cut it off)
             found.setdefault((f.path, line, text), set()).add(v)
             if not LEAST <= v <= MOST:
                 problems.setdefault((f.path, line, f".stride = {text} is {v}: it does not fit and becomes {(v + 256) % 512 - 256}"), set()).add(program)

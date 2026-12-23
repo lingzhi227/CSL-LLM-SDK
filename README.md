@@ -13,7 +13,7 @@ A second part, [disaggregated decoding](#disaggregated-decoding), measures what 
 | [Gemma 4 26B-A4B](models/gemma4/README.md) | mixture of experts (128, 8 per token) and a dense MLP, window and full attention, with Google's drafter on the same wafer | Google's 4-bit QAT checkpoint and its drafter, exact as 4-bit codes and steps, 15 + 0.3 GB | 131,508 | 2,906–6,253 (1,390 plain) | 2,116 (828 plain) | not offered | verified, 1 failed token |
 | [DeepSeek-V2-Lite-Chat](models/deepseek_v2_lite/README.md) | mixture of experts (64 + 2, 6 per token), multi-head latent attention | experts int8 with a scale per channel, the rest f16, from the BF16 checkpoint | 163,840 | 1,897–2,435 (1,768–1,800 plain) | 811 (728 plain) | not offered | verified, open point |
 | [Muse Glimmer 30B](models/muse/README.md) | dense, window and full attention, with Meta's DFlash drafter on the same wafer | Meta's 4-bit GGUF (Q4_K, Q5_K, Q6_K), unchanged, 19.7 + 1.6 GB | 131,072 | 1,412–2,406, mean 1,909 (872 plain) | 1,517 (543 plain) | not offered | verified |
-| [Inkling 2 Mini](models/inkling2_mini/README.md) | mixture of experts (128, 8 per token), layers 6 to 17 run three times | NVFP4 and MXFP8 experts, BF16 exact as f16, unchanged, 19.6 GB | 1,024 | 864–997 (751 plain) | – | not offered | verified at 1,024 positions, open point |
+| [Inkling 2 Mini](models/inkling2_mini/README.md) | mixture of experts (128, 8 per token), layers 6 to 17 run three times | NVFP4 and MXFP8 experts, BF16 exact as f16, unchanged, 19.6 GB | 217,000 | 849–1,031 (770 plain) | 942 (650 plain) | not offered | verified, 9 failed tokens |
 | [Qwen4-35B-A3B](models/qwen4/README.md) | mixture of experts (256 + 1, 8 per token), Gated DeltaNet and sparse attention, a hashed n-gram embedding, drafting layer (MTP) | from the BF16 checkpoint: experts and embedding 4-bit, n-gram table 2-bit, head 8-bit, the rest f16, 26.1 GiB; FP8 KV cache | 109,392 | 1,231–2,005 with MTP (718 plain) | 1,538 after 109,000 tokens, its limit (649 plain) | not offered | runs, gate in its own formats; open points |
 
 Tokens per second, greedy decoding, one conversation, measured on CS-3 systems of the Argonne Leadership Computing Facility (ALCF); each model's README names the run.
@@ -28,7 +28,8 @@ the checkpoint's weights). At every step the wafer's token must be the reference
   prompt exchanges two room names, and so does the reference.
 * **DeepSeek-V2-Lite:** 20 of 5,721 tokens fail the gate. The cause is the 8-bit weights, not the engine: against the reference with the same 8-bit weights, none of 2,996 fails.
   Whether to accept them or to build weights with a scale per cell is open.
-* **Inkling 2 Mini:** one failed token in 482 of its chat service, found when this release judged that conversation (none in 1,865 tokens of its runs).
+* **Inkling 2 Mini:** 9 of 14,092 tokens fail the gate, in texts of up to 200,000 tokens: eight are 0.52 to 0.78 logits below the reference's choice, one is 6.2 below, at a place where the
+  reference itself changes its choice when a few tokens are put in front of the text.
 * **Qwen4-35B-A3B** is not verified in this sense: its weights are rounded (experts 4-bit, the n-gram table 2-bit; KL 0.135 against the exact model, Qwen's FP8
   release 0.031), and its gate's reference is the model in the wafer's formats. Against it 3 of 3,280 judged tokens fail (0.73 to 1.66 logits), all
   in two chats, by the engine's own arithmetic. Its chat service passed its acceptance on the CS-3, and every token it recorded passed the gate.
@@ -95,7 +96,7 @@ compares it with the one that was measured. Every model has such a script (`prog
 
 ## What's next
 
-Long contexts and a drafter for Inkling, sampling, several users at once, KV cache offload, several wafers over RDMA, larger models, and the
+A drafter for Inkling, sampling, several users at once, KV cache offload, several wafers over RDMA, larger models, and the
 parts that the engines now share moving into the framework: [roadmap](docs/roadmap.md).
 
 ## License

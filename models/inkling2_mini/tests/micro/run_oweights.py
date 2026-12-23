@@ -1,6 +1,6 @@
 """csl/oweights.csl on one PE against its twin (ref/pool_engine.py chunk_weights); cycles.
 
-    python3 framework/tools/sim.py micro oweights --node NODE --model models/inkling2_mini [--params CM:32 -- --CM 32]
+    python3 framework/tools/sim.py micro oweights --node NODE --model models/inkling2_mini [--params INT8:0 -- --INT8 0]
 """
 import argparse
 import sys
@@ -13,9 +13,9 @@ from models.inkling2_mini.host.arith import F16, F32, U32, differ               
 from models.inkling2_mini.host.device import Device                                    # noqa: E402
 from models.inkling2_mini.ref.pool_engine import chunk_weights        # noqa: E402
 
-p = argparse.ArgumentParser(); p.add_argument("--dir", default="."); p.add_argument("--CM", type=int, default=64); p.add_argument("--trace", action="store_true")
+p = argparse.ArgumentParser(); p.add_argument("--dir", default="."); p.add_argument("--CM", type=int, default=64); p.add_argument("--INT8", type=int, default=1); p.add_argument("--trace", action="store_true")
 a = p.parse_args()
-CM, SO, bad = a.CM, 576, 0
+CM, SO, bad = a.CM, 1024, 0
 dev = Device(Path(a.dir) / "out", "sim", 1, a.trace)
 rng = np.random.default_rng(3)
 try:
@@ -36,7 +36,7 @@ try:
         dev.launch("f_run")
         pk, ld, tm = dev.get("p", 0, 0, 1, 1, 1 + CM // 2, U32)[0, 0], dev.get("l", 0, 0, 1, 1, 3)[0, 0], dev.get("tm", 0, 0, 1, 1, 4, U32)[0, 0].astype(int)
         yy = ((arms[0, :m] + arms[1, :m]) * fk[s]) * fq
-        g, w, e = chunk_weights(yy, fv[s], CM)
+        g, w, e = chunk_weights(yy, fv[s], CM, int8=a.INT8 == 1)
         l[h] = l[h] + e
         d = differ(pk[:1].view(F32), [g]), differ(pk[1:].view(F16)[:m], w), differ(ld, l)
         bad += sum(d)

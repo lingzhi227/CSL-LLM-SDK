@@ -1,10 +1,10 @@
 // csl/oweights.csl on one PE
-param memcpy_params; param CM: u16;
+param memcpy_params; param CM: u16; param INT8: bool;
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const tsc = @import_module("<time>");
-const SO: u16 = 576;
+const SO: u16 = 1024;
 var fkv: [2 + 2 * SO]f32 align(16) = @zeros([2 + 2 * SO]f32);
-const k = @import_module("../../csl/oweights.csl", .{ .CM = CM, .SO = SO, .fkv = &fkv });
+const k = @import_module("../../csl/oweights.csl", .{ .CM = CM, .SO = SO, .INT8 = INT8, .fkv = &fkv });
 var arms = @zeros([2 * CM]f32);
 var ctl = @zeros([4]u32);                            // query head, first slot, slots, fq (f32)
 var packet = @zeros([1 + CM / 2]u32);

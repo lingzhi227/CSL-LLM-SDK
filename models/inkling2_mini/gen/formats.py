@@ -15,6 +15,14 @@ def products(tile, xs):
     return out
 
 
+def products16(tile, xs):
+    """the same with f16 sums (run16): the product is exact, every addition rounds once, to f16"""
+    tile, xs = np.asarray(tile, np.float64), np.asarray(xs, np.float64)
+    out = np.zeros(np.broadcast_shapes(tile.shape[:-2], xs.shape[:-1]) + tile.shape[-1:], F16)
+    for i in range(tile.shape[-2]): out = (out + tile[..., i, :] * xs[..., i, None]).astype(F16)
+    return out
+
+
 def e4m3_f16(b):
     """an E4M3 byte as f16: the number times 2^-8, exact"""
     b = np.asarray(b, U16)
@@ -65,6 +73,11 @@ class Nvfp4:
     def tile_a(cls, q):
         """[.., e][o][i] slices -> tile [.., i][e][o] f16, scales [.., e][o] f32 (times 2^-8)"""
         return np.moveaxis(cls.f16(q["c"]), -1, -3), e4m3_f16(q["s"]).astype(F32)
+
+    @staticmethod
+    def scaled_a(acc, s):
+        """csl/nvfp4.csl scale_a: in f16"""
+        return (acc * s.astype(F16)).astype(F32)
 
     @classmethod
     def tile_b(cls, q):
@@ -125,6 +138,11 @@ class Mxfp8:
     @classmethod
     def tile_a(cls, q):
         return np.moveaxis(e4m3_f16(q["c"]), -1, -3), np.ldexp(F32(1), cls._n(q["s"]).astype(int))
+
+    @staticmethod
+    def scaled_a(acc, s):
+        """csl/mxfp8.csl scale_a: in the f32's exponent"""
+        return acc.astype(F32) * s
 
     @classmethod
     def tile_b(cls, q): return (np.moveaxis(e4m3_f16(q["c"]), -1, -3) * np.ldexp(F16(1), cls._n(q["s"]).astype(int))[..., None, :, :]).astype(F16)

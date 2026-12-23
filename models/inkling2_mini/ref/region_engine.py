@@ -195,7 +195,7 @@ def mix(S, c):
 
 
 def block(plan, st: Stream, root: Root, L, sc, ctl, hist, band):
-    """One block of a visit. hist: {lag: totals} store of the application, {position: [H][16]}; band(sums, factors, tag) -> [W][12] f16 for attention. Returns records."""
+    """One block of a visit. hist: the application's store of totals, {position mod HK: [H][16]}; band(sums, factors, tag) -> [W][12] f16 for attention. Returns records."""
     H, W, D = plan.H, plan.W, plan.D
     ln, oy, ox = plan.lines, plan.cell_y, plan.cell_x
     moe = isinstance(L, Experts)
@@ -207,7 +207,7 @@ def block(plan, st: Stream, root: Root, L, sc, ctl, hist, band):
     S = st.S
     if start: S[4] = S[H_]                                                                      # (the receiver of the bundle puts h of the pass before there)
     v = lambda a: np.asarray(a, F32).reshape(-1, H, X)
-    norm, query = v(L.norm), v(L.query)
+    norm, query = v(L.norm) * F32(pack.XS if moe else 1), v(L.query)
     msg = v(L.message) if L.message is not None else np.zeros((nm, H, X), F32)
     rec = {}
     # ---- the stream PEs' sums ----
@@ -254,7 +254,7 @@ def block(plan, st: Stream, root: Root, L, sc, ctl, hist, band):
         # ---- router ----
         score = np.zeros(128, F32)
         rw = pack.router_words(plan, L, sc).view(F16).reshape(H, -1, 16, 4)
-        kr = F32(1 / sc.router)
+        kr = F32(1 / (sc.router * pack.XS))
         for i, j in enumerate([j for j in range(W) if plan.side(j)]):
             e0 = plan.router_experts(j)
             if gated: score[e0:e0 + 4] = scores_of_x(line_sum(ln["ard"].coll, products(rw[:, i], x[0]), oy), F32(r[0] * kr), L.bias[e0:e0 + 4])
@@ -270,12 +270,12 @@ def block(plan, st: Stream, root: Root, L, sc, ctl, hist, band):
         E = fm.Nvfp4 if L.fmt == 4 else fm.Mxfp8
         n_ex = len(L.f13)
         ix = ids % n_ex
-        f2 = (np.asarray(L.f2, F32) * F32(2.0 ** E.B_EXP * sc.exp_act))[ix]; f13 = (np.asarray(L.f13, F32) * F32(2.0 ** E.A_EXP))[ix]
+        f2 = (np.asarray(L.f2, F32) * F32(2.0 ** E.B_EXP * sc.exp_act))[ix]; f13 = (np.asarray(L.f13, F32) * F32(2.0 ** E.A_EXP / pack.XS))[ix]
         # ---- experts ----
         a, b = E.slices_a(L.w13, W, H), E.slices_b(L.w2, W, H)                                  # [E][H][W]..
         pick = lambda q: {k: np.moveaxis(q[k][ix], 0, 2) for k in q}                              # [H][W][e]..
         ta, sa = E.tile_a(pick(a))                                                               # [H][W][i 16][e][o], [H][W][e][o]
-        acc = products(ta.reshape(H, W, 16, 64), x[0][:, None]) * sa.reshape(H, W, 64)
+        acc = E.scaled_a(fm.products16(ta.reshape(H, W, 16, 64), x[0][:, None]), sa.reshape(H, W, 64))
         sums = line_sum(ln["ard"].coll, acc, oy)                                                # [W][64]
         act = activation(sums.reshape(W, 8, 8), f13 * r[0], (p * f2).astype(F16), pack.act_tables())
         tb = E.tile_b(pick(b))                                                                   # [H][W][c 4][e][o 16]
@@ -293,12 +293,14 @@ def block(plan, st: Stream, root: Root, L, sc, ctl, hist, band):
     # ---- the convolution over the positions, the new sum ----
     c = pack.conv_constants(L.conv, sc.exp_act if moe else sc.o).reshape(4, H, X)
     z0 = np.zeros((H, X), F32)
-    old = lambda g: hist.get(st.pos - g, z0) if st.pos >= g else z0
+    HK = 16                                                                                     # csl/stream.csl older: a ring of HK totals per application, cleared at position 0, read at the positions mod HK, as the device;
+    if st.pos == 0: hist.clear()                                                                # after a jump it holds what the visits before left there, not zeros
+    old = lambda g: hist.get((st.pos - g) % HK, z0)
     y = old(3) * c[0]
     y = y + old(2) * c[1]
     y = y + old(1) * c[2]
     y = y + tot * c[3]
-    hist[st.pos] = tot
+    hist[st.pos % HK] = tot
     st.S[H_] = y if bound else st.S[H_] + y
     rec.update(total=tot)
     return rec

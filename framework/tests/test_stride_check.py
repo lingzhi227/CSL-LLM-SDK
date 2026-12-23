@@ -75,6 +75,13 @@ assert not [p for p in result(slots=255)[1] if "kernel" in p] and "becomes -256"
 # what cannot be computed is said, not passed over: a run-time argument, an argument that hides a constant, a module imported in a block or with an unknown condition
 for kernel in (KERNEL.replace("stride: i8", "stride: i16"), KERNEL.replace("fn put(slot: u16)", "fn put(slot: u16, S_I: i16)")):
     assert any("cannot be computed" in p and "kernel" in p for p in result(kernel=kernel)[1])
+# a run-time value that a constant limits: the constant counts, if the function is really the smaller of the two
+LEAST = KERNEL.replace("stride: i8)", "j: u16)").replace(".stride = stride", ".stride = @as(i8, left(j))") + "fn left(j: u16) u16 { return if (NT - j < MOST) NT - j else MOST; }\n"
+found, problems = result(kernel=LEAST + "const MOST: u16 = 64;\n")
+assert found["kernel.csl:7 @as(i8, left(j))"] == [64] and not [p for p in problems if "kernel" in p], (found, problems)
+for kernel in (LEAST + "const MOST: u16 = 200;\n", LEAST.replace("NT - j else", "NT + j else") + "const MOST: u16 = 64;\n", LEAST.replace("(j: u16) u16", "(j: u16, MOST: u16) u16"), LEAST.replace("(j: u16) u16", "(j: u16) i16") + "const MOST: u16 = 64;\n",
+               LEAST.replace("@as(i8, left(j))", "@as(i8, left(j) + left(j))") + "const MOST: u16 = 64;\n"):
+    assert any("cannot be computed" in p and "kernel" in p for p in result(kernel=kernel)[1])
 assert any("could not be followed" in p for p in result(pe=PE.replace("if (role.far)", "if (role.unheard_of)"))[1])
 assert any("inside a function" in p for p in result(pe=PE + 'comptime { const z = @import_module("lib/sizes.csl", .{ .n = 1 }); }\n')[1])
 print("stride check: all as expected")

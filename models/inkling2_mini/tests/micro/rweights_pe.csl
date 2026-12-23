@@ -18,7 +18,8 @@ fn head(comptime h: u16) void {
   k.make(h);
   if (h == 2) { tm[4] = now(); }
 }
-fn f_run() void {
+fn f_run(cut: i16) void {
+  k.cut = cut == 1;
   tm[0] = now();
   k.factors(&fac, @ptrcast([*]f32, &fac[3]), @ptrcast([*]f32, &fac[3 + S]));
   tm[1] = now();

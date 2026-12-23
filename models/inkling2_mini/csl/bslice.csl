@@ -10,7 +10,7 @@
 //   old      full layers, if the region has an old pool: the head PE also sends [csl/ofill.csl] 2 words and the 40 words of the packet there, on a color of its own
 //   up       per query head: total x sigmoid(gate) / l, 4 f16
 // k(t) = c0 raw(t) + c1 raw(t - 1) + c2 raw(t - 2) + c3 raw(t - 3), the constants contain everything (taps, the input itself, its scale); full layers: + sum over lags of dyn[lag] raw(t - lag). v the same.
-// The raw values of the last HK positions are kept per application, so positions may be taken back by HK - 4. Nothing comes before position 0.
+// The raw values of the last HK positions are kept per application, so positions may be taken back by HK - 4; further back only to a snapshot (docs/pool.md, the way back). Nothing comes before position 0.
 //
 // Waits for a neighbour that has the same to do at the same time are blocking operations on the main thread: the order above is the same on all PEs and needs no buffer, so nothing can lock (docs/pool.md).
 // Passing on the segments and the squares runs on a microthread beside the main thread: the softmax PEs wait for the factors that are made of the squares, and the squares wait for other slices.
@@ -33,6 +33,7 @@ var ctl = @zeros([1]u32);
 var fac: [32]f32 align(16) = @zeros([32]f32);
 var y: [32]f32 align(16) = @zeros([32]f32);          // the sums, true values
 var hist: [APPS * HK * 8]f32 align(16) = @zeros([APPS * HK * 8]f32);
+var kept: [APPS * 3 * 8]f32 align(8) = @zeros([APPS * 3 * 8]f32);           // the snapshot: per application the raw values of the 3 positions before it
 var c0: [10]f32 align(16) = @zeros([10]f32);         // taps of the position itself = c0[2 ..]
 var prep: [8]f32 align(16) = @zeros([8]f32);         // the convolution's part that is older
 var kv: [8]f32 align(16) = @zeros([8]f32);
@@ -91,13 +92,14 @@ fn begin(app: u16, layer: u16) void {
   hs = @ptrcast([*]f32, &hist[app * HK * 8]);
   now_at = 8 * (t & (HK - 1));
   if (pos == 0) { @fmovs(vec(hs, HK * 8), 0.0); }
+  if ((rec[0] & 0x18000000) != 0) { snapshot(app, t, (rec[0] & 0x10000000) != 0); }
   const con = fa(k, 1);
   @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> c0[2 + i] }), vec(con, 8));
   @fmuls(prep_v, vec(fa(hs, 8 * ((t - 3) & (HK - 1))), 8), vec(fa(con, 24), 8));
   @fmuls(tmp_v, vec(fa(hs, 8 * ((t - 2) & (HK - 1))), 8), vec(fa(con, 16), 8)); @fadds(prep_v, prep_v, tmp_v);
   @fmuls(tmp_v, vec(fa(hs, 8 * ((t - 1) & (HK - 1))), 8), vec(fa(con, 8), 8)); @fadds(prep_v, prep_v, tmp_v);
   if (HEAD) {
-    fl.where(@ptrcast([*]u16, &where), pos, app, layer);
+    fl.where(@ptrcast([*]u16, &where), rec[0], app, layer);
     if (OLD) { if (full) {
       const w = @ptrcast([*]u16, &where);
       if ((w[1] & 0x100) != 0) { w[1] |= 0x200; }
@@ -105,6 +107,12 @@ fn begin(app: u16, layer: u16) void {
       @mov32(@get_dsd(fabout_dsd, .{ .extent = 2, .output_queue = @get_output_queue(res.oq_o) }), @get_dsd(mem1d_dsd, .{ .base_address = &ofl.head, .extent = 2 }));
     } }
     @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(res.oq_q) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> where[i] }));
+  }
+}
+noinline fn snapshot(app: u16, t: u16, back: bool) void {
+  for (@range(u16, 3)) |i| {
+    const h = vec(fa(hs, 8 * ((t - 1 - i) & (HK - 1))), 8); const s = vec(@ptrcast([*]f32, &kept[(app * 3 + i) * 8]), 8);
+    if (back) { @fmovs(h, s); } else { @fmovs(s, h); }
   }
 }
 noinline fn receive_rel(at: u16, n: u16, comptime t: local_task_id) void {

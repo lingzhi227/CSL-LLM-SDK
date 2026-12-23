@@ -32,7 +32,7 @@ try:
     dev.put("w", bits(w).view(np.uint32), 0, 0, W, H)
     for n in range(a.rounds):
         ids = np.stack([rng.permutation(EX)[:8] for _ in range(W * H)]).reshape(*P, 8)
-        xs, ps = rng.normal(0, 2, (*P, 16)).astype(F16), rng.normal(0, 2, (*P, 32)).astype(F16)
+        xs, ps = rng.normal(0, 2 * 64, (*P, 16)).astype(F16), rng.normal(0, 2, (*P, 32)).astype(F16)
         if n == 1: xs = (xs * F16(1e-3)).astype(F16)
         for s, v in (("ids", ids.astype(np.uint8)), ("xs", xs), ("ps", ps)): dev.put(s, v.reshape(H, W, -1).view(np.uint32), 0, 0, W, H)
         dev.launch("f_run")
@@ -40,7 +40,7 @@ try:
         for y in range(H):
             for x in range(W):
                 ta, sa = E.tile_a({k: v[y, x][ids[y, x]] for k, v in A.items()})                        # [input][e][o], scales [e][o]
-                e1 = fm.products(ta.reshape(16, 64), xs[y, x]) * sa.reshape(64)
+                e1 = E.scaled_a(fm.products16(ta.reshape(16, 64), xs[y, x]), sa.reshape(64))
                 tb = E.tile_b({k: v[y, x][ids[y, x]] for k, v in B.items()})
                 e2 = fm.products(tb.reshape(32, 16), ps[y, x])
                 d = differ(e1, acc[y, x]), differ(e2, o[y, x])

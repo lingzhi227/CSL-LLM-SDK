@@ -8,7 +8,9 @@ import time
 import numpy as np
 
 from ..gen.vocab import LMAX, PMAX
-from ..host.engine import CLOCK, DONE, END, NEW, NEXT, NONE, START
+from ..host.engine import BACK, CLOCK, DONE, END, NEW, NEXT, NONE, SNAPSHOT, START
+
+SPARE = 12                                                             # positions the text may be cut by without a snapshot (docs/pool.md, the way back)
 
 
 class StubStrip:
@@ -19,11 +21,15 @@ class StubStrip:
         self.records, self.speed, self.turns, self.text, self.out, self.t0, self.halted = records, speed, 0, [], [], 0.0, False
         self.any = [r for r in records if not r.get("only")]
         self.whole = True                                              # the turn gives no output
+        self.kept = None                                               # the text before the snapshot's position
 
-    def start_turn(self, prompt, max_new, position, before=(NONE, NONE), stops=(), wave=6, guesses=0):
+    def start_turn(self, prompt, max_new, position, before=(NONE, NONE), stops=(), wave=6, guesses=0, flags=0):
         assert self.counters()[DONE], "a turn is under way"
         assert 0 < len(prompt) <= PMAX and len(stops) <= 4 and 1 <= wave <= 8 and 0 <= guesses <= 7 and position + len(prompt) + max_new <= self.p.tokens_known
         assert position <= len(self.text) and list(before) == ([NONE, NONE] + self.text[:position])[:-3:-1], "the turn does not continue what the wafer holds"
+        if flags == BACK: assert self.kept == self.text[:position], "the wafer's snapshot is of another text"
+        else: assert position == 0 or len(self.text) - position <= SPARE, "the text is cut further back than the wafer can go without its snapshot"
+        if flags == SNAPSHOT: self.kept = self.text[:position]
         self.text[position:] = prompt
         self.whole, self.halted, self.t0, self.out = max_new == 0, False, time.monotonic(), []
         if self.whole: return

@@ -73,7 +73,7 @@ CHAINS = dict(
     golden=lambda w, tr: Model(w, "golden", tr), official=lambda w, tr: Model(w, "official", tr), servers=lambda w, tr: Servers(w, trace=tr), engine=ENG(),
     score16=ENG(score="f16"), acc16=ENG(acc="f16"), both16=ENG(score="f16", acc="f16"), hist16=ENG(hist="f16"), int8=ENG(old="int8"), e4m3=ENG(old="e4m3"), table=ENG(tanh="table"), both16_table=ENG(score="f16", acc="f16", tanh="table"),
     exact_x=ENG(skip=("embedding", "x", "packet")), exact_kv=ENG(skip=("matrix", "q", "k", "v", "rel", "weights", "o", "sigma")), exact_act=ENG(skip=("act", "p", "table")), exact_gate=ENG(skip=("z", "tanh")),
-    exact_poly=ENG(skip=("poly",)), exact_table=ENG(skip=("table",)), **{f"exact_{k}": ENG(skip=(f"poly_{k}",)) for k in ("mix", "router", "sigma", "att")}, pairs=ENG(group=2), quads=ENG(group=4), both16_int8=ENG(score="f16", acc="f16", old="int8"))
+    exact_poly=ENG(skip=("poly",)), exact_table=ENG(skip=("table",)), **{f"exact_{k}": ENG(skip=(f"poly_{k}",)) for k in ("mix", "router", "sigma", "att")}, pairs=ENG(group=2), quads=ENG(group=4), sixteens=ENG(group=16), both16_int8=ENG(score="f16", acc="f16", old="int8"))
 
 
 def text(f):

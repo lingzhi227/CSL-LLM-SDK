@@ -4,7 +4,7 @@
 //   bias(h)    B[j] = sum over i = 0, 1 of P[i][t - u_j] rel[h][i];  hide(h): slots that must not be seen get -1000
 //   values(h)  acc[i] = (sum over j of V[j][i] w[h][j]) g[h]                                  one f32 rounding per add, inputs in order
 // w (f16 bits): the tables, then the keys and values.
-//   keys and values, per application: K[dim][slot], then V[slot][dim]
+//   keys and values, per application: K[dim][slot], then V[slot][dim];  kept: a second copy of them, the snapshot (docs/pool.md, the way back)
 //   tables: the slice's two rows of a layer's relative-position table, per layer [distance of the page's newest position, 0 .. P - 1][row][2 S - 1]:
 // entry n of a run is the bias at the distance d0 + P ((S - 1 - n) mod S). Slot j of the page holds the position that is (newest slot - j) mod S turns of the ring old, so the S values for the slots 0 .. S - 1
 // lie side by side from n = S - 1 - newest on: that is why a run is almost twice as long as S.
@@ -34,6 +34,12 @@ const fixed = .{ .save_address = false }; const walk = .{ .save_address = true }
 fn clear() void {                                    // before a step's packet comes
   @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{6 * S} -> tb[i] }), 0.0);
   @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3 * D} -> acc[i] }), 0.0);
+}
+var kept: [APPS * KW]u32 align(16) = @zeros([APPS * KW]u32);
+noinline fn snapshot(app: u16, back: bool) void {    // of all slots
+  const x = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, keys(app)), .extent = KW });
+  const s = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &kept[app * KW]), .extent = KW });
+  if (back) { @mov32(x, s); } else { @mov32(s, x); }
 }
 fn store_k(app: u16, j: u16) void {                  // k of the packet into slot j
   const K = keys(app);
@@ -81,4 +87,4 @@ fn values(comptime h: i16, app: u16) void {
   const g = @ptrcast([*]f32, &wts[@as(u16, WH2 * h)]);
   @fmuls(o, o, g[0]);
 }
-comptime { @comptime_assert(S < 128); }              // the largest stride is S (store_k); a descriptor's stride is cut off without a message from 256 on
+comptime { @comptime_assert(S < 128 and AT_KV % 2 == 0); }              // the largest stride is S (store_k); a descriptor's stride is cut off without a message from 256 on

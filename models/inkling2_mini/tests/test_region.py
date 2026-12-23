@@ -7,7 +7,8 @@ Simulator, small shapes, random layers:
 CS-3, production size, the checkpoint's layers (framework/tools/alcf_job.py adds --mode hw --artifact):
     ... --test "models/inkling2_mini/tests/test_region.py --dir hw/inkling2_mini-region --model MODEL_DIR --layers 6,7 --visits 0:0,0:1,1:1 --stages"
 
---ctl: control word per block (csl/stream.csl); --visits: position:pass of every visit
+--ctl: control word per block (csl/stream.csl); --visits: position:pass of every visit, an s behind it: the tag asks for a snapshot, a b: go back to it (docs/pool.md, the way back; --no-back leaves that bit out: the visits after it must then differ); --old-fill: random keys, values and factors in all slots of the old pool, so that a visit at a far position has a full one;
+--old-check: after every visit, what the old pool has kept of it
 """
 import argparse
 import json
@@ -22,13 +23,14 @@ sys.path.insert(0, str(ROOT))
 from models.inkling2_mini.host.arith import F32, differ                                    # noqa: E402
 from models.inkling2_mini.host.device import Device, log                                   # noqa: E402
 from models.inkling2_mini.gen.region import plan_from_json                # noqa: E402
+from models.inkling2_mini.host.engine import BACK, SNAPSHOT               # noqa: E402
 from models.inkling2_mini.host.region import RegionOnDevice               # noqa: E402
 from models.inkling2_mini.ref import region_engine as ref                 # noqa: E402
 from models.inkling2_mini.tests import make_region                        # noqa: E402
 
 p = argparse.ArgumentParser()
 p.add_argument("--dir", required=True); p.add_argument("--ctl", default=""); p.add_argument("--visits", default="0:0"); p.add_argument("--threads", type=int, default=6); p.add_argument("--trace", action="store_true"); p.add_argument("--stages", action="store_true")
-p.add_argument("--mode", choices=["sim", "hw"], default="sim"); p.add_argument("--artifact"); p.add_argument("--model"); p.add_argument("--layers", default="6,7"); p.add_argument("--no-ref", action="store_true", help="cycles only")
+p.add_argument("--mode", choices=["sim", "hw"], default="sim"); p.add_argument("--artifact"); p.add_argument("--model"); p.add_argument("--layers", default="6,7"); p.add_argument("--old-fill", action="store_true"); p.add_argument("--old-check", action="store_true"); p.add_argument("--no-ref", action="store_true", help="cycles only"); p.add_argument("--no-back", action="store_true")
 a = p.parse_args()
 d = Path(a.dir)
 plan = plan_from_json(json.loads((d / "plan.json").read_text()))
@@ -51,6 +53,16 @@ last = rng.normal(0, 1, plan.D).astype(F32) if ctl[-1] & 128 else None
 dev = Device(a.artifact if a.mode == "hw" else d / "out", a.mode, a.threads, a.trace)
 res, hists = [], {}
 band = ref.Band(plan, blocks, scs) if plan.pool else ref.stub_band
+kept = {}
+
+
+def state(ps, new=None):
+    """what the twin's convolutions and ring hold of pass ps: a copy of all of it, or `new` in its place"""
+    sites, apps = [ps * plan.NB + b for b in range(plan.NB)], slice(ps * band.LA, (ps + 1) * band.LA)
+    if new is None: return [dict(hists.get(i, {})) for i in sites], [[x[apps].copy() for x in (h.raw, h.K, h.V, h.fk, h.fv)] for h in band.heads]
+    for i, d in zip(sites, new[0]): hists[i] = dict(d)
+    for h, xs in zip(band.heads, new[1]):
+        for x, y in zip((h.raw, h.K, h.V, h.fk, h.fv), xs): x[apps] = y
 
 
 def cycles(ends, begin):
@@ -77,11 +89,16 @@ def stages(rg, st):
 try:
     rg = RegionOnDevice(dev, plan)
     rg.load(blocks, scs, ctl, last=last)
+    if a.old_fill:
+        for h in band.heads: h.fill_old(rng)
+        rg.load_old(band.heads)
     dev.launch("f_init", 0)
     log("loaded")
     for v in a.visits.split(","):
-        pos, ps = (int(t) for t in v.split(":"))
+        pos, ps = (int(t) for t in v.rstrip("sb").split(":"))
         S, G, tag = make_region.bundle(plan, rng, 2, ps, pos)
+        if v[-1] == "s": kept[ps] = state(ps); tag |= SNAPSHOT
+        if v[-1] == "b": state(ps, kept[ps]); tag |= 0 if a.no_back else BACK
         rg.put_bundle(S, G, tag)
         dev.launch("f_run")
         Sd, Gd, td = rg.get_bundle()
@@ -106,6 +123,7 @@ try:
             bad.update(ids=int((rd[37:39].view(np.uint8) != r["ids"]).sum()), p=differ(rd[39:47], r["p"]), score=differ(md[js, 96:100], np.stack([r["score"][plan.router_experts(j):][:4] for j in js])),
                        sums=differ(md[:, :64], r["sums"]), act=differ(md[:, 64:96], r["act"].reshape(plan.W, 32).astype(F32)))
             if "z" in r: bad["z"] = differ(md[:, 100], r["z"])
+        if a.old_check: log(f"kept by the old pool, what differs: {json.dumps(rg.old_differs(band.heads, pos, ps))[:3000]}")
         rec = dict(visit=v, cycles=cycles(ends, begin), mismatches=bad)
         log(json.dumps(rec)); res.append(rec)
 finally: dev.stop()

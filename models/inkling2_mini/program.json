@@ -1,11 +1,11 @@
 {
-  "name": "Inkling 2 Mini, context 1,024",
+  "name": "Inkling 2 Mini, context 217,000",
   "build": "sh models/inkling2_mini/tools/build.sh",
   "layout": "hw/inkling2_mini/layout.csl",
   "flags": "--arch=wse3 --fabric-dims=762,1172 --fabric-offsets=4,1 --memcpy --channels=16",
   "compile_mem_gb": 64,
-  "compile_hours": 0.3,
-  "key": "598ece80600e1c44a7e9a087a492b8f7",
-  "content": "9a30bee17bcca1696be6caf75c7b7f981ae524c0bc64d2e30db9602b0eea2803",
-  "measured": "model-hw-002"
+  "compile_hours": 0.4,
+  "key": "f0db5b5964bd3175044d44079edcebdd",
+  "content": "aef8eca51a01bcd0b242b43d1b7ee7c76d194844002904a960a5140e14da82cd",
+  "measured": "walk-release-r1"
 }

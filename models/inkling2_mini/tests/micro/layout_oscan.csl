@@ -1,9 +1,8 @@
-param SO: u16 = 576;
-param CM: u16 = 64;
+param SP: u16 = 1024; param PASSES: u16 = 1; param CM: u16 = 64; param INT8: u16 = 1;
 const memcpy = @import_module("<memcpy/get_params>", .{ .width = 1, .height = 1 });
 layout {
   @set_rectangle(1, 1);
-  @set_tile_code(0, 0, "oscan_pe.csl", .{ .memcpy_params = memcpy.get_params(0), .SO = SO, .CM = CM });
-  @export_name("kv", [*]u16, true); @export_name("pkt", [*]f16, true); @export_name("wts", [*]u32, true); @export_name("T", [*]f32, true); @export_name("acc", [*]f32, true);
+  @set_tile_code(0, 0, "oscan_pe.csl", .{ .memcpy_params = memcpy.get_params(0), .SP = SP, .PASSES = PASSES, .CM = CM, .INT8 = INT8 == 1 });
+  @export_name("kv", [*]u16, true); @export_name("pkt", [*]f16, true); @export_name("wts", [*]u32, true); @export_name("T", [*]f16, true); @export_name("acc", [*]f32, true);
   @export_name("ctl", [*]u32, true); @export_name("tm", [*]u32, true); @export_name("f_init", fn()void); @export_name("f_run", fn()void);
 }

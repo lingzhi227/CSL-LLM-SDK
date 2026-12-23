@@ -22,6 +22,7 @@ const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .
 const wt = @import_module("rweights.csl", .{ .S = S });
 
 var fkv: [2 * APPS * S]f32 align(8) = @zeros([2 * APPS * S]f32);              // per application [fk of the slots | fv]
+var kept: [2 * APPS * S]f32 align(8) = @zeros([2 * APPS * S]f32);             // the snapshot of fkv (docs/pool.md, the way back)
 var where = @zeros([1]u32);
 var fac: [5]f32 align(8) = @zeros([5]f32);
 var ready: bool = false;
@@ -59,6 +60,11 @@ task where_in() void {
   slot = w[0] >> 8;
   own = (w[0] & 0xFF) == @as(u16, ctl[0]);
   joins = (w[1] & 0x200) != 0;
+  wt.cut = (w[1] & 0x400) != 0;
+  if ((w[1] & 0x1800) != 0) {
+    const x = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &fkv[at]), .extent = 2 * S }); const s = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &kept[at]), .extent = 2 * S });
+    if ((w[1] & 0x1000) != 0) { @fmovs(x, s); } else { @fmovs(s, x); }
+  }
 }
 task factors_in() void {
   stamp(0);

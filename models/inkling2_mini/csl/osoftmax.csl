@@ -1,6 +1,6 @@
-// osoftmax.csl: softmax PE of a page of the old pool (docs/pool.md, the old pool). The units and their order are those of csl/ocache.csl.
+// osoftmax.csl: softmax PE of a page of the old pool (docs/pool.md, the old pool). The order is that of csl/ocache.csl: chunks outside, query heads inside.
 //
-// Per step of the region's full-attention layer:
+// Per step of the region's full-attention layer (a unit here is one query head of a chunk; the cache PEs take the three together):
 //   1. from the band's root PE: [page and pass of the position, its slot | page and slot of the newest old position, or none] 2 words;  [fq[3] | fk | fv]. The page that owns the position keeps fk and fv with the slot.
 //   2. per unit (chunk, query head): T[m] f32 from the west and from the east, both at once -> [g | w[m] f16] to the cache PEs (csl/oweights.csl).  The receives of the next unit start as soon as the sum of the arms frees them.
 //   3. l[3] over all units into the column's tree, from its root on into the ring's last line
@@ -9,6 +9,7 @@ param memcpy_params;
 param LOOP: bool;
 param SP: u16; param PASSES: u16;
 param CM: u16;
+param INT8: bool;                    // the cache PEs hold codes (csl/oscan.csl)
 param c;                             // colors .q .sw .se .w
 param tree; param tree_res;
 param res;                           // .iq_q .iq_sw .iq_se .oq_w .ut_q .ut_sw .ut_se .ut_w .t_head .t_in .t_unit .t_w
@@ -17,11 +18,11 @@ const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const tsc = @import_module("<time>");
 const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
 const SO: u16 = SP * PASSES;
-const wt = @import_module("oweights.csl", .{ .CM = CM, .SO = SO, .fkv = &fkv });
+const wt = @import_module("oweights.csl", .{ .CM = CM, .SO = SO, .INT8 = INT8, .fkv = &fkv });
 const up = @import_module("lib/reduce.csl", .{ .cfg = tree, .res = tree_res, .free = nothing });
 fn nothing() void {}
 
-const OUT: u16 = 3;                                  // packets that can wait: no more units are under way (csl/ocache.csl)
+const OUT: u16 = 6;                                  // packets that can wait: no more are under way (csl/ocache.csl: two chunks)
 const WH: u16 = 1 + CM / 2;
 var fkv: [2 + 2 * SO]f32 align(16) = @zeros([2 + 2 * SO]f32);
 var fac: [5]f32 align(8) = @zeros([5]f32);
@@ -52,9 +53,7 @@ task head_in() void {
   @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{5} -> fac[i] }), @get_dsd(fabin_dsd, .{ .extent = 5, .input_queue = @get_input_queue(res.iq_q) }), .{ .async = true, .ut_id = @get_ut_id(res.ut_q), .activate = t_in });
   const w = @ptrcast([*]u16, &head);
   const mine = @as(u16, ctl[0]);
-  var ps = w[0] >> 12;
-  base = 0;
-  while (ps > 0) : (ps -= 1) { base += SP; }
+  base = (w[0] >> 12) * SP;
   own = (w[0] & 0xFFF) == mine;
   slot = base + w[1];
   some = w[2] != 0xFFFF;

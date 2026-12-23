@@ -95,13 +95,13 @@ logit of all tokens that count, so equal to the first after a tie.
 If the token gate wants it in the model's units, the last region's root PE has the factor (r_u of the last mixing): it would travel in the root's bundle and needs a word in the stream.
 
 **Host protocol.** `Strip.load`: `w` of the table PEs, `ctl` (first token, column, number of the lookup PE, offsets in the streams: what the PEs of one program differ in), `c32` of both lines. Then `f_init`. A turn: `prompt`, then `ctl` = [halt 0, tokens, max_new, position, token before, the one before that, positions of a prompt's wave, most guesses,
-4 stop tokens or 0xFFFFFFFF], then `f_run`. Poll `cnt` = [results that came, tokens generated, done, TSC at the start, waves, guesses fed, guesses right, position of the next turn, TSC at the end]; `log`, 4 words per token [token, logit, runner-up's logit, TSC], a ring of 1,024, is written before the count. Writing 1 to `ctl[0]` ends the turn
+4 stop tokens or 0xFFFFFFFF, tag bits of the first position: make a snapshot or go back to it ([the way back](pool.md#the-way-back))], then `f_run`. Poll `cnt` = [results that came, tokens generated, done, TSC at the start, waves, guesses fed, guesses right, position of the next turn, TSC at the end]; `log`, 4 words per token [token, logit, runner-up's logit, TSC], a ring of 1,024, is written before the count. Writing 1 to `ctl[0]` ends the turn
 with its next token. max_new = 0: nothing comes back, the turn is over when the last token has left the driver. `Strip.state()` says who has done how much, when a turn does not end;
 `Engine` gives a turn up after 120 s without a new token. A host that was away for more than a log's length fetches the overwritten tokens from the lookup column (`Strip.read_text`); only their time stamps are lost.
 
 **Service**: `serve/` (chat format, server, launcher `serve/bin/inkling`); tests without a wafer `tests/check_chat.py`, `tests/check_service.py`.
 
-**Bytes** (link check of `--production`, `framework/tools/mini_link.py`, T = 172; of 49,152, the rest is stack): table 39,424 (33,024 of them tables), driver 40,784 (prompt 4,096 tokens, log 1,024 entries), edge 10,384, lookup 10,112, entry 9,616, pick 7,824, exit 5,264. The fullest PE keeps 8,368 for its stack.
+**Bytes** (link check of the production program, `tools/build.sh --link`, T = 172; of 49,152, the rest is stack): table 39,440 (33,024 of them tables), driver 40,928 (prompt 4,096 tokens, log 1,024 entries), edge 10,384, lookup 10,112, entry 9,600, pick 7,824, exit 5,264. The fullest PE keeps 8,224 for its stack.
 
 **Cycles, measured in the simulator** (`tests/time_vocab.py`; `test_loop.py --turns halt --trace` for the last two lines)
 
@@ -143,5 +143,5 @@ cycles that the question takes.
 Worth its lines: the tournament and the fold (`csl/pick.csl`, a constant in `gen/vocab.py`: -1,800) and the lookup's tree (one argument: -1,050 per question): together 0.2 - 0.4 % of a token. The middle row and the four streams bring another 4,000 (0.4 %) for a change of geometry.
 
 **Verified** (simulator, SDK 2.10.1, all bit for bit, exit 0): `test_vocab.py` with variant A (2 columns, 8 tokens per row, 10 rows), variant B (4 columns, 5 tokens, 14 rows) and a tall strip (`--nt 4 --height 100 --yd 10`: the embedding's two-level tree, all three levels of the tournament; small strips have neither); `test_loop.py` with variants A and B. The loop test's text was chosen so that waves of 7 guesses fail at every place once and succeed once, and a stop token comes with 6
-results under way; tokens, logits, runner-ups and the counters of waves, guesses and right guesses equal the twin's. `Tables` was run on the real checkpoint for 688 tokens: the head's rows are exact, the embedding's largest value is 48. Since then the strip has run on the CS-3 as part of the whole model at its full height (run `model-hw-002`, [results](results.md)).
+results under way; tokens, logits, runner-ups and the counters of waves, guesses and right guesses equal the twin's. `Tables` was run on the real checkpoint for 688 tokens: the head's rows are exact, the embedding's largest value is 48. Since then the strip has run on the CS-3 as part of the whole model at its full height ([results](results.md)).
 

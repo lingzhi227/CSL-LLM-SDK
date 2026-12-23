@@ -11,7 +11,7 @@
 // Gated: the row gets [tag | P], P = f16(S), at once;  the gates' numbers [gate][f | g][16] come back from the row: y = (1 - tanh f) u + tanh(g) m,  x = f16(w y) along the row,  sums of y y to the root PE.
 // Experts: the ids of the 8 chosen experts come down the stream line, four and four, and go along the row.
 // The totals o of the row: a convolution over the positions, v = c3 o(t) + c2 o(t - 1) + c1 o(t - 2) + c0 o(t - 3) (the constants hold everything: taps, the input itself, its scale), then h += v, or h = v where a block
-// of layers begins. The last HK totals of every application are kept, so positions may be taken back.
+// of layers begins. The last HK totals of every application are kept, so positions may be taken back by HK - 4; further back only to a snapshot (tag bits 27 and 28; docs/pool.md, the way back).
 // Slot order on the fabric: 0, 1, 2, 5, 3, 4.
 //
 // What the time-critical steps read lies in buffers of their own (end of a block: kn, on; start of the next one: qn; its input: wn), filled in the task `ahead` while the cells work: an operation on descriptors known at compile
@@ -68,8 +68,8 @@ var part: [30]f32 align(8) = @zeros([30]f32);
 var part2: [24]f32 align(8) = @zeros([24]f32);        // the early sums
 var rec: [32]f32 align(16) = @zeros([32]f32);
 var total: [V]f32 align(16) = @zeros([V]f32);         // the gates' numbers, then the block's totals
-var u: [3 * X]f32 align(16) = @zeros([3 * X]f32);
-var m: [3 * X]f32 align(16) = @zeros([3 * X]f32);
+var u: [2 + 3 * X]f32 align(16) = @zeros([2 + 3 * X]f32);          // from 1 on: 2 half-words away from the others, as the slots
+var m: [2 + 3 * X]f32 align(16) = @zeros([2 + 3 * X]f32);
 var t: [3 * X]f32 align(16) = @zeros([3 * X]f32);
 var out: [50]u32 align(8) = @zeros([50]u32);          // [tag | P] or [tag | x]
 var x16: [24]u32 align(8) = @zeros([24]u32);
@@ -79,7 +79,7 @@ var hn: [X]f32 align(16) = @zeros([X]f32);            // the raw slot, away from
 var kn: [2 + X]f32 align(16) = @zeros([2 + X]f32);    // from 1 on: c3 of this block
 var on: [2 + X]f32 align(16) = @zeros([2 + X]f32);    // from 1 on: what the older positions add to its convolution
 var qn: [2 + X]f32 align(16) = @zeros([2 + X]f32);    // from 1 on: the next block's (first) mixing query
-var wn: [2 + 3 * X]f32 align(16) = @zeros([2 + 3 * X]f32);          // from 1 on: its norm's weights
+var wn: [4 + 3 * X]f32 align(16) = @zeros([4 + 3 * X]f32);          // from 2 on: its norm's weights
 
 const hv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> hn[i] });
 const tv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> t[i] });
@@ -142,11 +142,23 @@ fn half(comptime r: u16, comptime n: u16, p: [*]f32) void {
   @set_dsr_base_addr(p_d, p); @set_dsr_base_addr(p_a, p); @set_dsr_base_addr(p_b, fa(p, n));
   @fadds(p_d, p_a, p_b);
 }
-// to[i] = sum of prod[row + i][..], i < r, by halving. Versions for 3, 6 and 7 rows only: the constants of the descriptors have 1 KB in all. Other numbers: the next larger version, its last sums mean nothing.
+// to[i] = sum of prod[row + i][..], i < r, by halving. Versions for 3 and 6 rows only: the constants of the descriptors have 1 KB in all. Other numbers: the next larger version, its last sums mean nothing.
 noinline fn fold(comptime r: u16, row: u16, to: [*]f32) void {
   const p = fa(&prod, X * row);
   half(r, 8, p); half(r, 4, p); half(r, 2, p);
   @fadds(@get_dsd(mem1d_dsd, .{ .base_address = to, .extent = r }), @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = r, .stride = 16 }), @get_dsd(mem1d_dsd, .{ .base_address = fa(p, 1), .extent = r, .stride = 16 }));
+}
+
+fn critical_fold(comptime n: u16) void {              // part[k] = sum of prod[k][..], k < n: fold with descriptors known at compile time, for the sums that others wait for
+  sq_half(n, 8); sq_half(n, 4); sq_half(n, 2);
+  @fadds(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> part[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> prod[16 * i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> prod[16 * i + 1] }));
+}
+fn sq_half(comptime r: u16, comptime n: u16) void {
+  const nn = @as(i16, n);
+  if (r == 1) { const lo = @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{n} -> prod[j] }); @fadds(lo, lo, @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{n} -> prod[j + nn] })); return; }
+  const lo = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{r, n} -> prod[16 * i + j] });
+  @load_to_dsr_xdsr_sr(p_d, p_xd, .{}, lo); @load_to_dsr_xdsr_sr(p_a, p_xa, .{}, lo); @load_to_dsr_xdsr_sr(p_b, p_xb, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{r, n} -> prod[16 * i + j + nn] }));
+  @fadds(p_d, p_a, p_b);
 }
 
 // ---- the row: packets one after the other ----
@@ -202,7 +214,7 @@ noinline fn prepare(k: u16, at_k: u16) void {
   }
   if (nx_raw == H) { to_root(true, sums(nx_q, nx_m)); }
   @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> qn[1 + i] }), vec(con(ng * X), X));
-  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3 * X} -> wn[1 + i] }), vec(con(0), 3 * X));          // (an expert block has one row of them)
+  @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3 * X} -> wn[2 + i] }), vec(con(0), 3 * X));          // (an expert block has one row of them)
   if (gated or nx_moe) {                              // the states of the packet, but the sum
     one_slot(0, slot(0)); one_slot(1, slot(1)); one_slot(2, slot(2)); one_slot(4, slot(3)); one_slot(5, slot(4));
   }
@@ -211,7 +223,7 @@ noinline fn prepare(k: u16, at_k: u16) void {
 }
 noinline fn one_slot(k: u16, from: [*]f32) void {     // P[..][k] = f16 of a slot (an ungated expert block: times w)
   var s = from;
-  if (nx_moe and !gated) { @fmuls(tv, vec(s, X), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> wn[1 + i] })); s = &t; }
+  if (nx_moe and !gated) { @fmuls(tv, vec(s, X), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> wn[2 + i] })); s = &t; }
   const p = @ptrcast([*]f16, &out[1]);
   @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &p[k]), .extent = X, .stride = 6 }), vec(s, X));
 }
@@ -224,7 +236,7 @@ noinline fn late_sums() void {                        // [hs 6 | gs of the raw s
   @load_to_dsr_xdsr_sr(p_b, p_xb, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |j, i|{NS, X} -> hn[i] }));
   @fmuls(p_d, p_a, p_b);
   @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> prod[96 + i] }), hv, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> qn[1 + i] }));
-  fold(7, 0, &part);
+  critical_fold(7);
   if (nx_q == 3) { rows1(7, &hn, fa(&c32, at_next() + 4 * X)); rows1(8, &hn, fa(&c32, at_next() + 5 * X)); fold(3, 7, fa(&part, 7)); }
 }
 fn at_next() u16 { return if (started) at + (if (moe) CM else CA) else @as(u16, 0); }          // constants of the block that is about to start
@@ -274,8 +286,8 @@ noinline fn last_mixing() void {
 }
 task record_in() void {
   if (last) {
-    mix(&u, &rec);
-    @fmovs(sh(), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> u[i] }));
+    mix(fa(&u, 1), &rec);
+    @fmovs(sh(), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> u[1 + i] }));
     ended = true;
     block_end();
     return;
@@ -285,17 +297,17 @@ task record_in() void {
   if (recs == 3) { to_row(IDS2); return; }
   stamp(1);
   if (moe) { rmc.arm_n(&ids, 1); }
-  mix(&u, &rec);
+  mix(fa(&u, 1), &rec);
   if (!moe) {
-    if (nq == 3) { mix(fa(&u, X), fa(&rec, 8)); mix(fa(&u, 2 * X), fa(&rec, 16)); }
-    else { @fmovs(@get_dsd(mem4d_dsd, .{ .tensor_access = |k, i|{2, X} -> u[16 + 16 * k + i] }), @get_dsd(mem4d_dsd, .{ .tensor_access = |k, i|{2, X} -> u[i] })); }
+    if (nq == 3) { mix(fa(&u, 1 + X), fa(&rec, 8)); mix(fa(&u, 1 + 2 * X), fa(&rec, 16)); }
+    else { @fmovs(@get_dsd(mem4d_dsd, .{ .tensor_access = |k, i|{2, X} -> u[17 + 16 * k + i] }), @get_dsd(mem4d_dsd, .{ .tensor_access = |k, i|{2, X} -> u[1 + i] })); }
   }
   if (gated) {
     const mc = fa(&rec, 8 * nq);
     for (@range(u16, 3)) |k| {
       if (k < nm) {
-        @fmuls(vec(fa(&m, X * k), X), vec(slot(3), X), mc[2 * k]);
-        @fmacs(vec(fa(&m, X * k), X), vec(fa(&m, X * k), X), vec(slot(4), X), mc[2 * k + 1]);
+        @fmuls(vec(fa(&m, 1 + X * k), X), vec(slot(3), X), mc[2 * k]);
+        @fmacs(vec(fa(&m, 1 + X * k), X), vec(fa(&m, 1 + X * k), X), vec(slot(4), X), mc[2 * k + 1]);
       }
     }
   }
@@ -309,21 +321,21 @@ task record_in() void {
 }
 noinline fn send_x() void {                           // x = f16(w u) along the row
   if (moe) {
-    @fmuls(tv, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> u[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> wn[1 + i] }));
+    @fmuls(tv, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> u[1 + i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> wn[2 + i] }));
     @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &x16), .extent = X }), tv);
     to_row(XN);
   } else {
     const t3 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3 * X} -> t[i] });
-    @fmuls(t3, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3 * X} -> u[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3 * X} -> wn[1 + i] }));
+    @fmuls(t3, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3 * X} -> u[1 + i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3 * X} -> wn[2 + i] }));
     @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &out[1]), .extent = 3 * X }), t3);
     to_row(if (gated) X3 else X3_TAG);
   }
   if (!LOOP) { const n: u16 = if (moe) X else 3 * X; @fh2s(vec(&dbg, n), @get_dsd(mem1d_dsd, .{ .base_address = if (moe) @ptrcast([*]f16, &x16) else @ptrcast([*]f16, &out[1]), .extent = n })); }
 }
 noinline fn open(comptime n: u16) void {              // u[k] += f[k] u[k] - g[k] m[k], k < n: f and g hold minus tanh;  prod = u u
-  const uv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n * X} -> u[i] });
+  const uv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n * X} -> u[1 + i] });
   const t1 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n * X} -> t[i] });
-  const mv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n * X} -> m[i] });
+  const mv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n * X} -> m[1 + i] });
   if (n == 1) {
     @fmuls(t1, uv, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> total[i] }));
     @fmuls(mv, mv, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> total[16 + i] }));
@@ -335,25 +347,15 @@ noinline fn open(comptime n: u16) void {              // u[k] += f[k] u[k] - g[k
   }
   @fadds(uv, uv, t1);
   @fsubs(uv, uv, mv);
-  @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n * X} -> prod[i] }), uv, uv);
-}
-fn squares(comptime n: u16) void {                    // part[k] = sum of prod[k][..], k < n, by halving (fold with descriptors known at compile time)
-  sq_half(n, 8); sq_half(n, 4); sq_half(n, 2);
-  @fadds(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> part[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> prod[16 * i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> prod[16 * i + 1] }));
-}
-fn sq_half(comptime r: u16, comptime n: u16) void {
-  const nn = @as(i16, n);
-  if (r == 1) { const lo = @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{n} -> prod[j] }); @fadds(lo, lo, @get_dsd(mem1d_dsd, .{ .tensor_access = |j|{n} -> prod[j + nn] })); return; }
-  const lo = @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{r, n} -> prod[16 * i + j] });
-  @load_to_dsr_xdsr_sr(p_d, p_xd, .{}, lo); @load_to_dsr_xdsr_sr(p_a, p_xa, .{}, lo); @load_to_dsr_xdsr_sr(p_b, p_xb, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |i, j|{r, n} -> prod[16 * i + j + nn] }));
-  @fadds(p_d, p_a, p_b);
+  @fmovs(t1, uv);                                     // (a copy: reading one operand twice takes two cycles)
+  @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n * X} -> prod[i] }), uv, t1);
 }
 fn gate() void {                                      // y = (1 - tanh f) u + tanh(g) m
   if (GATES) {
     if (!have_rec or !have_fg) { return; }
     have_fg = false;
-    if (moe) { th.run(&total, 2 * X); open(1); squares(1); to_root(false, 1); }        // (minus tanh)
-    else { th.run(&total, 6 * X); open(3); squares(3); to_root(false, 3); }
+    if (moe) { th.run(&total, 2 * X); open(1); critical_fold(1); to_root(false, 1); }        // (minus tanh)
+    else { th.run(&total, 6 * X); open(3); critical_fold(3); to_root(false, 3); }
     send_x();                                         // (after the sums of y y: their way to the mid PEs is the longer one)
     brd.start_n(&total, X);
     after_x();
@@ -405,12 +407,22 @@ noinline fn older(site: u16, pos: u32, k: [*]f32) void {
   @fmuls(q, vec(fa(hs, X * ((p - 1) & (HK - 1))), X), vec(fa(k, 2 * X), X)); @fadds(o, o, q);
   older_of[site] = pos + 1;
 }
+var kept: [SITES * 3 * X]f32 align(8) = @zeros([SITES * 3 * X]f32);          // the snapshot: per application the totals of the 3 positions before it
+noinline fn snapshot(site: u16, p: u16, back: bool) void {
+  for (@range(u16, 3)) |i| {
+    const h = vec(@ptrcast([*]f32, &hist[(site * HK + ((p - 1 - i) & (HK - 1))) * X]), X);
+    const s = vec(@ptrcast([*]f32, &kept[(site * 3 + i) * X]), X);
+    if (back) { @fmovs(h, s); } else { @fmovs(s, h); }
+  }
+}
 var end_ready: bool = false;                          // kn and on are those of this block
 noinline fn end_prepare() void {
   const site = sites() + b;
   const pos = bundle[0] & 0xFFFFF;
   const k = con(if (moe) 3 * X else 9 * X);
-  if (pos == 0 or older_of[site] != pos + 1) { older(site, pos, k); }
+  const turn = bundle[0] & 0x18000000;
+  if (turn != 0) { snapshot(site, @as(u16, pos), turn != 0x8000000); }
+  if (pos == 0 or turn != 0 or older_of[site] != pos + 1) { older(site, pos, k); }
   @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> kn[1 + i] }), vec(fa(k, 3 * X), X));
   @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> on[1 + i] }), vec(@ptrcast([*]f32, &old[site * X]), X));
   end_ready = true;

@@ -1,0 +1,188 @@
+{
+ "all": {
+  "tokens": 4412,
+  "first_choice": 4331,
+  "within_half": 76,
+  "failed": 5
+ },
+ "texts": {
+  "needles-s11": {
+   "prompt": 31924,
+   "tokens": 279,
+   "first_choice": 273,
+   "within_half": 6,
+   "failed": 0,
+   "failures": [],
+   "leads": {
+    "median": 0.593,
+    "p99": 3.811
+   }
+  },
+  "needles-s12": {
+   "prompt": 31884,
+   "tokens": 367,
+   "first_choice": 362,
+   "within_half": 5,
+   "failed": 0,
+   "failures": [],
+   "leads": {
+    "median": 0.624,
+    "p99": 3.687
+   }
+  },
+  "needles-s13": {
+   "prompt": 31962,
+   "tokens": 320,
+   "first_choice": 315,
+   "within_half": 5,
+   "failed": 0,
+   "failures": [],
+   "leads": {
+    "median": 0.576,
+    "p99": 4.425
+   }
+  },
+  "needles-s14": {
+   "prompt": 31955,
+   "tokens": 430,
+   "first_choice": 421,
+   "within_half": 7,
+   "failed": 2,
+   "failures": [
+    {
+     "position": 32138,
+     "token": 161030,
+     "reference": 150081,
+     "below": 0.523
+    },
+    {
+     "position": 32176,
+     "token": 171140,
+     "reference": 152408,
+     "below": 0.665
+    }
+   ],
+   "leads": {
+    "median": 0.591,
+    "p99": 4.885
+   }
+  },
+  "needles-s15": {
+   "prompt": 31942,
+   "tokens": 285,
+   "first_choice": 282,
+   "within_half": 2,
+   "failed": 1,
+   "failures": [
+    {
+     "position": 32124,
+     "token": 3067,
+     "reference": 1119,
+     "below": 0.633
+    }
+   ],
+   "leads": {
+    "median": 0.545,
+    "p99": 4.187
+   }
+  },
+  "needles-s16": {
+   "prompt": 31991,
+   "tokens": 327,
+   "first_choice": 321,
+   "within_half": 5,
+   "failed": 1,
+   "failures": [
+    {
+     "position": 32149,
+     "token": 220,
+     "reference": 156535,
+     "below": 0.784
+    }
+   ],
+   "leads": {
+    "median": 0.693,
+    "p99": 4.067
+   }
+  },
+  "needles-s17": {
+   "prompt": 31985,
+   "tokens": 445,
+   "first_choice": 431,
+   "within_half": 14,
+   "failed": 0,
+   "failures": [],
+   "leads": {
+    "median": 0.502,
+    "p99": 3.816
+   }
+  },
+  "needles-s18": {
+   "prompt": 31998,
+   "tokens": 467,
+   "first_choice": 457,
+   "within_half": 9,
+   "failed": 1,
+   "failures": [
+    {
+     "position": 32290,
+     "token": 153291,
+     "reference": 150739,
+     "below": 0.532
+    }
+   ],
+   "leads": {
+    "median": 0.552,
+    "p99": 5.461
+   }
+  },
+  "needles-s19": {
+   "prompt": 31971,
+   "tokens": 409,
+   "first_choice": 404,
+   "within_half": 5,
+   "failed": 0,
+   "failures": [],
+   "leads": {
+    "median": 0.621,
+    "p99": 3.874
+   }
+  },
+  "needles-s20": {
+   "prompt": 31986,
+   "tokens": 327,
+   "first_choice": 323,
+   "within_half": 4,
+   "failed": 0,
+   "failures": [],
+   "leads": {
+    "median": 0.622,
+    "p99": 4.227
+   }
+  },
+  "needles-s21": {
+   "prompt": 31943,
+   "tokens": 323,
+   "first_choice": 318,
+   "within_half": 5,
+   "failed": 0,
+   "failures": [],
+   "leads": {
+    "median": 0.561,
+    "p99": 4.284
+   }
+  },
+  "needles-s22": {
+   "prompt": 31968,
+   "tokens": 433,
+   "first_choice": 424,
+   "within_half": 9,
+   "failed": 0,
+   "failures": [],
+   "leads": {
+    "median": 0.577,
+    "p99": 5.257
+   }
+  }
+ }
+}

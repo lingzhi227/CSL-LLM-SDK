@@ -1,0 +1,167 @@
+{
+ "all": {
+  "tokens": 5528,
+  "first_choice": 5463,
+  "within_half": 62,
+  "failed": 3
+ },
+ "texts": {
+  "chat_lisbon": {
+   "prompt": 34,
+   "tokens": 413,
+   "first_choice": 412,
+   "within_half": 1,
+   "failed": 0,
+   "failures": [],
+   "leads": {
+    "median": 0.184,
+    "p99": 1.172
+   },
+   "leads_official_bf16": {
+    "median": 0.429,
+    "p99": 2.437
+   }
+  },
+  "chinese_history": {
+   "prompt": 38,
+   "tokens": 276,
+   "first_choice": 267,
+   "within_half": 9,
+   "failed": 0,
+   "failures": [],
+   "leads": {
+    "median": 0.148,
+    "p99": 1.273
+   },
+   "leads_official_bf16": {
+    "median": 0.284,
+    "p99": 2.785
+   }
+  },
+  "code_lru": {
+   "prompt": 39,
+   "tokens": 811,
+   "first_choice": 804,
+   "within_half": 6,
+   "failed": 1,
+   "failures": [
+    {
+     "position": 166,
+     "token": 58,
+     "reference": 13,
+     "below": 0.775
+    }
+   ],
+   "leads": {
+    "median": 0.279,
+    "p99": 2.959
+   },
+   "leads_official_bf16": {
+    "median": 0.501,
+    "p99": 4.814
+   }
+  },
+  "json_tool": {
+   "prompt": 43,
+   "tokens": 367,
+   "first_choice": 367,
+   "within_half": 0,
+   "failed": 0,
+   "failures": [],
+   "leads": {
+    "median": 0.212,
+    "p99": 1.833
+   },
+   "leads_official_bf16": {
+    "median": 0.437,
+    "p99": 4.141
+   }
+  },
+  "math_trains": {
+   "prompt": 84,
+   "tokens": 1500,
+   "first_choice": 1485,
+   "within_half": 15,
+   "failed": 0,
+   "failures": [],
+   "leads": {
+    "median": 0.266,
+    "p99": 2.464
+   },
+   "leads_official_bf16": {
+    "median": 0.505,
+    "p99": 4.692
+   }
+  },
+  "needles8k": {
+   "prompt": 7638,
+   "tokens": 486,
+   "first_choice": 476,
+   "within_half": 9,
+   "failed": 1,
+   "failures": [
+    {
+     "position": 7916,
+     "token": 154743,
+     "reference": 150717,
+     "below": 0.68
+    }
+   ],
+   "leads": {
+    "median": 0.635,
+    "p99": 4.139
+   },
+   "leads_official_bf16": {
+    "median": 0.961,
+    "p99": 7.418
+   }
+  },
+  "needles32k": {
+   "prompt": 31738,
+   "tokens": 472,
+   "first_choice": 462,
+   "within_half": 9,
+   "failed": 1,
+   "failures": [
+    {
+     "position": 31804,
+     "token": 150942,
+     "reference": 153048,
+     "below": 6.237
+    }
+   ],
+   "leads": {
+    "median": 0.699,
+    "p99": 6.831
+   },
+   "leads_official_bf16": {
+    "median": 1.086,
+    "p99": 9.369
+   }
+  },
+  "needles64k": {
+   "prompt": 63908,
+   "tokens": 360,
+   "first_choice": 354,
+   "within_half": 6,
+   "failed": 0,
+   "failures": []
+  },
+  "needles130k": {
+   "prompt": 129772,
+   "tokens": 454,
+   "first_choice": 451,
+   "within_half": 3,
+   "failed": 0,
+   "failures": []
+  },
+  "needles200k": {
+   "prompt": 199687,
+   "tokens": 389,
+   "first_choice": 385,
+   "within_half": 4,
+   "failed": 0,
+   "failures": []
+  }
+ }
+}

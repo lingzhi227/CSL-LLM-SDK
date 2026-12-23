@@ -12,6 +12,7 @@ from .formats import Mxfp8, Nvfp4
 from .region import CH, X
 
 F32, F16, U16, U32 = np.float32, np.float16, np.uint16, np.uint32
+XS = 64.0                             # an expert block's inputs x (and the router's packet) carry this on top, so that the f16 sums of the experts' products stay among the normal numbers
 OUT, INS = 32, 12                     # an attention column's outputs and inputs
 ORDER = (0, 1, 2, 5, 3, 4)            # slots on the fabric
 GROUP = 36                            # columns of a KV head
@@ -183,7 +184,7 @@ def stream_constants(plan, blocks, scs, last=None):
         if isinstance(L, Attention): v = [L.norm, L.query, z if L.message is None else L.message, conv_constants(L.conv, sc.o)]
         else:
             E = Nvfp4 if L.fmt == 4 else Mxfp8
-            v = [L.norm[None], L.query[None], z[:1] if L.message is None else L.message[None], conv_constants(L.conv, sc.exp_act)]
+            v = [L.norm[None] * F32(XS), L.query[None], z[:1] if L.message is None else L.message[None], conv_constants(L.conv, sc.exp_act)]
         o += [np.asarray(x, F32).reshape(-1, H, X).transpose(1, 0, 2).reshape(H, -1) for x in v]
     o.append((np.zeros(D, F32) if last is None else np.asarray(last, F32)).reshape(H, X))
     return np.concatenate(o, 1)
@@ -196,7 +197,7 @@ def root_constants(blocks, scs):
         if not isinstance(L, Experts): continue
         E = Nvfp4 if L.fmt == 4 else Mxfp8
         pad = lambda f: np.resize(np.asarray(f, F32), 128)                                      # (tests hold fewer experts: ids are taken modulo their number)
-        o += [np.asarray(L.bias, F32), pad(L.f13) * F32(2.0 ** E.A_EXP), pad(L.f2) * F32(2.0 ** E.B_EXP * sc.exp_act)]
+        o += [np.asarray(L.bias, F32), pad(L.f13) * F32(2.0 ** E.A_EXP / XS), pad(L.f2) * F32(2.0 ** E.B_EXP * sc.exp_act)]
     return np.concatenate(o) if o else np.zeros(0, F32)
 
 
@@ -204,7 +205,7 @@ def mid_constants(plan, blocks, scs):
     """[W][3 + 4 LM] f32"""
     sc = scs[0]
     o = np.zeros((plan.W, 3 + 4 * plan.LM), F32)
-    o[:, :3] = [1 / sc.down, 1 / sc.down, 1 / sc.router]
+    o[:, :3] = [1 / sc.down, 1 / sc.down, 1 / (sc.router * XS)]
     for j in range(plan.W):
         if not plan.side(j) or not plan.LM: continue
         e = plan.router_experts(j)

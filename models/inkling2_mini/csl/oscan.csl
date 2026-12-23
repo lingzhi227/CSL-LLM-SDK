@@ -1,49 +1,183 @@
 // oscan.csl: what a cache PE of the old pool holds and the sums it makes (docs/pool.md, the old pool). No fabric, no tasks. Module of csl/ocache.csl; tests/micro/oscan_pe.csl runs it on one PE.
 //
-// A page's slots are worked on in chunks of CM, per query head h; a chunk has m <= CM visible slots j.
-//   scores  T[j] = sum over the 16 dims i of K[i][j] q[h][i];   values  acc[h][i] += g (sum over j of V[j][i] w[j])                       one f32 rounding per add, inputs in order
-// kv (f16 bits): K, per chunk [dim 16][slot CM], so that a chunk's dims follow each other;  then V [slot][dim 16].  The passes' slots one after the other, each a multiple of CM.
-// The largest stride of a descriptor is CM (a key into its slot, the next dim of a chunk that is not full).
-param SO: u16;                       // slots, all passes together, a multiple of CM
+// A page's slots are worked on in chunks of CM slots, the 3 query heads h together, so that what is unpacked serves all of them. A chunk has m <= CM visible slots j.
+//   scores   T[h][j] = sum over the 16 dims i of K[i][j] q[h][i],  the dims in the order 0, 8, 1, 9, ..             f16, one rounding per product and sum
+//   values   part[h][i] = sum over j of V[j][i] w[h][j]  f16;   acc[h][i] += g[h] part[h][i]  f32
+// Numbers are f16, or codes of 8 bits with a scale per slot (INT8):  x = code s,  code = -127 .. 127,  s = largest |x| of the slice's 16 / 127, held as 16 s in f16.  T and w are multiplied by the scales.
+//
+// kv, 16-bit words, the passes' slots (SP each, a multiple of 16) one after the other in every part:
+//   f16    K  per chunk [dim 16][slot];                                                V  [slot][dim 16]
+//   INT8   K  per chunk [dim i = 0 .. 7][slot]: code of dim i << 8 | code of dim i + 8;   V  per 16 slots [slot 8][dim 16]: code of slot j << 8 | code of slot j + 8;   16 s of the keys [slot];  16 s of the values [slot]
+//   The last chunk of a pass may be shorter than CM: `step` is its number of slots, used or not. The largest stride of a descriptor is CM (a key into its slot).
+// INT8, powers of two: a code is unpacked as 2^8 code, q is taken as 2^-12 q, so T is true again after the multiplication with 16 s. The sums of the values are 2^12 times too large; g makes up for it (csl/oweights.csl).
+//   No sum can leave f16 while |q| <= 500 (127 x 16 x 500 x 2^-4) and |v| is what its rms allows.
+param SP: u16;                       // slots of a pass
+param PASSES: u16;
 param CM: u16;                       // slots of a chunk, a power of two
+param INT8: bool;
+param fm;                            // csl/lib/fmath.csl
 
 const D: u16 = 16;
-var kv: [2 * D * SO]u16 align(4) = @zeros([2 * D * SO]u16);
-var pkt: [80]f16 align(4) = @zeros([80]f16);         // [segment c][q0 4 | q1 4 | q2 4 | k 4 | v 4]
+const SO: u16 = SP * PASSES;
+const W: u16 = if (INT8) 8 else 16;                  // words of a slot's keys, of its values
+const VAT: u16 = W * SO; const SK: u16 = 2 * W * SO; const SV: u16 = SK + SO;
+const WORDS: u16 = if (INT8) SV + SO else SK;
+const EX: u16 = if (INT8) 256 else 96;
+var kv: [WORDS]u16 align(4) = @zeros([WORDS]u16);
+var qs: [3 * D]f16 align(4) = @zeros([3 * D]f16);    // [query head h][p = 0 .. 7][2]: dims p and p + 8
+var knew: [2 * D]f16 align(4) = @zeros([2 * D]f16);  // [k 16 | v 16] of the packet
+var part: [3 * D]f16 align(4) = @zeros([3 * D]f16);
 var acc: [3 * D]f32 align(8) = @zeros([3 * D]f32);
-var part: [D]f32 align(8) = @zeros([D]f32);
+var ex: [EX]f16 align(16) = @zeros([EX]f16);         // the packet [segment c][q0 4 | q1 4 | q2 4 | k 4 | v 4] as it comes in;  2 dims of a chunk, or 16 slots of values, unpacked;  part as f32
 
-const g_dst = @get_dsr(dsr_dest, 2); const g_acc = @get_dsr(dsr_src0, 2); const g_col = @get_dsr(dsr_src1, 2);
-fn mac(x: f16) void { @fmachs(g_dst, g_acc, g_col, x); }
-const fixed = .{ .save_address = false }; const walk = .{ .save_address = true };
-fn f32s(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
-const zero16 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> part[i] });
+fn f16s(p: [*]f16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn u16s(p: [*]u16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn step(j: u16) u16 { return if (SP - j < CM) SP - j else CM; }                // slots of the chunk that begins at slot j of a pass
 
-noinline fn store(j: u16) void {                     // k and v of the packet into slot j
-  const at = (j & ~(CM - 1)) * D + (j & (CM - 1));
-  @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &kv[at]), .extent = D, .stride = @as(i16, CM) }), @get_dsd(mem4d_dsd, .{ .tensor_access = |c, m|{4, 4} -> pkt[12 + 20 * c + m] }));
-  @fmovh(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &kv[D * (SO + j)]), .extent = D }), @get_dsd(mem4d_dsd, .{ .tensor_access = |c, m|{4, 4} -> pkt[16 + 20 * c + m] }));
+// ---- the packet, once per step ----
+noinline fn take() void {
+  const q = @get_dsd(mem4d_dsd, .{ .tensor_access = |h, b, c, i|{3, 2, 2, 4} -> ex[40 * b + 20 * c + 4 * h + i] });
+  const o = @get_dsd(mem4d_dsd, .{ .tensor_access = |h, b, p|{3, 2, 8} -> qs[16 * h + b + 2 * p] });
+  if (INT8) { @fmulh(o, q, @as(f16, 0.000244140625)); } else { @fmovh(o, q); }
+  @fmovh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{32} -> knew[i] }), @get_dsd(mem4d_dsd, .{ .tensor_access = |w, c, i|{2, 4, 4} -> ex[20 * c + 12 + 4 * w + i] }));
 }
-noinline fn scores(h: u16, j0: u16, m: u16, t: [*]f32) void {                  // slots j0 .. j0 + m - 1, j0 a multiple of CM
-  const o = f32s(t, m);
-  @fmovs(o, 0.0);
-  @load_to_dsr(g_dst, o, fixed); @load_to_dsr(g_acc, o, fixed);
-  const q = @increment_dsd_offset(@get_dsd(mem4d_dsd, .{ .tensor_access = |c, i|{4, 4} -> pkt[20 * c + i] }), @as(i16, 4 * h), f16);
-  const col = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &pkt), .extent = m });
-  column = @ptrcast([*]f16, &kv[D * j0]);
-  if (m == CM) { @load_to_dsr(g_col, col, walk); @set_dsr_base_addr(g_col, column); @map(mac, q); }            // the dims follow each other
-  else { @load_to_dsr(g_col, col, fixed); @set_dsr_base_addr(g_col, column); @map(mac_step, q); }
+
+// ---- registers ----
+// `walk`: the register goes on to the next words by itself, `keep`: it stays where it is. There are 16 of a kind for the whole program, so some are loaded for one thing and then for another.
+const keep = .{ .save_address = false }; const walk = .{ .save_address = true };
+const x0_d = @get_dsr(dsr_dest, 2); const x0_0 = @get_dsr(dsr_src0, 2); const x1_d = @get_dsr(dsr_dest, 4); const x1_0 = @get_dsr(dsr_src0, 4); const x2_d = @get_dsr(dsr_dest, 6); const x2_0 = @get_dsr(dsr_src0, 6);          // per head: T, w or part
+const k_1 = @get_dsr(dsr_src1, 2); const l_1 = @get_dsr(dsr_src1, 4);          // dims p and p + 8 of the chunk's keys
+const v0_1 = @get_dsr(dsr_src1, 6); const v1_1 = @get_dsr(dsr_src1, 8); const v2_1 = @get_dsr(dsr_src1, 10);                                                // per head: the next slot's values;  v0: also the slots' scales
+// INT8: unpacking two dims of a chunk, both from the same words;  16 slots of values
+const k_d = @get_dsr(dsr_dest, 8); const k_0 = @get_dsr(dsr_src0, 8); const l_d = @get_dsr(dsr_dest, 10); const l_0 = @get_dsr(dsr_src0, 10);
+const a_d = @get_dsr(dsr_dest, 7); const a_0 = @get_dsr(dsr_src0, 7); const a_1 = @get_dsr(dsr_src1, 7); const b_d = @get_dsr(dsr_dest, 9); const b_0 = @get_dsr(dsr_src0, 9); const b_1 = @get_dsr(dsr_src1, 9);
+comptime {
+  if (INT8) {
+    const a = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{128} -> ex[i] }); const b = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{128} -> ex[128 + i] }); const w = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{128} -> kv[i] });
+    @load_to_dsr(a_d, a, keep); @load_to_dsr(a_1, a, keep); @load_to_dsr(b_d, b, keep); @load_to_dsr(b_1, b, keep); @load_to_dsr(a_0, w, walk); @load_to_dsr(b_0, w, walk);
+  }
 }
-var column: [*]f16 = &pkt;
-fn mac_step(x: f16) void { @fmachs(g_dst, g_acc, g_col, x); column = @ptrcast([*]f16, &column[CM]); @set_dsr_base_addr(g_col, column); }
-noinline fn values(h: u16, j0: u16, m: u16, w: [*]u32) void {                  // w [g f32 | w[j] f16]
-  @fmovs(zero16, 0.0);
-  @load_to_dsr(g_dst, zero16, fixed); @load_to_dsr(g_acc, zero16, fixed);
-  @load_to_dsr(g_col, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> pkt[i] }), walk);
-  @set_dsr_base_addr(g_col, @ptrcast([*]f16, &kv[D * (SO + j0)]));
-  @map(mac, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &w[1]), .extent = m }));
-  const a = f32s(@ptrcast([*]f32, &acc[D * h]), D);
-  const g = @ptrcast([*]f32, w);
-  @fmacs(a, a, zero16, g[0]);
+var cur: u16 = 0;                                    // slots the registers of the keys are loaded for
+fn length(m: u16) void {
+  cur = m;
+  const x = f16s(&ex, m);
+  if (INT8) {
+    const y = f16s(@ptrcast([*]f16, &ex[EX / 2]), m);
+    @load_to_dsr(k_1, x, keep); @load_to_dsr(l_1, y, keep); @load_to_dsr(k_d, x, keep); @load_to_dsr(l_d, y, keep); @load_to_dsr(k_0, x, walk); @load_to_dsr(l_0, x, walk);
+  } else { @load_to_dsr(k_1, x, walk); @load_to_dsr(l_1, x, walk); }
 }
-comptime { @comptime_assert(CM < 128 and (CM & (CM - 1)) == 0 and SO % CM == 0); }
+noinline fn heads(x: [*]f16, n: u16, m: u16) void {  // three vectors of m numbers, n words apart
+  const a = f16s(x, m); const b = f16s(@ptrcast([*]f16, &x[n]), m); const c = f16s(@ptrcast([*]f16, &x[2 * n]), m);
+  @load_to_dsr(x0_d, a, keep); @load_to_dsr(x0_0, a, keep); @load_to_dsr(x1_d, b, keep); @load_to_dsr(x1_0, b, keep); @load_to_dsr(x2_d, c, keep); @load_to_dsr(x2_0, c, keep);
+}
+noinline fn scale(s: [*]u16, m: u16) void { @load_to_dsr(v0_1, u16s(s, m), keep); @fmulh(x0_d, x0_0, v0_1); @fmulh(x1_d, x1_0, v0_1); @fmulh(x2_d, x2_0, v0_1); }          // times the slots' scales
+
+// ---- scores ----
+var col: [*]u16 = &kv; var col8: [*]u16 = &kv;       // dims p and p + 8 of a chunk that is not full;  INT8: both are in the first
+var st: u16 = 0;
+fn lo(x: u32) f16 { return @bitcast(f16, @as(u16, x)); }
+fn hi(x: u32) f16 { return @bitcast(f16, @as(u16, x >> 16)); }
+fn dims(x: u32, y: u32, z: u32) void {               // q[h][p] | q[h][p + 8] of the three heads;  the registers walk from p to p + 1
+  if (INT8) { @and16(k_d, k_0, @as(u16, 0xFF00)); @xp162fh(k_d, k_1); @sll16(l_d, l_0, @as(u16, 8)); @xp162fh(l_d, l_1); }
+  @fmach(x0_d, x0_0, k_1, lo(x)); @fmach(x1_d, x1_0, k_1, lo(y)); @fmach(x2_d, x2_0, k_1, lo(z));
+  @fmach(x0_d, x0_0, l_1, hi(x)); @fmach(x1_d, x1_0, l_1, hi(y)); @fmach(x2_d, x2_0, l_1, hi(z));
+}
+fn columns() void { if (INT8) { @set_dsr_base_addr(k_0, col); @set_dsr_base_addr(l_0, col); } else { @set_dsr_base_addr(k_1, col); @set_dsr_base_addr(l_1, col8); } }
+fn dims_step(x: u32, y: u32, z: u32) void {
+  columns();
+  col = @ptrcast([*]u16, &col[st]); if (!INT8) { col8 = @ptrcast([*]u16, &col8[st]); }
+  dims(x, y, z);
+}
+noinline fn scores(j0: u16, slots: u16, m: u16, t: [*]f16) void {              // m of the chunk's slots from j0 on -> t[h][m]
+  if (m != cur) { length(m); }
+  heads(t, m, m);
+  @fmovh(f16s(t, 3 * m), 0.0);
+  const q = @ptrcast([*]u32, &qs);
+  const a = @get_dsd(mem1d_dsd, .{ .base_address = q, .extent = 8 }); const b = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &q[8]), .extent = 8 }); const c = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &q[16]), .extent = 8 });
+  col = @ptrcast([*]u16, &kv[W * j0]);
+  if (!INT8) { col8 = @ptrcast([*]u16, &col[slots << 3]); }
+  if (m == slots) { columns(); @map(dims, a, b, c); } else { st = slots; @map(dims_step, a, b, c); }          // (a full chunk's columns follow each other)
+  if (INT8) { scale(@ptrcast([*]u16, &kv[SK + j0]), m); }
+}
+
+// ---- values ----
+fn slot(x: f16, y: f16, z: f16) void { @fmach(x0_d, x0_0, v0_1, x); @fmach(x1_d, x1_0, v1_1, y); @fmach(x2_d, x2_0, v2_1, z); }
+fn parts() void {
+  const a = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> part[i] }); const b = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> part[16 + i] }); const c = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> part[32 + i] });
+  @load_to_dsr(x0_d, a, keep); @load_to_dsr(x0_0, a, keep); @load_to_dsr(x1_d, b, keep); @load_to_dsr(x1_0, b, keep); @load_to_dsr(x2_d, c, keep); @load_to_dsr(x2_0, c, keep);
+  const row = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> kv[i] });     // (sum says where)
+  @load_to_dsr(v0_1, row, walk); @load_to_dsr(v1_1, row, walk); @load_to_dsr(v2_1, row, walk);
+}
+fn sum(v: [*]u16, x: [*]f16, wh: u16, n: u16) void {                  // n slots at v, their weights at x, x + wh, x + 2 wh
+  @set_dsr_base_addr(v0_1, v); @set_dsr_base_addr(v1_1, v); @set_dsr_base_addr(v2_1, v);
+  const y = @ptrcast([*]f16, &x[wh]); const z = @ptrcast([*]f16, &y[wh]);
+  @map(slot, f16s(x, n), f16s(y, n), f16s(z, n));
+}
+noinline fn values(j0: u16, m: u16, w: [*]u32) void {                          // w [h][g f32 | w[j] f16, m of them, then up to an even number]
+  const all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{48} -> part[i] });
+  @fmovh(all, 0.0);
+  const wh = 2 + ((m + 1) & 0xFFFE);                                           // 16-bit words per head
+  var x = @ptrcast([*]f16, &w[1]);
+  const v = @ptrcast([*]u16, &kv[VAT + W * j0]);
+  if (INT8) {
+    heads(x, wh, m); scale(@ptrcast([*]u16, &kv[SV + j0]), m);
+    parts();
+    @set_dsr_base_addr(a_0, v); @set_dsr_base_addr(b_0, v);
+    var left = m;
+    while (true) {                                   // 16 slots at a time
+      @and16(a_d, a_0, @as(u16, 0xFF00)); @xp162fh(a_d, a_1); @sll16(b_d, b_0, @as(u16, 8)); @xp162fh(b_d, b_1);
+      sum(@ptrcast([*]u16, &ex), x, wh, if (left < 16) left else 16);
+      if (left <= 16) { break; }
+      left -= 16; x = @ptrcast([*]f16, &x[16]);
+    }
+  } else { parts(); sum(v, x, wh, m); }
+  var p = @ptrcast([*]f32, &ex);
+  @fh2s(@get_dsd(mem1d_dsd, .{ .base_address = p, .extent = 48 }), all);
+  var o = @ptrcast([*]f32, &acc); var g = @ptrcast([*]f32, w);
+  const gw = wh >> 1;
+  var i: u16 = 0;
+  while (i < 3) : (i += 1) {
+    const d = @get_dsd(mem1d_dsd, .{ .base_address = o, .extent = D });
+    @fmacs(d, d, @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = D }), g[0]);
+    o = @ptrcast([*]f32, &o[D]); p = @ptrcast([*]f32, &p[D]); g = @ptrcast([*]f32, &g[gw]);
+  }
+}
+
+// ---- its keys and values into slot j of the pass that begins at slot `base`.  INT8: acc and part are used for it, so acc has to be cleared afterwards ----
+noinline fn store(base: u16, j: u16) void {
+  const c0 = j & ~(CM - 1);
+  const col = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &kv[W * (base + c0) + (j - c0)]), .extent = W, .stride = @as(i8, step(c0)) });
+  const at = base + j;
+  if (INT8) {
+    kv[SK + at] = code(&knew);
+    const hi = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> n8[i] }); const lo = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> n8[8 + i] });
+    @sll16(hi, hi, @as(u16, 8)); @and16(lo, lo, @as(u16, 0xFF)); @or16(col, hi, lo);
+    kv[SV + at] = code(@ptrcast([*]f16, &knew[D]));
+    const n = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> n8[i] });
+    const row = u16s(@ptrcast([*]u16, &kv[VAT + ((at & 0xFFF0) << 3) + ((at & 7) << 4)]), D);
+    if ((at & 8) == 0) { @and16(row, row, @as(u16, 0xFF)); @sll16(n, n, @as(u16, 8)); } else { @and16(row, row, @as(u16, 0xFF00)); @and16(n, n, @as(u16, 0xFF)); }
+    @or16(row, row, n);
+  } else {
+    @fmovh(col, f16s(&knew, D));
+    @fmovh(f16s(@ptrcast([*]f16, &kv[VAT + W * at]), D), f16s(@ptrcast([*]f16, &knew[D]), D));
+  }
+}
+const NC: u16 = if (INT8) 16 else 1;
+var n8: [NC]i16 align(4) = @zeros([NC]i16);          // the codes
+fn larger(comptime n: u16) void {
+  const lo = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> part[i] });
+  @fmaxh(lo, lo, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> part[@as(i16, n) + i] }));
+}
+noinline fn code(x: [*]f16) u16 {                    // x[16] -> n8, 16 s (its bits)
+  const y = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NC} -> acc[i] });
+  @fh2s(y, f16s(x, NC));
+  @fabsh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NC} -> part[i] }), f16s(x, NC));
+  larger(8); larger(4); larger(2); larger(1);
+  var s = part[0] * 0.12598425196850394;              // 16 / 127
+  if (s < 0.00006103515625) { s = 0.00006103515625; }
+  const r = fm.inverse(@as(f32, s)) * 16.0;
+  @fmuls(y, y, r);
+  @fs2xp16(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NC} -> n8[i] }), y);
+  return @bitcast(u16, s);
+}
+comptime { @comptime_assert(CM < 128 and (CM & (CM - 1)) == 0 and SP % 16 == 0); }

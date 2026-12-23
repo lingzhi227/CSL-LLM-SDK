@@ -6,7 +6,7 @@
 // A slice, 16 inputs x 8 outputs (gate of 4 channels, up of 4 channels), AS = 66 words:  codes[i 8][o 8], a: input i, b: input i + 8;   exponents[2]: word g, nibble k from the top: output 4 g + k
 // B slice, 4 channels x 16 outputs, BS = 36 words:                                        codes[c 2][o 16], a: channel c, b: channel c + 2;  exponents[4]: word g, nibble k: output 4 g + k
 //
-// expand_a(at, half): tile[input 16][expert 8][output 8] = number 2^-8 of the chosen experts' slices at w[at ..], of the first or the last four.  scale_a(acc): acc[e][o] times 2^n, in the exponent field (a sum of zero becomes 2^(n - 127): nothing).
+// expand_a(at, half): tile[input 16][expert 8][output 8] = number 2^-8 of the chosen experts' slices at w[at ..], of the first or the last four.  scale_a(acc, to): to[e][o] f32 = the f16 sums acc[e][o] times 2^n, in the exponent field (a sum of zero becomes 2^(n - 127): nothing).
 // expand_b(at): tile[channel 4][expert 8][output 16] = number 2^(n - 8), exact.      Both carry 2^7 more than the true weight.
 param EX: u16;                       // experts held, a power of two: an id is taken modulo it
 param ids: [*]u32;                   // 8 bytes, rank 0 first
@@ -90,10 +90,11 @@ noinline fn expand_a(at: u16, half: u16) void {         // (unpack for four expe
   @set_dsr_base_addr(a_d, pa); @and16(a_d, v_src, @as(u16, 0xBF80));
 }
 const a_d = @get_dsr(dsr_dest, 9); const a_s = @get_dsr(dsr_src0, 9); const a_t = @get_dsr(dsr_src1, 9); const a_xs = @get_xdsr(8);
-noinline fn scale_a(acc: [*]f32) void {
+noinline fn scale_a(acc: [*]f16, to: [*]f32) void {
+  @fh2s(@get_dsd(mem1d_dsd, .{ .base_address = to, .extent = 64 }), @get_dsd(mem1d_dsd, .{ .base_address = acc, .extent = 64 }));
   @load_to_dsr_xdsr_sr(v_src, v_xs, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |e, g|{K, 2} -> tile[1024 + AS_I * e + 64 + g] }), .{ .save_address = false });
   nibbles(16, 3);
-  const h = @ptrcast([*]u16, acc);
+  const h = @ptrcast([*]u16, to);
   const hi = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &h[1]), .extent = 64, .stride = 2 });
   @add16(hi, hi, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> mult[4 + i] }));
 }

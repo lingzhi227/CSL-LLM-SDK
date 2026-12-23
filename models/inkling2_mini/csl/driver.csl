@@ -3,7 +3,7 @@
 // It sends [token | tag] to the table PEs; the token's embedding goes into the first region, the tag travels with it. A result [logit, token, runner-up's logit] comes back from the two halves of the pick column, one per
 // position that wants one, in order. The host writes the prompt and ctl, launches f_run, which returns at once, polls cnt and reads log: it is not in the loop.
 //
-// Positions go in as waves of 1 to 8; the tag: bits 0 - 19 position, 22 - 25 positions of the wave less one, 26 no result wanted.
+// Positions go in as waves of 1 to 8; the tag: bits 0 - 19 position, 22 - 25 positions of the wave less one, 26 no result wanted, 27 snapshot, 28 back to the snapshot.
 // Turn: the prompt but its last token, in waves of WP, without results. Then waves [known token | guesses]: the result of the known token is the text's next token. If it is the first guess, the second result counts too,
 //   and so on. At the first difference the results that the wave still owes (`stale`) are ignored when they come, and the next wave, from the right token on and at its position, goes out at once.
 //   The regions need no other word: what was written for a position is written again. The output does not depend on guesses.
@@ -11,9 +11,10 @@
 //   Their number: 1 at first and after a wrong one, twice as many after a wave that was right to its end, at most GM and never more than the turn can use.
 // The turn ends at a stop token, after max_new tokens, or with the next token when the host sets ctl[0]. The last token is not fed: the next turn's prompt starts with it. max_new = 0: the prompt goes in whole, without a
 //   result, and the turn is over when it has left (a prompt longer than the buffer goes in as several turns).
-// The host gives every turn its position and the two tokens before it, so to go back is only to say so.
+// The host gives every turn its position and the two tokens before it, so to go back a few positions is only to say so. To go back further, the wafer must have made a snapshot at that position (docs/pool.md, the way back):
+//   ctl[12] goes into the tag of the turn's first position, bit 27: make it, bit 28: go back to it.
 //
-// Host symbols: prompt (u32);  ctl (u32): [halt, tokens of the prompt, max_new, position, token before it, the one before that, WP, GM, 4 stop tokens];
+// Host symbols: prompt (u32);  ctl (u32): [halt, tokens of the prompt, max_new, position, token before it, the one before that, WP, GM, 4 stop tokens, tag bits of the first position];
 //   cnt (u32): [results that came, tokens generated, done, TSC at the turn's start, waves, guesses fed, guesses right, position of the next turn, TSC at its end];  log (u32): per generated token [token, logit, runner-up's logit, TSC], a ring of LMAX.
 //   The log's entry is written before cnt[1], cnt[2] after everything else: when the host sees `done` it reads cnt again.
 param memcpy_params;
@@ -29,10 +30,10 @@ const ard = @import_module("../../../framework/csl/lib/reduce_op.csl", .{ .cfg =
 
 const G: u16 = 7;                                    // guesses of a wave at most
 const MARK: u32 = 0x10000000;                        // csl/lookup.csl
-const HALT: u16 = 0; const NPROMPT: u16 = 1; const MAX_NEW: u16 = 2; const POSITION: u16 = 3; const BEFORE: u16 = 4; const WP: u16 = 6; const GM: u16 = 7; const STOPS: u16 = 8;
+const HALT: u16 = 0; const NPROMPT: u16 = 1; const MAX_NEW: u16 = 2; const POSITION: u16 = 3; const BEFORE: u16 = 4; const WP: u16 = 6; const GM: u16 = 7; const STOPS: u16 = 8; const FLAGS: u16 = 12;
 const RESULTS: u16 = 0; const NEW: u16 = 1; const DONE: u16 = 2; const START: u16 = 3; const WAVES: u16 = 4; const FED: u16 = 5; const RIGHT: u16 = 6; const NEXT: u16 = 7; const END: u16 = 8;
 var prompt = @zeros([PMAX]u32);
-var ctl = @zeros([12]u32);
+var ctl = @zeros([13]u32);
 var cnt = @zeros([9]u32);
 var log = @zeros([4 * LMAX]u32);
 var prompt_ptr: [*]u32 = &prompt; var ctl_ptr: [*]u32 = &ctl; var cnt_ptr: [*]u32 = &cnt; var log_ptr: [*]u32 = &log;
@@ -60,8 +61,10 @@ var busy: bool = false;                              // a wave is on its way out
 var waiting: bool = false;                           // the next one is known already
 var reading: bool = false;                           // the prompt is going in
 var fed: u16 = 0;                                    // tokens of the prompt that have
+var flags: u32 = 0;                                  // for the tag of the turn's first position
 fn send(n: u16) void {
   busy = true;
+  wave[1] |= flags; flags = 0;
   cnt[WAVES] += 1;
   @mov32(@set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(res.oq_id) }), 2 * n), @get_dsd(mem1d_dsd, .{ .base_address = &wave, .extent = 2 * n }),
          .{ .async = true, .ut_id = @get_ut_id(res.ut_id), .activate = t_id });
@@ -210,7 +213,7 @@ fn f_run() void {
   cnt[START] = now();
   text = ctl[POSITION];
   known[0] = ctl[BEFORE]; known[1] = ctl[BEFORE + 1]; known[2] = 0xFFFFFFFF;
-  fed = 0; want = 1; reading = true;
+  fed = 0; want = 1; reading = true; flags = ctl[FLAGS];
   @activate(@get_local_task_id(res.t_go));
   sys_mod.unblock_cmd_stream();
 }

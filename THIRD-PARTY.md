@@ -35,7 +35,7 @@ directory has the licence text and a note of the origin.
 ## Data in the records
 
 * The long test prompts in the models' `evidence/` are built from Python's documentation and standard-library sources (PSF License), stored as token ids; some records
-  quote short passages of them.
+  quote short passages of them. Inkling 2 Mini's long prompts (`models/inkling2_mini/tests/long`) are source files of this project's own engines.
 * `disaggregation/sim/loads*/` are sampled from public agent traces: TraceLab and GitHub Copilot (CC BY 4.0) and Mooncake's ToolAgent trace (Apache 2.0); the
   attribution is in [disaggregation/docs/sizing.md](disaggregation/docs/sizing.md). The traces themselves are fetched by `disaggregation/data/get_traces.sh`.
 * `disaggregation/data/gpu/b1-answers-001.json.gz` holds GPT-OSS-120B's answers to SPEED-Bench questions, with the questions' ids, categories and source URLs, not their text.

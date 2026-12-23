@@ -216,7 +216,7 @@ def with_stub(a, chat):
         check("inkling start", r.returncode == 0, r.stdout.strip())
         try:
             api = Api(f"http://127.0.0.1:{inkling('port').stdout.strip()}", inkling("key").stdout.strip())
-            for _ in range(200):
+            for _ in range(1200):                                      # (a busy machine takes its time)
                 try:
                     if api.call("/health")[1]["status"] == "ready": break
                 except ConnectionError: pass

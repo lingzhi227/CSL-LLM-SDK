@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Random attention layers of one KV head and what the mid PEs would send at every step, for tests/test_pool.py (numpy only).
 
-    python3 -m models.inkling2_mini.tests.make_pool [--n 1300]          the twin against ref/model.py's attention, no device. Once as the device computes, once with f32 in the place of its 16-bit numbers:
+    python3 -m models.inkling2_mini.tests.make_pool [--n 1300]          the twin against ref/model.py's attention, no device. Once as the device computes, once with f32 in the place of its 16-bit numbers and 8-bit codes:
                                                                           the first error is the formats' (keys, values, queries, weights), the second the arithmetic's (the polynomial of 2^x)
 """
 import argparse
@@ -64,7 +64,7 @@ def main():
     n = a.parse_args().n
     c = Config(D=D, QH=3, KVH=1)
     ok = True
-    for full in (False, True):
+    for full, bits in ((False, 16), (True, 16), (True, 8)):
         rng = np.random.default_rng(5)
         L = layer(rng, full)
         l = 5 if full else 4
@@ -78,7 +78,7 @@ def main():
             cfg = c
             def __call__(self, name): return T(w[name[len(pre):]])
         reg = ColorRegistry()
-        pool = Pool(list(range(GROUP)), 1, reg, reg.alloc("link", 2, scope=Scope("link", (Region(0, 0, GROUP, 2),))), (full,), old=(8, 64, 16) if full else ())
+        pool = Pool(list(range(GROUP)), 1, reg, reg.alloc("link", 2, scope=Scope("link", (Region(0, 0, GROUP, 2),))), (full,), old=(8, 64, 16, bits) if full else ())
         inp = Inputs([L])
         m, twins = Model(W(), "golden"), [Head(pool, [L], inp.ka, half=t) for t in (np.float16, F32)]
         n_, err, clips, peak = n, [], 0, 0.0                                                             # (a full layer: from EXT on the old pool has the older positions)
@@ -96,8 +96,8 @@ def main():
                 e.append(np.abs(mine.reshape(-1) - g).max() / np.abs(g).max())
             err.append(e); clips += int(rec["n5"][0] > 512) + int(rec["n5"][3] > 512); peak = max(peak, float(np.abs(rec["y"][np.broadcast_to(rec["seen"][:, None], rec["y"].shape)]).max()))
         err = np.array(err)
-        print(f"{'full' if full else 'window'}: {n_} positions, relative error median {np.median(err[:, 0]):.1e}, largest {err[:, 0].max():.1e}; with f32 instead of f16 largest {err[:, 1].max():.1e}; {clips} clipped q0 or k; largest |score log2 e| {peak:.1f}")
-        ok &= err[:, 0].max() < 1e-2 and err[:, 1].max() < 3e-4
+        print(f"{f'full, old pool with {bits} bits' if full else 'window'}: {n_} positions, relative error median {np.median(err[:, 0]):.1e}, largest {err[:, 0].max():.1e}; with f32 instead of f16 largest {err[:, 1].max():.1e}; {clips} clipped q0 or k; largest |score log2 e| {peak:.1f}")
+        ok &= err[:, 0].max() < (1e-2 if bits == 16 else 2e-2) and err[:, 1].max() < 3e-4
     print("OK" if ok else "WRONG")
     return not ok
 

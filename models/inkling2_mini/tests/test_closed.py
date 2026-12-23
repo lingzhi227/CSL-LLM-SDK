@@ -4,6 +4,8 @@
     framework/tools/alcf_job.py submit NAME --layout hw/inkling2_mini-closed/layout.csl --channels 8 --test "models/inkling2_mini/tests/test_closed.py --dir hw/inkling2_mini-closed"
 
 Random layers write random text, in which the lookup finds nothing: to have right guesses as well, a turn's prompt may repeat what the twin would write (REPEAT).
+The way back (docs/pool.md): some turns go back to the last snapshot, further than the convolutions' histories and the ring's spare slots reach. The twin knows nothing of snapshots: it reads the shortened text from the
+beginning. --no-back leaves the tag bit out: the same turns must then differ (is the test able to see the fault?).
 """
 import argparse
 import json
@@ -25,7 +27,7 @@ from models.inkling2_mini.tests.make_vocab import Small                   # noqa
 from models.inkling2_mini.tests.small_wafer import SmallWafer             # noqa: E402
 
 p = argparse.ArgumentParser()
-p.add_argument("--dir", required=True); p.add_argument("--threads", type=int, default=8); p.add_argument("--mode", choices=["sim", "hw"], default="sim"); p.add_argument("--artifact"); p.add_argument("--limit", type=float, default=30)
+p.add_argument("--dir", required=True); p.add_argument("--threads", type=int, default=8); p.add_argument("--mode", choices=["sim", "hw"], default="sim"); p.add_argument("--artifact"); p.add_argument("--limit", type=float, default=30); p.add_argument("--no-back", action="store_true")
 a = p.parse_args()
 w = plan_from_json(json.loads((Path(a.dir) / "plan.json").read_text()))
 m, voc = SmallWafer(w), Small(w.vocab)
@@ -44,11 +46,19 @@ class Model:
         for q in [q for q in self.fed if q > position]: del self.fed[q]
         return self.fed[position][1]
 
+    def read(self, text):
+        m.reset(); self.fed = {}
+        for i, t in enumerate(text): self.step(t, i)
+
 
 model = Model()
 bits = lambda x: int(np.array(x, F32).view(np.uint32))
 tw = vref.Driver(model.step)
-TURNS = [("plain", [5, 9, 2, 6], 8, 2, 0), ("guesses", [7, 1], 10, 6, 7), ("again, plain", [7, 1, 3], 6, 8, 0), ("no output", [3, 1, 4, 1, 5, 9, 2], 0, 3, 0), ("repeated text", None, 12, 6, 7)]
+TURNS = [("plain", [5, 9, 2, 6], 8, 2, 0, ""), ("guesses", [7, 1], 10, 6, 7, ""), ("again, plain", [7, 1, 3], 6, 8, 0, ""), ("no output", [3, 1, 4, 1, 5, 9, 2], 0, 3, 0, ""),
+         ("snapshot, then an answer", [6], 20, 6, 7, "snapshot"), ("back, no output", [6, 8, 2], 0, 2, 0, "back"), ("snapshot 3 positions later", [5], 16, 6, 0, "snapshot"),
+         ("back, an answer", [5, 7], 6, 6, 7, "back"), ("back once more, one token", [4], 16, 6, 7, "back"), ("repeated text", None, 12, 6, 7, "")]
+FLAGS = {"": 0, "snapshot": engine.SNAPSHOT, "back": 0 if a.no_back else engine.BACK}
+mark = 0
 dev, ok = Device(a.artifact if a.mode == "hw" else Path(a.dir) / "out", a.mode, a.threads), True
 try:
     wf = WaferOnDevice(dev, w)
@@ -57,13 +67,15 @@ try:
     s.load(lambda x, y: voc.emb[x:y], lambda x, y: voc.head[x:y], voc.wn, voc.scale, voc.count)
     wf.start()
     log("loaded")
-    for name, prompt, new, wp, gm in TURNS:
+    for name, prompt, new, wp, gm, flag in TURNS:
+        if flag == "back": tw.go_back(mark); model.read(tw.text)
         pos = len(tw.text)
+        if flag == "snapshot": mark = pos
         if prompt is None: prompt = [*tw.text[5:15], *tw.text[5:15]]
         for i, t in enumerate(prompt[:-1] if new else prompt): model.step(t, pos + i)
         before = tuple(([vref.NONE] * 2 + tw.text)[:-3:-1])
         t = tw.turn(prompt, new, (), wp, gm)
-        s.start_turn(prompt, new, pos, before, (), wp, gm)
+        s.start_turn(prompt, new, pos, before, (), wp, gm, FLAGS[flag])
         start = time.time()
         while not (c := s.counters())[engine.DONE]:
             if time.time() - start > a.limit: log(str(s.state())); wf.state(np.zeros(1)); sys.exit("STALL")

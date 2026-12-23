@@ -1,0 +1,100 @@
+{
+ "what": "lead of token 150942 (Hanoi) over 153048 (Quito) in the raw logits at position 31,804 + filler_tokens of needles32k",
+ "texts": [
+  {
+   "filler_tokens": 0,
+   "exact": -23.1,
+   "wafer": 8.3
+  },
+  {
+   "filler_tokens": 1,
+   "exact": -12.3,
+   "wafer": -14.9
+  },
+  {
+   "filler_tokens": 2,
+   "exact": -20.4,
+   "wafer": -14.9
+  },
+  {
+   "filler_tokens": 3,
+   "exact": -21.4,
+   "wafer": -19.3
+  },
+  {
+   "filler_tokens": 5,
+   "exact": -12.9,
+   "wafer": -18.1
+  },
+  {
+   "filler_tokens": 8,
+   "exact": -7.2,
+   "wafer": -17.4
+  },
+  {
+   "filler_tokens": 13,
+   "exact": -15.6,
+   "wafer": -17.1
+  },
+  {
+   "filler_tokens": 16,
+   "exact": -18.9,
+   "wafer": -15.3
+  },
+  {
+   "filler_tokens": 24,
+   "exact": -20.7,
+   "wafer": -9.8
+  },
+  {
+   "filler_tokens": 40,
+   "exact": -22.4,
+   "wafer": -15.5
+  },
+  {
+   "filler_tokens": 64,
+   "exact": -26.0,
+   "wafer": -20.5
+  },
+  {
+   "filler_tokens": 100,
+   "exact": -16.0,
+   "wafer": -11.6
+  },
+  {
+   "filler_tokens": 162,
+   "exact": -15.1,
+   "wafer": -13.7
+  },
+  {
+   "filler_tokens": 200,
+   "exact": -12.1,
+   "wafer": -14.9
+  },
+  {
+   "filler_tokens": 324,
+   "exact": -17.9,
+   "wafer": -7.9
+  },
+  {
+   "filler_tokens": 400,
+   "exact": -9.5,
+   "wafer": -3.5
+  },
+  {
+   "filler_tokens": 500,
+   "exact": 18.3,
+   "wafer": 12.6
+  },
+  {
+   "filler_tokens": 648,
+   "exact": 14.7,
+   "wafer": -13.7
+  },
+  {
+   "filler_tokens": 720,
+   "exact": 23.6,
+   "wafer": 18.9
+  }
+ ]
+}

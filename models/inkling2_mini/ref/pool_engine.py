@@ -5,7 +5,7 @@ Axes: s slice, c column of a slice, p page, j slot, h query head, i dim of a sli
 """
 import numpy as np
 
-from models.inkling2_mini.host.arith import F16, F32, U32, exps, exps_any, fmac, fold, inverse, line_sum
+from models.inkling2_mini.host.arith import F16, F32, F64, U32, exps, exps_any, fmac, fold, inverse, line_sum
 from ..gen.pool import GROUP, column_of
 from ..gen.pool_data import taps
 
@@ -21,6 +21,18 @@ def rsqrt(x):
     return y
 
 
+def tau(t):
+    """csl/tau.csl"""
+    n = F32(t + 1)
+    if n <= F32(8192): return F32(1)
+    x = F32(n * F32(2. ** -13))
+    b = int(np.array(x).view(U32))
+    k, f = (b >> 23) - 127, F32(np.array((b & 0x7FFFFF) | 0x3F800000, U32).view(F32) - F32(1))
+    p = f * F32(0.0032151868597739613)
+    for c in (-0.01360437147785381, 0.0289455315533038, -0.04919007761992521, 0.09994944008555486): p = (p + F32(c)) * f
+    return F32(F32(F32(k) * F32(0.06931471805599453) + p) + F32(1))
+
+
 def sigmoid(z):
     """csl/lib/vexp2.csl"""
     d = F32(1) + exps_any(np.maximum(np.asarray(z, F32), F32(-80)) * -CEXP)
@@ -29,8 +41,9 @@ def sigmoid(z):
     return y
 
 
-def weights(y, fv, half=F16):
+def weights(y, fv, half=F16, cut=False):
     """csl/rweights.csl for all pages: y [p][h][j], fv [p][j] -> g [p][h], w [p][h][j] f16, l [p][h]"""
+    if cut: y = np.minimum(y, F32(100))
     e = exps(np.maximum(y, YMIN))
     l = fold(e)
     k = (l.view(U32) >> 23).astype(np.int64) - 127
@@ -38,13 +51,44 @@ def weights(y, fv, half=F16):
     return two(k - PS), ((e * fv[:, None]) * two(PS - k)[..., None]).astype(half), l
 
 
-def chunk_weights(y, fv, cm, half=F16):
-    """csl/oweights.csl: y, fv [.., m], scores times log2 e and factors of a chunk -> g [..], w [.., m], the sum [..] (over cm values, zeros behind the m)"""
-    e = exps(np.maximum(y, YMIN))
+def chunk_weights(y, fv, cm, half=F16, int8=False, seen=True):
+    """csl/oweights.csl: y, fv [.., m], scores times log2 e and factors of a chunk -> g [..], w [.., m], the sum [..] (over cm values, zeros behind the m). seen: which of the m there are (all pages together)"""
+    ps, pg = (-1, 11) if int8 else (5, 5)
+    e = np.where(seen, exps(np.maximum(y, YMIN)), F32(0))
     l = fold(np.concatenate([e, np.zeros((*e.shape[:-1], cm - e.shape[-1]), F32)], -1))
-    k = (np.asarray(l).view(U32) >> U32(23)).astype(np.int64) - 127
+    k = np.where(l > 0, (np.asarray(l).view(U32) >> U32(23)).astype(np.int64) - 127, 0)
     two = lambda x: ((x + 127) << 23).astype(U32).view(F32)
-    return two(k - PS), ((e * fv) * two(PS - k)[..., None]).astype(half), l
+    return two(k - pg), ((e * fv) * two(ps - k)[..., None]).astype(half), l
+
+
+def mach(a, b, x):
+    """a + b x with one rounding to the type of a: f16 @fmach, f32 for a pool without the formats' errors"""
+    return (np.asarray(a, F64) + np.asarray(b, F64) * np.asarray(x, F64)).astype(np.asarray(a).dtype)
+
+
+def codes(x):
+    """csl/oscan.csl, INT8: x [.., 16] f16 -> codes [.., 16] i16, 16 s f16"""
+    s = np.maximum(np.abs(x).max(-1) * F16(0.12598425196850394), F16(0.00006103515625))
+    return np.rint(x.astype(F32) * (inverse(s.astype(F32)) * F32(16))[..., None]).astype(np.int16), s
+
+
+def old_scores(K, q):
+    """csl/oscan.csl: K (f16 [.., slot, 16], or codes and 16 s [.., slot]), q [.., 16] f16 (no axis of slots) -> T [.., slot] f16"""
+    if isinstance(K, tuple): c, s = K; k, q = (c * 256).astype(F16), q * F16(2. ** -12)
+    else: k, s = K, None
+    T = np.zeros(k.shape[:-1], k.dtype)
+    for p in range(8):
+        for i in (p, p + 8): T = mach(T, k[..., i], q[..., None, i])
+    return T if s is None else T * s
+
+
+def old_values(V, w):
+    """csl/oscan.csl: V like K above, w [.., slot] f16 -> part [.., 16] f16"""
+    if isinstance(V, tuple): v, w = (V[0] * 256).astype(F16), w * V[1]
+    else: v = V
+    o = np.zeros(np.broadcast_shapes(v.shape[:-2], w.shape[:-1]) + (16,), v.dtype)
+    for j in range(v.shape[-2]): o = mach(o, v[..., j, :], w[..., j, None])
+    return o
 
 
 def chain(parts):
@@ -71,10 +115,19 @@ class Head:
         self.K, self.V = np.zeros((2, n, 8, self.P, self.S, 16), half)
         self.fk, self.fv = np.zeros((2, n, self.P, self.S), F32)
         self.PO, self.SP, self.CM, self.tree = 4 * pool.L, pool.SP, pool.CM, pool.tree if pool.L else None                    # old pool: pages, slots per pass, of a chunk
+        self.int8 = pool.bits == 8 and half == F16
         if pool.L:
-            self.oK, self.oV = np.zeros((2, pool.passes, 8, self.PO, self.SP, 16), half)
+            z = np.zeros((pool.passes, 8, self.PO, self.SP, 16), half)
+            self.oK, self.oV = ((np.zeros(z.shape, np.int16), np.zeros(z.shape[:-1], F16)) if self.int8 else z.copy() for _ in "kv")          # as the device's memory begins: scales 0 (not codes()'s least one)
             self.ofk, self.ofv = np.zeros((2, pool.passes, self.PO, self.SP), F32)
         self.cols = np.array([[column_of(s, c) for c in range(4)] for s in range(8)])
+
+    def form(self, x): return codes(x) if self.int8 else x.copy()
+
+    def fill_old(self, rng, size=2):
+        """random keys, values and factors in all slots of the old pool (tests)"""
+        self.oK, self.oV = (self.form((rng.standard_normal((len(self.ofk), 8, self.PO, self.SP, 16), F32) * F32(size)).astype(F16)) for _ in "kv")
+        self.ofk, self.ofv = (rng.uniform(.3, 1, self.ofk.shape).astype(F32) for _ in "kv")
 
     def step(self, app, layer, pos, r, sums):
         """sums [36][32] f32, r (rq, rk, rv) -> what goes up, [36][12] f16, and intermediate values"""
@@ -101,12 +154,12 @@ class Head:
         n5 = chain([head[s] for s in range(4)]) + chain([head[s] for s in (7, 6, 5, 4)])
         sig = sigmoid(y[..., 12:24])                                                                                      # [s][c][h 3][4]
         # ---- band: softmax columns ----
-        tau = F32(1)
+        grow = tau(pos) if L.full else F32(1)
         z = sums[16:19] * rq
         rel = np.zeros((3, 16), half)
-        for h in range(3): rel[h] = (z[h, :16] * F32(clip(fold(z[h, :16] * z[h, :16]), 64, 8) * F32(tau * CEXP))).astype(half)
+        for h in range(3): rel[h] = (z[h, :16] * F32(clip(fold(z[h, :16] * z[h, :16]), 64, 8) * F32(grow * CEXP))).astype(half)
         sink = exps_any(np.minimum(z[[0, 1, 2], 16] * CEXP, F32(110)))
-        sc = F32(tau * F32(0.12751743082459868))
+        sc = F32(grow * F32(0.12751743082459868))
         fq = np.array([clip(n5[h], 512, 22.627416997969522) * sc for h in range(3)], F32)
         fk, fv = clip(n5[3], 512, 22.627416997969522), rsqrt(F32(F32(n5[4] * F32(0.0078125)) + F32(1e-6)))
         # ---- ring ----
@@ -125,7 +178,7 @@ class Head:
         arm = lambda a: (chain([a[s] for s in range(4)]), chain([a[s] for s in (7, 6, 5, 4)]))
         (tw, te), (bw, be) = arm(T), arm(B)
         y = (tw + te) * F + (bw + be)
-        g, w, l = weights(y, self.fv[app], half)
+        g, w, l = weights(y, self.fv[app], half, L.full and pos >= 30000)
         old = self.old_sums(app // self.LA, pos, seg, fq, fk, fv) if L.full and self.PO else None
         lines = lambda a, c, i: chain(([old[i][c]] if old else []) + [a[4 * k + c] for k in reversed(range(P // 4))])       # up the column: the old pool's sums, the ring's from the last line on
         acc = np.zeros((8, P, 3, 16), F32)
@@ -149,29 +202,26 @@ class Head:
     def old_sums(self, ps, pos, seg, fq, fk, fv):
         """The old pool in one step: stores the position; the sums of the positions <= pos - win: ([c][s][h][i], [c][h]) per column, or None if there is none"""
         PO, SP, CM, half = self.PO, self.SP, self.CM, self.half
-        K, V = self.oK[ps], self.oV[ps]
         p0, j0 = pos % PO, pos // PO
-        K[:, p0, j0], V[:, p0, j0], self.ofk[ps, p0, j0], self.ofv[ps, p0, j0] = seg[:, 3], seg[:, 4], fk, fv
+        for held, x in ((self.oK, seg[:, 3]), (self.oV, seg[:, 4])):
+            if self.int8: held[0][ps, :, p0, j0], held[1][ps, :, p0, j0] = codes(x)
+            else: held[ps, :, p0, j0] = x
+        self.ofk[ps, p0, j0], self.ofv[ps, p0, j0] = fk, fv
         e = pos - self.win
         if e < 0: return None
         n = e // PO + (np.arange(PO) <= e % PO)                                                                          # [p] visible slots: the first ones
+        part_of = lambda held, c: tuple(x[ps, :, :, c:c + CM] for x in held) if self.int8 else held[ps, :, :, c:c + CM]       # [s][p][j]..
         acc, l = np.zeros((PO, 8, 3, 16), F32), np.zeros((PO, 3), F32)
         for c in range(0, int(n.max()), CM):
-            m = np.clip(n - c, 0, CM)[:, None] > np.arange(CM)                                                            # [p][j]
+            K, V, C = part_of(self.oK, c), part_of(self.oV, c), min(CM, SP - c)
+            m = np.clip(n - c, 0, CM)[:, None] > np.arange(C)                                                             # [p][j]
             for h in range(3):
-                k, v = K[:, :, c:c + CM].astype(F32), V[:, :, c:c + CM].astype(F32)
-                T = np.zeros((8, PO, CM), F32)
-                for i in range(16): T = T + k[..., i] * seg[:, None, h, i, None].astype(F32)
+                T = old_scores(K, seg[:, None, h]).astype(F32)
                 y = ((chain([T[s] for s in range(4)]) + chain([T[s] for s in (7, 6, 5, 4)])) * self.ofk[ps, :, c:c + CM]) * fq[h]
-                x = np.where(m, exps(np.maximum(y, YMIN)), F32(0))
-                t = fold(x)
-                q = np.where(t > 0, (t.view(U32) >> 23).astype(np.int64) - 127, 0)
-                two = lambda a: ((a + 127) << 23).astype(U32).view(F32)
-                w = ((x * self.ofv[ps, :, c:c + CM]) * two(PS - q)[:, None]).astype(half).astype(F32)
-                part = np.zeros((8, PO, 16), F32)
-                for j in range(CM): part = part + v[:, :, j] * w[None, :, j, None]
+                g, w, t = chunk_weights(y, self.ofv[ps, :, c:c + CM], CM, half, self.int8, m)
+                part = old_values(V, w[None]).astype(F32)
                 some = m[:, 0]
-                acc[:, :, h] = np.where(some[:, None, None], fmac(acc[:, :, h], part.transpose(1, 0, 2), two(q - PS)[:, None, None]), acc[:, :, h])
-                l[:, h] = l[:, h] + t
+                acc[:, :, h] = np.where(some[:, None, None], fmac(acc[:, :, h], part.transpose(1, 0, 2), g[:, None, None]), acc[:, :, h])
+                l[:, h] = np.where(some, l[:, h] + t, l[:, h])
         up = lambda a, c: line_sum(self.tree, a[c::4], list(range(PO // 4)))
         return [up(acc, c) for c in range(4)], [up(l, c) for c in range(4)]
