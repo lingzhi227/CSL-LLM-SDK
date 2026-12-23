@@ -1,3 +1,3 @@
-@runs/serve-hw-001/accept/document-text.txt
+@accept/document-text.txt
 Which of the three codes belongs to the archive room? Answer with the code only.
 And what does the text say about the KV pool? Two sentences.

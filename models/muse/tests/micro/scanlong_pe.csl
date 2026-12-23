@@ -1,0 +1,39 @@
+// csl/scan.csl scores_long on one PE: a block of slots, keys dim after dim, and a chunk of the block on its way, with the cycles (run_scanlong.py)
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const tsc = @import_module("<time>");
+const NH: u16 = 16; const LB: u16 = 48; const CM: u16 = 16;
+const sc = @import_module("../../csl/scan.csl", .{ .NH = NH, .CM = CM, .PRE = 5.9604645e-8, .LB = LB });
+const PK: u16 = 10 * (NH + 2);
+var inp: [PK]u32 align(16) = @zeros([PK]u32);
+var k: [16 * LB]f16 align(16) = @zeros([16 * LB]f16);
+var cfg = @zeros([5]u32);                            // words between dims, first slot, slots;  the chunk taken out: first slot, slots
+var s: [LB * NH]f32 align(16) = @zeros([LB * NH]f32);
+var c: [CM * NH]f32 align(16) = @zeros([CM * NH]f32);
+var s1: [CM * NH]f32 align(16) = @zeros([CM * NH]f32);
+var tm = @zeros([8]u32);
+var c4: [CM * NH]f32 align(16) = @zeros([CM * NH]f32); var c4_ptr: [*]f32 = &c4;
+var inp_ptr: [*]u32 = &inp; var cfg_ptr: [*]u32 = &cfg; var s_ptr: [*]f32 = &s; var c_ptr: [*]f32 = &c; var s1_ptr: [*]f32 = &s1; var k_ptr: [*]f16 = &k; var tm_ptr: [*]u32 = &tm;
+var t_words = @zeros([2]u32);
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+fn f_run() void {
+  tsc.enable_tsc();
+  const room = @as(u16, cfg[0]); const at = @as(u16, cfg[1]); const b = @as(u16, cfg[2]); const j = @as(u16, cfg[3]); const m = @as(u16, cfg[4]);
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &sc.T), .extent = PK }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{PK} -> inp[i] }));
+  sc.init(); sc.untangle();
+  const m1 = if (b < CM) b else CM;                  // the same keys slot by slot
+  sc.clear_scores(CM);
+  tm[0] = now(); sc.scores(@ptrcast([*]f16, &k[at]), m1, @as(i8, room), 1);
+  tm[1] = now(); @fh2s(@get_dsd(mem1d_dsd, .{ .base_address = &s1, .extent = m1 * NH }), sc.raw(m1));
+  tm[2] = now(); sc.scores_long(@ptrcast([*]f16, &k[at]), room, b);
+  tm[3] = now(); @fh2s(@get_dsd(mem1d_dsd, .{ .base_address = &s, .extent = b * NH }), @get_dsd(mem1d_dsd, .{ .base_address = &sc.s16, .extent = b * NH }));
+  tm[4] = now(); @fh2s(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CM * NH} -> c[i] }), sc.whole(b, j));
+  tm[5] = now(); sc.clear_scores(CM); sc.scores(@ptrcast([*]f16, &k[at]), CM, @as(i8, room), 1);              // the same out of slots
+  tm[6] = now(); @fh2s(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{CM * NH} -> c4[i] }), sc.whole(0, 0));
+  tm[7] = now();
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(inp_ptr, "inp"); @export_symbol(cfg_ptr, "cfg"); @export_symbol(s_ptr, "s"); @export_symbol(c_ptr, "c"); @export_symbol(s1_ptr, "s1"); @export_symbol(k_ptr, "k"); @export_symbol(tm_ptr, "tm"); @export_symbol(c4_ptr, "c4");
+  @export_symbol(f_run);
+}

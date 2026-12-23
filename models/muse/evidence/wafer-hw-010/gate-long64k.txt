@@ -1,0 +1,6 @@
+long64k (guesses 0, guesses 24, guesses 0, guesses 24): prompt 63996, 205 tokens: 205 equal, 0 near ties, 0 FAILURES; largest logit, wafer - golden: mean +0.0026, mean size 0.0461, largest 0.5808 at token 88
+long64k: runs (guesses 0) and (guesses 24): IDENTICAL, 205 tokens
+long64k: runs (guesses 0) and (guesses 0): IDENTICAL, 205 tokens
+long64k: runs (guesses 0) and (guesses 24): IDENTICAL, 205 tokens
+TOTAL: 205 tokens judged: 205 equal, 0 near ties (second choice, at most 0.5 behind), 0 FAILURES; largest logit, wafer - golden: mean size 0.0461, largest 0.5808
+GATE PASSED

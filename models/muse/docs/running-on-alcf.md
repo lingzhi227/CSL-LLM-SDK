@@ -89,14 +89,14 @@ models/muse/serve/bin/muse chat       # /new, /effort low|medium|high|xhigh, /sy
 models/muse/serve/bin/muse stop       # releases the CS-3 and waits until the job has ended
 ```
 
-After the queue, loading takes about 15 minutes: the program (11.5 minutes in wafer-hw-008), then the weights (4 minutes). The server releases the CS-3 after 30 minutes without
+After the queue, loading takes 14 to 20 minutes: the program (9.5 minutes in wafer-hw-010), then the weights (4 to 10 minutes, depending on how busy the user node is). The server releases the CS-3 after 30 minutes without
 use (`--idle-release SECONDS`), at `--max-hold SECONDS` if you set it, on `stop` and on an error. If the program has the drafter, the service uses it; `muse start --draft 0:0`
 leaves it aside (guesses from a lookup in the conversation alone). The answers are the same.
 
 **Without a CS-3:** `muse start --fake` serves invented answers at the wafer's pace (`serve/fake.py`), to try the API and clients. `muse start --fake 10`: ten times faster.
 `CALL [{"name": "f", "arguments": {"a": 1}}]` at the end of a message makes it call a tool, `COUNT 500` gives a long answer.
 
-**A quiet node.** The host fetches the tokens from a log of 1,024 entries on the wafer, 1.5 s at 690 tokens per second. On a node where other heavy jobs of the same user run, a
+**A quiet node.** The host fetches the tokens from a log of 1,024 entries on the wafer: 1.2 s at 870 tokens per second, 0.33 s at the fastest answers (3,100). On a node where other heavy jobs of the same user run, a
 process may stand still long enough to miss entries; a reply whose tokens were lost is repeated from the position before it, after four tries it is an error of that request.
 Simulations and golden runs belong on another node while the service runs.
 
@@ -135,9 +135,8 @@ conversation, is read from the start.
 
 **Control tokens in messages** (`<|eot|>`, `<|start|>` ...) are plain text here. The official tokenizer makes control tokens of them.
 
-**Measured** (serve-hw-001, program of wafer-hw-002 without the drafter, 50 requests): 571 to 882 tokens per second with lookup guesses, median 645; prompts are read at about
-2,700 tokens per second (20,814 tokens: 6.3 s for the 16,718 that were not there yet). A request takes 0.14 to 0.19 s longer than the wafer's own time (median) if it needs one
-`Engine.init` (the conversation goes on, or the same prompt again) and 0.28 to 0.30 s if it needs two (a new conversation, or going back and remembering the new position).
+**Measured** (serve-hw-004, 2026-12-22, 48 replies of at least 24 tokens): 1,258 to 3,098 tokens per second, median 1,814; prompts are read at about 3,900 tokens per second; a request takes 0.03 to
+0.26 s longer than the wafer's own time, median 0.05 s; no reply was lost.
 
 ## 5. Checks
 
@@ -150,18 +149,18 @@ conversation, is read from the start.
 | torch, transformers 5.6.2 | `python -m models.muse.tests.check_official`, `python -m models.muse.tests.check_pool_official`, `python models/muse/tests/check_chat.py --model $P/muse/model` | golden and the pool's twin against the official code; the chat format against the official template and tokenizer |
 | a machine with `tokenizers` | `python framework/tests/check_bpe.py --tokenizer $P/muse/model/tokenizer.json` | the tokenizer against the official one |
 | the SDK's simulator | `sh models/muse/tools/sim_build.sh ...` and the `tests/test_*.py` named in their docstrings | the PE programs against their twins, bit for bit |
-| CS-3 | `tests/run_wafer.py` (below) | the 48 runs of wafer-hw-008 |
+| CS-3 | `tests/run_wafer.py` (below) | the 60 runs of wafer-hw-010 |
 | CS-3 | `tests/accept_on_cs3.py` (below) | the service from start to stop: golden's prompts through the API, three conversations, `check_service.py` against the running server |
 
-**The whole model on the CS-3**, the runs of wafer-hw-008 (about 15 minutes of loading after the queue, then 6 minutes):
+**The whole model on the CS-3**, the runs of wafer-hw-010 (about 16 minutes of loading after the queue, then 6 minutes):
 
 ```sh
-nohup $P/venv-sdk/bin/python models/muse/tests/run_wafer.py --artifact $ART --dir hw/muse --data $P/muse/data --prompts models/muse/evidence/wafer-hw-008/prompts.json \
-  --draft 6:1032 --out out.json > run.log 2>&1 &
-python3 models/muse/tests/compare_out.py out.json models/muse/evidence/wafer-hw-008/out.json        # tokens and logit bits against the recorded run
+nohup $P/venv-sdk/bin/python models/muse/tests/run_wafer.py --artifact $ART --dir hw/muse --data $P/muse/data --prompts models/muse/evidence/wafer-hw-010/prompts.json \
+  --draft 6:1032 --leads 40000 --sweep-below 200000 --out out.json > run.log 2>&1 &
+python3 models/muse/tests/compare_out.py out.json models/muse/evidence/wafer-hw-010/out.json        # tokens and logit bits against the recorded run
 ```
 
-`run.log` ends with `DONE 48 runs; 36 compared with an earlier run of the same text, 0 wrong`; every short text and document reports `"golden"` equal to its number of new tokens.
+`run.log` ends with `DONE 60 runs;  48 compared with an earlier run of the same text, 0 wrong`; every short text and document reports `"golden"` equal to its number of new tokens.
 
 **The service on the CS-3** is checked against golden's transcripts of eight prompts, which are in `models/muse/evidence/golden` (to make them again:
 `python -m models.muse.ref.make_transcripts run GGUF prompts.json DIR --new 512`, numpy on a CPU, hours, with the prompts of `ref/make_transcripts.py prompts`):

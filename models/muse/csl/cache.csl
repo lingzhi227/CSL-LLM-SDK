@@ -4,7 +4,7 @@
 //   1. the slice's packet along the row, T (csl/scan.csl). tap: the PE under the slice's trunk also passes the packet on from the trunk's color to the row's, on its own microthread, and hears its own row like
 //      everybody else. The page that owns the position stores its key (raw) and value in the slot `new`. First step of a pass: the tag says how many positions to go back and which position this is.
 //   2. at once a header on the page reduce to the softmax PE: [sums of squares of the 16 queries, of the new key, tag], this slice's part. It makes the norm factors while the scores are computed.
-//   3. scores S[j][h] of the page's slots, page reduce, chunk by chunk (csl/chunks.csl)
+//   3. scores S[j][h] of the page's slots, page reduce, chunk by chunk (csl/chunks.csl). More than two chunks: a block of slots at once, then sent chunk by chunk
 //   4. weights from the softmax PE, chunk by chunk: [ks, 16 x i16 | p[j][h] f16 | r of the new key f32];  acc[i][h] += 2^ks (sum over the chunk of V[j][i] p[j][h])
 //   5. row reduce of acc (256 f32) to the slice's root column, which chains the page rows' sums toward the band: one operation per PE and stream for the whole step, started when the packet comes, with FIFOs between the
 //      streams (csl/lib/reduce_push.csl); the kernel pushes the two halves of the dims as soon as it has them. The new key is replaced by its normalised value, from the next position on it is like all others.
@@ -12,7 +12,7 @@
 // in between; it may still be pending when a step has ended, and then finds nothing to do (`here`, `untidy`).
 // Page rows that do not take part pass the tag on in their header and wait for the next packet; pages without a slot contribute zeros.
 //
-// Host symbols: kv (f16): global layers first, in layer order, each K[sf][16] V[sf][16], then the window layers, each K[S][16] V[S][16];  conf (csl/fill.csl);  ctl (u32): [position, page row << 16 | rank];
+// Host symbols: kv (f16): global layers first, in layer order, each K (in blocks, csl/chunks.csl; ref/pool_engine.py Fill.key_at) V[sf][16], then the window layers, each K[S][16] V[S][16];  conf (csl/fill.csl);  ctl (u32): [position, page row << 16 | rank];
 //   f_init(0): read conf and ctl;  (1): position 0;  (2), (3): remember this position with the window layers' slots / go back to it.  stats: see below.
 // Completion: this PE's part has left. The PE re-arms for the next step by itself; after the last step (a pass) it counts the pass.
 param memcpy_params;
@@ -41,7 +41,7 @@ const ard = @import_module("lib/reduce_push.csl", .{ .cfg = a_rd, .res = a_rd_re
 const rc = @import_module("../../../framework/csl/lib/runctl.csl", .{ .NR = 1, .R = 0 });
 const fl = @import_module("fill.csl", fl_par);
 const chunks = @import_module("chunks.csl");
-const sc = @import_module("scan.csl", .{ .NH = NH, .CM = chunks.CM, .PRE = PRE });
+const sc = @import_module("scan.csl", .{ .NH = NH, .CM = chunks.CM, .LB = chunks.LB, .PRE = PRE });
 
 const D: u16 = 16;
 const NA: u16 = D * NH;
@@ -63,8 +63,12 @@ var kat = @zeros([NLM]u16); var vat = @zeros([NLM]u16);        // word offsets o
 var on: bool = false; var more: bool = false; var new: u16 = 0xFFFF;
 var n: u16 = 0; var cl: u16 = 0; var nc: u16 = 0; var rest: u16 = 0;       // slots, chunk length, chunks, slots of the last one
 var keys: [*]f16 = &kv; var vals: [*]f16 = &kv;
+var apart: u16 = 1; var next: u16 = D;               // words between a slot's dims, between slots, in the first block of the keys (a window layer: slot after slot)
+var long: bool = false;                              // scores are made in blocks
+var kn: [*]f16 = &kv; var kn_apart: u16 = 1;         // the newest key's place
 // its progress, in chunks
 var scored: u16 = 0; var weighed: u16 = 0; var summed: u16 = 0;
+var made: u16 = 0; var from: u16 = 0; var bl: u16 = 0;          // long: chunks whose scores are there or gone, first chunk and slots of the block in sc.s16
 var here: bool = false;                              // the packet has come and the page has work left
 var arming: bool = false;
 var page_out: bool = false; var acc_out: bool = false;         // header and scores, and the sums, have left, with everything that passes through this PE
@@ -108,9 +112,20 @@ noinline fn setup() void {
   nc = chunks.count(n);
   if (nc > 0) { cl = chunks.len(n); rest = n - (nc - 1) * cl; }
   keys = off(&kv, kat[step]); vals = off(&kv, vat[step]);
+  long = chunks.long(n);
+  apart = 1; next = D;
+  if (k == 1) { apart = room(0); next = 1; }
+  if (new != fl.NONE) {
+    if (k == 1) {
+      var j: u16 = 0;
+      while (new - j >= chunks.block(j)) { j += chunks.block(j); }
+      kn_apart = room(j); kn = off(keys, j * D + new - j);
+    } else { kn_apart = 1; kn = off(keys, new * D); }
+  }
 }
+fn room(j: u16) u16 { const l = fl.sf() - j; const b = chunks.block(j); return if (l < b) l else b; }              // slots of the block of keys that begins at slot j: words between its dims
 noinline fn start_step() void {
-  scored = 0; weighed = 0; summed = 0;
+  scored = 0; weighed = 0; summed = 0; made = 0;
   here = false; arming = false; page_out = false; acc_out = false;
   setup();
   @mov32(@set_dsd_base_addr(@get_dsd(mem4d_dsd, .{ .tensor_access = |b, a, w|{2, NH + 2, 5} -> tail[(5 * b + w) * TC - a] }), @ptrcast([*]u32, &sc.T[2 * (NH + 1)])),
@@ -132,14 +147,15 @@ task packet_in() void {
     const tag = word(0, NH + 1).* & 0xFFFFFF;        // (the bits above are not for the pool)
     if (tag != fl.t) { other_position(tag); }        // (no position to go back, and the one this PE counts)
   }
-  srd.start(if (on) HW + n * NH else HW, false);
+  srd.start(if (!on) HW else HW + (if (long) nc * N else n * NH), false);
   srd.push(NH); @fadds(srd.own, sc.sq_0, sc.sq_1);
   tail[0] = @bitcast(f32, word(8, 0).*);
   srd.push(4); @fmovs(srd.own, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> tail[i] }));
   if (!on) { return; }
   if (n == 0) { ard.start(NA, more); ard.push(NA); @fmovs(ard.own, 0.0); return; }
   if (new != fl.NONE) {
-    @mov32(words(off(keys, new * D), D / 2), column(0, 0, D / 2));
+    if (kn_apart == 1) { @mov32(words(kn, D / 2), column(0, 0, D / 2)); }
+    else { @fmovh(kn_words(), sc.new_key); }
     @mov32(words(off(vals, new * D), D / 2), column(2, NH + 1, D / 2));
   }
   sc.untangle();
@@ -148,24 +164,44 @@ task packet_in() void {
   ard.start(NA, more);                               // (what passes through this PE takes cycles from the kernel: not before the first scores have left)
 }
 
+fn kn_words() mem1d_dsd { return @set_dsd_stride(@get_dsd(mem1d_dsd, .{ .base_address = kn, .extent = D }), @as(i8, kn_apart)); }
 fn slots_in(c: u16) u16 { return if (c + 1 < nc) cl else rest; }
-fn arm_weights() void {                              // the next chunk's, if there is room for them
+noinline fn arm_weights() void {                              // the next chunk's, if there is room for them
   if (arming or weighed == nc or weighed > summed + 1) { return; }
   arming = true;
   pmc.arm_n(@ptrcast([*]u32, sc.weights(weighed & 1)), NH / 2 + slots_in(weighed) * NH / 2 + 1);
 }
-fn can_score() bool { return scored < nc and scored < weighed + 2; }         // (two chunks fit into the FIFO; a chunk whose weights are here has left it)
+fn can_score() bool { return scored < nc and (scored < weighed + 2 or (long and scored == made)); }         // (two chunks fit into the FIFO; a chunk whose weights are here has left it. A block needs no room there)
 
 const t_w = @get_local_task_id(t_work);
 task work() void { if (untidy) { tidy(); } else { unit(); } }
-fn unit() void {                                     // the next unit that is ready, if any
+noinline fn unit() void {                                     // the next unit that is ready, if any
   if (!here) { return; }
   if (can_score()) { score_next(); } else if (summed < weighed) { sum_next(); }
   if (here and (can_score() or summed < weighed)) { @activate(t_w); }
 }
+noinline fn block_next() void {                      // long: the scores of the next block, and its chunks on their way as far as there is room
+  if (scored == made) {
+    const j = scored * chunks.CM;
+    const r = n - j;
+    const k = off(keys, j * D);
+    from = scored;
+    bl = chunks.width(j, r);
+    if (bl == 0) { sc.clear_scores(r); sc.scores(k, r, @as(i8, room(j)), 1); } else { sc.scores_long(k, room(j), bl); }
+    made += (if (bl == 0) r + chunks.CM - 1 else bl) / chunks.CM;
+  }
+  while (scored < made and scored < weighed + 2) {
+    srd.push(N);
+    @fh2s(srd.own, sc.whole(bl, (scored - from) * chunks.CM));
+    scored += 1;
+  }
+  if (scored == nc) { stamp(1); }
+  arm_weights();
+}
 fn score_next() void {
+  if (long) { block_next(); return; }
   const m = slots_in(scored);
-  sc.scores(off(keys, scored * cl * D), m);
+  sc.scores(off(keys, scored * cl * next), m, @as(i8, apart), next);
   srd.push(m * NH); @fh2s(srd.own, sc.raw(m));
   scored += 1;
   if (scored == nc) { stamp(1); }
@@ -199,13 +235,14 @@ fn tidy() void {
   untidy = false;
   if (new != fl.NONE) { keep_new(); }
   sc.clear_values();
+  if (long) { sc.clear_scores(chunks.CM); }          // (for the steps that make them slot by slot)
   end_step();
 }
 const NP: u16 = sc.NP;
 fn keep_new() void {                                 // the new key, normalised, replaces the raw one
   const w = sc.weights((nc - 1) & 1);
   const rk = @ptrcast(*f32, &w[NH + rest * NH]);
-  const k = @get_dsd(mem1d_dsd, .{ .base_address = off(keys, new * D), .extent = D });
+  const k = kn_words();
   const f = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{D} -> nv[i] });
   @fh2s(f, k);
   @fmuls(f, f, rk.*);

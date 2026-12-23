@@ -67,6 +67,15 @@ to 10 regions, the buffer decides). The drafter's target layers 1, 13, 25, 37, 4
 | q, k, v, KV cache, attention output, activations | pool, fabric | f16 |
 | scores, sums in a cache PE | pool | f16 over a PE's 16 dims and a chunk of slots, f32 from there on (DeepSeek: as good as f32 sums) |
 
+**Built, measured and left out: an MLP's input in two parts** (an option of the development, not in this repository). An MLP reads h' = h + r_post a. Its products are linear in h', so those with the old h can be made while the KV pool works, and only those with a are
+left on the critical path; r_post then multiplies sums in the mid row. Bit-exact against its twin in the simulator and with real weights on the CS-3 (region1-hw-015), the closed loop with guesses and with pools exact in the simulator.
+Speed: a pass of 11 layers takes 172.8 / 174.1 / 194.1 k cycles with pools of 4,000 / 5,000 / 7,000 cycles per layer, against 169.2 / 180.2 / 202.2 k (the first two of these calculated from the last): it pays from some 4,350 cycles
+of pool on, and the real ones take 4,500 to 5,000 at short contexts, 6,000 at 8 K, 15,000 at 130 K. So 1 to 3 % per token at short contexts, 4 % at 2 K to 8 K, 2.7 % at 130 K (calculated). Accuracy: the
+error of the last hidden state against f32, as a ratio to that of the whole input (geometric mean over positions, nine runs per text with the embeddings disturbed by 2^-12): chat 1.04, tool call 1.03 over all positions; 1.16 (0.95 to 1.43
+from the scatter between runs) and 1.24 (0.99 to 1.55) over the most sensitive 5 %. A few per cent of speed do not pay for a loss of accuracy. Attention's input in two parts brought
+nothing at all (region1-hw-011). What the version won by repairing the order of its own work does not carry over: with whole inputs the mean arrives long before it is needed, r_post waits for one sum, no tile is decoded while activations
+arrive, and with a pool no product waits for a tile.
+
 **K-quant in a cell.** ggml: Q4_K / Q5_K value = S u - M per block of 32 inputs and output (S = d ls, M = dmin lm), Q6_K value = S (u - 32) per block of 16. With c = u - 2^(b-1):  value = S c - M',  M' = M - S 2^(b-1)  (0 for Q6_K). A cell
 computes for every block  y += s (sum over the inputs of t x') - m mean  with t = c 2^(16-b), s = f16(S 2^(b-16+E)), m = f16(M' 2^(E+4)), mean = f16(sum of the packet's x' / 16), E = 13. The sums carry 2^E, which is
 taken out where the norm factor is applied. One E serves every tensor of the 52 layers (**measured** over the whole file, `experiments/ranges_steps.py`: the largest step per tensor lies between 2^-9.8 and 2^-4.5, 99.99 % of
@@ -76,13 +85,14 @@ the steps above 2^-14, of the k tensors 2^-18; |M'| below 2^-2.4). This is exact
 global layers: `ref/gguf.py rope_pairs()` undoes it and the packer works in the official order; v, gate and o are in the official order, and so is everything of the drafter. The four layer norms are stored as 1 + w; the
 output norm is a plain w. Relative RMS error against BF16: 7.2 - 7.8 % (Q4_K), 3.7 - 3.9 % (Q5_K), 2.1 - 2.3 % (Q6_K).
 Every tile is decoded by one routine (`csl/qtile.csl`): words hold whole codes (4, 3 or 2 of them), code k of word w belongs to run k of the tile, and the last codes of a 5- or 6-bit tile lie in the words' spare bits. Exactly 4, 5, 6
-bits per weight; 779, 1,035, 999 cycles for 1,024 weights.
+bits per weight; 787, 1,037, 912 cycles for 1,024 weights, of which 534, 551, 503 for the first three quarters (the head) if the last quarter (the tail) is expanded at another time.
 
 **Ranges on real text (measured, `experiments/E1-numerics`, 2,071 positions of three texts, all layers, golden model):** x = h (1 + w) at most 3,240 (layer 50, position 0), so XS = 0; h has an RMS of 0.35 to 20.8; q, k, v at most 92, 27, 18;
 attention output 15.3; activations 114; gate inputs 15.5 and 13.6 (the sigma table ends at 16); scores at most 60.0 in log2 (bound 63.2). All the largest values stand at position 0. Activations and gated outputs are f16 subnormals in 0.4 %
 (one layer 2.9 %) with CA = CV = 0: the wafer uses CA = CV = 4.
-**E1**: the emulation of the wafer's rounding points changed no first choice in the first three texts (2,071 positions) and one in a fourth (`experiments/E1-numerics`); the gate on the CS-3 (section 11) is the final word. Sums of f16
-inside a tile (`--sum16`) are exact as designed and not faster, so not used for the target.
+**E1**: the emulation of the wafer's rounding points changed no first choice in the first three texts (2,071 positions) and one in a fourth (`experiments/E1-numerics`); the gate on the CS-3 (section 11) is the final word. As a yardstick: over the six
+short texts the wafer's arithmetic is 7e-6 to 7e-5 (KL, nats) away from f32, the BF16 arithmetic of the official code 4e-4 to 1.5e-2, the 4-bit weights 6e-3 to 3.6e-2 from the official ones. Sums of f16
+inside a tile were tried (region1-hw-005): exact as designed and not faster. The programs no longer have them; the twin keeps them (`gen/qtile.SUM16`) for the drafter's studies.
 
 ## 5. Index maps and cell memory
 
@@ -93,10 +103,15 @@ inside a tile (`--sum16`) are exact as designed and not faster, so not used for 
   * k column: K dims `{8 c .. 8 c + 7} u {64 + 8 c .. 64 + 8 c + 7}`, v column: V dims `16 c .. 16 c + 15`, of group g.
   * the other 80 columns send zero activations in attention blocks.
 * Cell memory, layer after layer: MLP tiles gate, up, down, then the attention tiles; each tile: codes, steps, mins. Formats and offsets come from a table the host writes (`fmt`).
-* Memory of the fullest cell (region 3, query column; link check): 34.2 KB of weights, 4.6 KB of decode buffers and packets, 656 bytes of stack free (32 to 72 are used, `models/muse/tools/stack_used.py`).
+* Memory of the fullest cell (region 3, query column; link check): 34.2 KB of weights, 4.6 KB of decode buffers and packets, 272 bytes of stack free (up to 52 are used, `models/muse/tools/stack_used.py`).
 
-**Decode ahead.** A block's tiles are decoded while the fabric works on the block before: the MLP's down tile and the next attention block's tiles after its A products; the next MLP's A tiles after the attention block's A products. The decode looks for an
+**Decode ahead.** A tile is decoded while the fabric works on something else: the MLP's gate tile while the KV pool works, its up tile after the attention block's B products, the next attention block's tiles after the MLP's B products. The
+MLP's down tile is the only one on the critical path: its place is taken until the A products are made, and the packet comes back before a whole tile is done. So its last quarter, which costs half of the decode, is expanded while the pool works, into
+256 words of its own. The decode looks for an
 arrived packet between two steps (`csl/cell.csl` arrived()); reduces hand over through hardware FIFOs (`csl/lib/reduce_stream.csl`), so no line waits for a PE that computes.
+
+**Reduces of a region** (`gen/taper.py`): two-level trees whose segments grow toward the root (row, per arm of 312: 2, 4, 6, 8, 10, 14, 18, 22, 30, 36, 46, 58, 58 cells), because the leaders near the root wait for the chain anyway.
+15 adders on the way instead of 36, 9 + 2 instead of 21 in a column. The pools keep equal segments: only the pages near a root have something to wait for, and there short segments cost more than they save.
 
 ## 6. Blocks
 
@@ -193,6 +208,12 @@ instead of 2 (fitted to the full pages above; the 8 nearest pages alone take 260
 | 64,000 | 5.4 K, 5.1 K | 28.8 K, 20.4 K | 502 K | 283 K | 283 K |
 | 130,500 | 5.4 K, 5.1 K | 53.9 K, 38.0 K | 761 K | 542 K | 544 K |
 
+**Scores of a block of slots at once** (2026-12-22; in no wafer before wafer-hw-010). A global layer's keys are stored in blocks of 32, 48, 48, .. slots, a block dim after dim, and a page with more than 32 slots makes the
+scores with vectors over the slots (`csl/scan.csl` scores_long, `csl/chunks.csl` width): same order of additions, same bits. Measured (simulator, no time stamps): 80 cycles per slot instead of 105 in the kernel; the whole step
+**48,358 instead of 51,237 cycles with 173 slots (5.6 %)**, 30,576 instead of 30,972 with 101, nothing up to 32. About 30 K of the 1.40 M cycles of a token at 130 K (2 %). The kernel's gain is half eaten: the thread that empties the score FIFO
+used to run behind the products, now it runs beside scalar instructions, which then take two cycles each. For the same reason a chunk must leave in one operation: 16 short ones took 480 cycles, one with a 4D descriptor takes 125.
+Memory left in the fullest cache PE: some 350 B (before 2,288), and none for time stamps at the production size.
+
 **Tests**: `tests/test_pool.py` (bit-exact against `ref/pool_engine.py`; production depth 174 and 116 slots with all 12,288 words, positions to 131,070, a page with 8 slices, going back, eleven layers), `tests/micro/run_fill.py` (the fill orders to
 position 131,023), `tests/check_range.py`, `tests/check_pool_official.py`. The number of query heads per group must be even (the weights' packet ends with an f32). Stack: 2.3 KB left in the tightest cache PE, used some 30 bytes (`models/muse/tools/stack_used.py`).
 
@@ -204,6 +225,9 @@ Every position carries one tag word through the regions: bits 17..0 position t, 
 Verification is the five-region pipeline itself: guesses (drafts, then lookup in the conversation) are fed behind the last certain token, and the round ends at the first result that differs (the positions behind it are gone back over).
 **A round costs T + a d** (T: one position through all regions, 1.11 M cycles at short context; d: one region, 0.24 M; a: right guesses), plus what waits before region 0. That last part was first taken for nothing: guesses fed at will
 queued up there (the wires alone hold several embeddings) and halved the speed. Since then region 0 reports every token two layers in, and the driver feeds a guess just before the region is free (`csl/driver.csl`, "Pace").
+How long before (`lead`) is a word of the driver that the host sets: 40,000 cycles since 2026-12-22 (`host/engine.py` LEAD), 52,000 in the program itself. Measured with wafer-hw-009, drafts with lookup, mean of the six short texts:
+52,000: 1,851 tokens per second; 46,000: 1,854; **40,000: 1,901**; 37,000: 1,911; 34,000: 1,748; 31,000: 1,140 (the report of region 0 comes too late, every guess waits). Texts of 2,475 to 64 K positions: no difference above 0.5 %
+from 52,000 to 37,000; at 130 K 1,398 with 52,000, 1,484 with 46,000, 1,491 with 40,000, 1,489 with 37,000. Same tokens and bits in all of them.
 
 **What the drafter gives (measured on the CPU, `experiments/A1-acceptance`, 6 of 8 texts, block of 16, f32):** accepted drafts per round with 3 / 4 / 5 / 15 drafts used: 1.75 / 2.06 / 2.26 / 2.86 (without the part where the model
 repeats the request 1.61 / 1.88 / 2.04 / 2.54); with 5 drafts JSON 4.2, tool call 3.0, code 2.7, mathematics 2.7, chat 1.7, Chinese 1.1. That is below the 3 to 5 first assumed here. Seven variations of the input conventions all gave
@@ -234,7 +258,7 @@ Colors: `gen/region.py` owns the registry of a region; the pool and the drafter 
 
 ## 11. Measured on the CS-3
 
-Short hexadecimal names (8ce1d2b, ...) are commits of the development history, which is not part of this repository; the final build, wafer-hw-008, is the program of this directory (`program.json`).
+Short hexadecimal names (8ce1d2b, ...) are commits of the development history, which is not part of this repository; the final build, wafer-hw-010, is the program of this directory (`program.json`).
 
 | Run | What | Result |
 |---|---|---|
@@ -251,6 +275,14 @@ Short hexadecimal names (8ce1d2b, ...) are commits of the development history, w
 | region1-hw-006 | FIFO at the roots too, the decode looks for an arrived packet between two steps | bit-exact, 198 k: attention 7.2 k, MLP 10.7 k. In this test (no pool) the cells are busy 80 % of the time, half of it decoding: what one block does not wait for, the next one does |
 | serve-hw-001 | the chat service from start to stop (`tests/accept_on_cs3.py`) | 14 of 15 results right, the 15th with 71 of 72 checks right (`max_tokens`: the check itself was wrong and has been corrected): golden prompts through the API, conversations with everything cached, tool calls, cancelling, a 19 K-token document with three hidden codes, refusals |
 | region1-hw-007 | new packing of the 5- and 6-bit tiles | bit-exact, 176 k (2 steps), 177 k (8 steps): MLP 9.1 k, attention 6.8 k |
+| region1-hw-008 | 4b2d8a6: every descriptor of a cell's phase in registers before its values come, the mean read without a task | bit-exact, 148 k (was 176 k): MLP 7.9 k, attention 5.6 k. Values in to sums sent, medians: MLP A 1,538, B 1,298 (511 of them waiting for the down tile's decode), attention A 658, B 409; stream PE: totals to r_post 1,020 (the way to the norm PE and back included), then 132 to the block's end; mid PE: 576 from the MLP's sums to the packet, 89 for the attention's |
+| region1-hw-009 | 74047aa: stream, norm and mid PE rewritten (descriptors known to the compiler, constants at fixed places), a faster decode, the down tile in two parts; the test can wait as long as a pool takes (`--pool`) | bit-exact. With a pool of 7,000 cycles a layer takes 12.0 k beside it (without one 13.0 k: then the decodes are what a phase waits for): MLP 6,860, attention 5,131. No product waits for a tile (values in to products 45 cycles everywhere). An MLP block: way of x' and the row reduce 2,135; A work 1,553; column reduce and packet 920; mid PE 528; B work 839; norm round trip 859 + 62 |
+| region1-hw-010 | 4d425b8: segments that grow toward the root (section 5) | bit-exact against a new twin run (other order of sums), **11.4 k per layer** beside the pool: MLP 6,557, attention 4,808. Row reduce 209 cycles less, column reduce 37, norm round trip 36 |
+| region1-hw-011 | 77d0a70: every block's input in two parts (an option that is not in this repository, section 4) | bit-exact; 11.4 k per layer beside the pool, as before: MLP 5,731 (6,557), attention 5,592 (4,808). The cells near the mid row wait 850 to 950 cycles until the sums of the first part have gone through. Not used |
+| region1-hw-013 | 02a020e: only the MLP's input in two parts | bit-exact, 201.9 k with a pool of 7,000: no gain. A mean that left too late, r_post waiting for three sums it does not need, a tile decode under way when the activations came |
+| region1-hw-014 | 0322da4: those three put right | bit-exact, 192.8 k; without a pool 176.3 k (whole inputs: 142.0 k) |
+| region1-hw-015 | 35519af: the o tile not decoded in the pool's time | bit-exact, pools of 0 / 4,000 / 5,000 / 7,000 cycles: 170.0 / 172.8 / 174.1 / 194.1 k (an option that is not in this repository, section 4) |
+| **wafer-hw-009** | 4d425b8 to bae2d65 (the same programs): the whole wafer with the cells, stream, norm and mid PEs of region1-hw-009 and the tapered region reduces; pools, drafter and driver as in wafer-hw-008. Link check: 982 classes, least stack 272 B, used 52 | 72 runs. Inside the build every run of a text gives the same bits; **all twelve texts give wafer-hw-008's tokens** (2,455 of them; the logits differ by 0.05 to 0.17 % in the median, because the sums run in another order); no wrong tag. A plain token takes 0.856 M cycles instead of 1.085 M: 16.5 k per layer. Table at the end |
 | wafer-hw-003 | c54b68d: FIFO reduces, one sum of squares at a time, pools of 8beeba3 without time stamps (old packing) | all six texts equal golden in all 256 tokens, both documents too, four hidden codes everywhere; 635 tokens per second at 112 positions (1.183 M cycles), 590 at 8 K, 551 at 32 K, 511 at 64 K, 434 at 130 K. With another fill order of the pools the logits differ in the last digits (other order of the sums) and one near tie falls the other way. The logit at json token 47 differs by 7 to 10 % between three runs that differ only in rounding: the model's sensitivity, no device fault |
 | wafer-hw-004 | 42406d7: the new packing of the tiles, the decode looks for arrived packets | tokens and logits bit-identical to wafer-hw-003 in all 24 runs; 667 tokens per second at 112 positions (1.124 M cycles per token), table below |
 | draft-hw-001 | the production drafter alone (strips 1 to 4 with their gaps, attention PEs, feeders in place of the target), real weights | **bit-exact at the first attempt**, 7 passes, every sum, hidden vector and token; a pass with 3 new context positions takes 233 k / 293 k / 354 k cycles for blocks of 2 / 4 / 6 (172 k + 30 k per token of the block + 7.5 k per context position). A region needs about 245 k per position, so a block of 6 is about 110 k longer than what the anchor's way through region 0 hides |
@@ -311,6 +343,41 @@ drafts with lookup **1,554** (1,515). Tokens per second, in brackets wafer-hw-00
 | | 31,981 | 593 (583) | 1,126 | 1,457 | **1,655** (1,627) |
 | | 63,996 | 541 (537) | 990 | 1,345 | **1,539** (1,516) |
 | | 130,583 | 459 (452) | 817 | 1,147 | **1,284** (1,259) |
+
+**wafer-hw-009** (2026-12-22). Means of the six short texts: plain 872 (687), lookup 1,197 (951), drafts 1,754 (1,444), drafts with lookup **1,851** (1,554). With the shorter `lead` (section 8) **1,901**, and 1,491 instead of 1,403 at 130 K; the table is with the program's own. Tokens per second, in brackets wafer-hw-008:
+
+| Text | Prompt | Plain | Lookup | Drafts | Drafts, then lookup |
+|---|---:|---:|---:|---:|---:|
+| chat | 112 | 876 (690) | 1,111 (878) | 1,613 (1,325) | **1,640** (1,385) |
+| Chinese | 104 | 877 (690) | 1,078 (850) | 1,290 (1,085) | **1,333** (1,150) |
+| code | 129 | 875 (689) | 1,072 (850) | 1,757 (1,453) | **1,747** (1,480) |
+| JSON | 305 | 870 (686) | 1,427 (1,138) | 2,080 (1,700) | **2,339** (1,946) |
+| mathematics | 136 | 875 (689) | 1,377 (1,094) | 2,053 (1,677) | **2,276** (1,884) |
+| tool call | 744 | 860 (680) | 1,114 (894) | 1,730 (1,426) | **1,772** (1,478) |
+| document | 2,475 | 825 (658) | 2,032 (1,617) | 1,935 (1,592) | **2,241** (1,824) |
+| document | 7,913 | 802 (643) | 2,689 (2,153) | 2,158 (1,785) | **3,108** (2,512) |
+| log with four codes | 7,979 | 802 (643) | 1,396 (1,119) | 1,885 (1,564) | **2,077** (1,714) |
+| | 31,981 | 726 (593) | 1,380 (1,126) | 1,727 (1,457) | **1,974** (1,655) |
+| | 63,996 | 650 (541) | 1,189 (990) | 1,574 (1,345) | **1,861** (1,539) |
+| | 130,583 | 534 (459) | 929 (817) | 1,322 (1,147) | **1,403** (1,284) |
+
+**wafer-hw-010** (2026-12-22): wafer-hw-009 with the scores of section 7 in vectors over the slots and the drafter's faster sums, compiled and packed from a clean checkout by the guide. 60 runs: in all 60 the tokens and logit bits of wafer-hw-009 for the same text, and the tokens of wafer-hw-008. Means of the
+six short texts: plain 872, lookup 1,195, drafts 1,763, drafts with lookup 1,853, with the `lead` of 40,000 that the service uses **1,909**. Tokens per second:
+
+| Text | Prompt | Plain | Lookup | Drafts | Drafts, then lookup | `lead` 40,000 |
+|---|---:|---:|---:|---:|---:|---:|
+| chat | 112 | 876 | 1,110 | 1,621 | 1,642 | **1,694** |
+| Chinese | 104 | 876 | 1,077 | 1,294 | 1,334 | **1,412** |
+| code | 129 | 875 | 1,071 | 1,767 | 1,749 | **1,791** |
+| JSON | 305 | 870 | 1,426 | 2,091 | 2,341 | **2,406** |
+| mathematics | 136 | 874 | 1,376 | 2,064 | 2,277 | **2,345** |
+| tool call | 744 | 859 | 1,113 | 1,739 | 1,777 | **1,809** |
+| document | 2,475 | 824 | 2,029 | 1,943 | 2,247 | **2,246** |
+| document | 7,913 | 800 | 2,685 | 2,165 | 3,110 | **3,109** |
+| log with four codes | 7,979 | 800 | 1,393 | 1,892 | 2,084 | **2,083** |
+| | 31,981 | 725 | 1,379 | 1,735 | 1,978 | **1,991** |
+| | 63,996 | 660 | 1,206 | 1,602 | 1,893 | **1,893** |
+| | 130,583 | 543 | 946 | 1,347 | 1,430 | **1,517** |
 
 Plain speed of the wafers without a drafter (749 MHz; cycles between two tokens and tokens per second without guesses, with lookup guesses in brackets; prompt speed of wafer-hw-004):
 

@@ -1,0 +1,6 @@
+doc8k (guesses 0, guesses 24, guesses 0, guesses 24): prompt 7913, 50 tokens: 50 equal, 0 near ties, 0 FAILURES; largest logit, wafer - golden: mean +0.0118, mean size 0.0359, largest 0.3112 at token 47
+doc8k: runs (guesses 0) and (guesses 24): IDENTICAL, 50 tokens
+doc8k: runs (guesses 0) and (guesses 0): IDENTICAL, 50 tokens
+doc8k: runs (guesses 0) and (guesses 24): IDENTICAL, 50 tokens
+TOTAL: 50 tokens judged: 50 equal, 0 near ties (second choice, at most 0.5 behind), 0 FAILURES; largest logit, wafer - golden: mean size 0.0359, largest 0.3112
+GATE PASSED

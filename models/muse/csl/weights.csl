@@ -32,6 +32,8 @@ var kb: [NH]f16 align(16) = @zeros([NH]f16);         // k, then k - 15
 var lc: [NH]f32 align(16) = @zeros([NH]f32);
 var l: [NH]f32 align(16) = @zeros([NH]f32);
 const l_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> l[i] });
+const y0_heads = @get_dsd(mem4d_dsd, .{ .tensor_access = |h, j|{NH, CM} -> y0[j * @as(i16, NH) + h] });          // head after head
+const y1_heads = @get_dsd(mem4d_dsd, .{ .tensor_access = |h, j|{NH, CM} -> y1[j * @as(i16, NH) + h] });
 const kb_all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> kb[i] });
 var c3v = [1]f16{ @as(f16, poly.c3) };
 const NR: u16 = NH + 2;                              // (an even number of f32)

@@ -19,7 +19,7 @@ from models.muse.serve.server import Service                                    
 from models.muse.serve.session import ContextFull, Session                       # noqa: E402
 from models.muse.gen.front import LMAX, PMAX                             # noqa: E402
 from models.muse.gen.wafer import plan_from_json                         # noqa: E402
-from models.muse.host.engine import Engine                               # noqa: E402
+from models.muse.host.engine import LEAD, Engine                               # noqa: E402
 from models.muse.serve.chat import Chat                                  # noqa: E402
 from models.muse.serve.fake import FakeDevice, Rule                      # noqa: E402
 from models.muse.serve.main import CLOCK, Wafer                          # noqa: E402
@@ -89,18 +89,18 @@ toks2, *_ = e.turn(toks[-1:] + P, 5, poll=0.0)
 check("the next turn", toks2 == first(L + toks + P, 5))
 
 # ---- the drafter's words of ctl: written only if they are asked for ----
-sizes, put = [], e.dev.put
+sizes, put, plan.draft = [], e.dev.put, None                                     # (whichever plan it is)
 e.dev.put = lambda sym, data, *x: (sizes.append(np.size(data)) if sym == "ctl" and x[:2] == e.dev.at else None, put(sym, data, *x))[1]
-e.init(1); e.dev.sym["ctl"][6:] = 9, 9
+e.init(1); e.dev.sym["ctl"][6:] = 9, 9, 9
 e.turn(P, 2, poll=0.0); e.turn(P, 50, poll=0.0, cancelled=lambda: True)
-check("without `draft` six words are written, as ever", set(sizes) == {6} and e.dev.sym["ctl"][6:].tolist() == [9, 9], sizes)
+check("without `draft` six words are written, as ever", set(sizes) == {6} and e.dev.sym["ctl"][6:].tolist() == [9, 9, 9], sizes)
 try: e.turn(P, 2, draft=(6, 1032)); check("a program without a drafter", False)
 except ValueError as x: check("a program without a drafter", "no drafter" in str(x) and not e.dev.running)
 plan.draft = dict(kind="none")                                                 # (as if)
-for d in ((6, 1032), (0, 0)):
+for d in ((6, 1032), (0, 0), (6, 1032, 0)):
     sizes.clear(); e.init(1)
     t3, *_ = e.generate(L, 400, poll=0.0, draft=d, cancelled=After(6))
-    check(f"draft {d}: all parts of a prompt, also when cancelled", set(sizes) == {8} and len(sizes) == 5 and e.dev.sym["ctl"][6:].tolist() == list(d) and t3 == first(L, len(t3)) and len(t3) < 400, f"{len(t3)} tokens")
+    check(f"draft {d}: all parts of a prompt, also when cancelled", set(sizes) == {9} and len(sizes) == 5 and e.dev.sym["ctl"][6:].tolist() == [*d, LEAD][:3] and t3 == first(L, len(t3)) and len(t3) < 400, f"{len(t3)} tokens")
 plan.draft, e.dev.put = None, put
 
 # ---- cancelled while the prompt is read ----

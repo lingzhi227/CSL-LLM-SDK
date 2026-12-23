@@ -14,6 +14,10 @@
 //
 // Host symbols: h (32 f32 and the tag, read and written: without a region before it, the tag counts up by itself); c32 (f32): per block [pre 32 | post 32], then with HEAD the output norm's w_n 2^-XS; stats; dbg (f32): the last block's totals.
 // Numerics: f32, round to nearest even, except what goes along the row (f16). A multiply-add by a scalar rounds once. Sums by halving: s[0:16] += s[16:32], .., s[0] += s[1].
+//
+// Every cell of the wafer waits while this PE works between two arrivals and two sends, so on those ways (record_in -> x' out, total_in -> sum out) everything is a vector operation whose descriptors the
+// compiler knows, the block's constants lie ready at fixed places (pre, post), and what can wait comes after the send. A product of two vectors runs at one element per cycle only if they start 2 or 4 words
+// (of 16 bits) apart modulo 8, at half that if they start alike: the arrays marked "from index 2 on" are placed for that.
 param memcpy_params;
 param NB: u16;                        // blocks per pass
 param LOOP: bool;
@@ -40,101 +44,110 @@ const X: u16 = 32;
 const CB: u16 = 2 * X;                                // constants of a block
 const STAMPS: bool = !LOOP;
 
-var h: [X + 2]f32 align(8) = @zeros([X + 2]f32);      // TAG: and the tag (u32 bits) at [X]
+var h: [X + 2]f32 align(16) = @zeros([X + 2]f32);     // TAG: and the tag (u32 bits) at [X]
 const NC: u16 = NB * CB + (if (HEAD) X else 0);
-var c32: [NC + (if (lane.on) 2 else 0)]f32 align(8) = @zeros([NC + (if (lane.on) 2 else 0)]f32);      // lane: and the number of the block whose end h leaves from
+var c32: [NC + (if (lane.on) 2 else 0)]f32 align(16) = @zeros([NC + (if (lane.on) 2 else 0)]f32);     // lane: and the number of the block whose end h leaves from
 var dbg = @zeros([X]f32);
 var stats = @zeros([if (STAMPS) 4 + NB else 1]u32);   // 0 pass start, 1 totals in, 2 r_post in of the last block; 4 + b: end of block b
 var h_ptr: [*]f32 = &h; var c32_ptr: [*]f32 = &c32; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
 
-var a: [X]f32 align(8) = @zeros([X]f32);              // o post
-var t: [X]f32 align(8) = @zeros([X]f32);
-var prod: [X]f32 align(8) = @zeros([X]f32);
+var pre: [X + 2]f32 align(16) = @zeros([X + 2]f32);   // from index 2 on: constants of the block to come
+var post: [X + 2]f32 align(16) = @zeros([X + 2]f32);  // from index 2 on: of this block
+var a: [X + 2]f32 align(16) = @zeros([X + 2]f32);     // from index 2 on: o post
+var t: [X]f32 align(16) = @zeros([X]f32);
+var twin: [X + 2]f32 align(16) = @zeros([X + 2]f32);  // from index 2 on: a copy of what is squared
 var part: [2]f32 align(8) = @zeros([2]f32);           // what goes to the norm PE
-var total: [X]f32 align(8) = @zeros([X]f32);
-var x16: [X + 2]f16 align(8) = @zeros([X + 2]f16);    // x', then the mean (f16) in a word
+var total: [X]f32 align(16) = @zeros([X]f32);
+var x16: [X + 2]f16 align(16) = @zeros([X + 2]f16);   // x', then the mean (f16) in a word
 var rec = @zeros([1]u32);                             // r_post
+
+const d_h = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> h[i] });
+const d_pre = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> pre[2 + i] });
+const d_post = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> post[2 + i] });
+const d_a = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> a[2 + i] });
+const d_t = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> t[i] });
+const d_twin = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> twin[2 + i] });
+const d_total = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> total[i] });
+const d_x16 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> x16[i] });
 
 var b: u16 = 0;
 var at: u16 = 0;                                      // constants of the block
-var sent: u16 = 0;                                    // words of the row: 0 nothing, 1 x' under way, 2 the mean
-var row_done: bool = false;                           // everything for the row is gone
-var sums_busy: bool = false;
-var sums_held: bool = false;
-var ended: bool = false;                              // the block's work is done
+var mean_next: u16 = 0;                               // the row: x' is under way, the mean comes next
+var left: u16 = 0;                                    // of the block's sends and its work: how many are not done. The next block starts at zero
 
 var t_words = @zeros([2]u32);
 fn stamp(k: u16) void { if (STAMPS) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[k] = t_words[0]; } }
-fn f32_n(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
-fn con(i: u16) [*]f32 { return @ptrcast([*]f32, &c32[at + i]); }
+fn con(i: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &c32[i]), .extent = X }); }
 
-fn squares(p: [*]f32) void {                          // the sum of the 32 squares, to the norm PE
-  @fmuls(f32_n(&prod, X), f32_n(p, X), f32_n(p, X));
-  for ([4]u16{ 16, 8, 4, 2 }) |n| { @fadds(f32_n(&prod, n), f32_n(&prod, n), f32_n(@ptrcast([*]f32, &prod[n]), n)); }
-  part[0] = prod[0] + prod[1];
-  if (sums_busy) { sums_held = true; } else { sums_out(); }
-}
-
-// ---- sends and reduces, one at a time each ----
-fn sums_out() void { sums_busy = true; nrd.start(&part); }
-task partial_out() void {                             // this PE's part of a norm reduce is gone
-  sums_busy = false;
-  if (sums_held) { sums_held = false; sums_out(); }
-  block_end();
-}
-task x_sent() void {                                  // the row: x', then the mean, which was made meanwhile
-  if (sent == 1) {
-    sent = 2;
-    amc.send_n(@ptrcast([*]u32, &x16[X]), 1);
-    return;
-  }
-  row_done = true;
-  if (!(HEAD and b == NB)) { brd.start(&total); }     // (root: both arms of the row reduce. Not before: it uses the microthread of the packets)
-  block_end();
+fn halves() f32 {                                     // the sum of t
+  @fadds(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> t[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> t[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> t[16 + i] }));
+  @fadds(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> t[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> t[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> t[8 + i] }));
+  @fadds(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> t[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> t[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> t[4 + i] }));
+  @fadds(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> t[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> t[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2} -> t[2 + i] }));
+  return t[0] + t[1];
 }
 
 // ---- the blocks ----
+// Sends and reduces of a block: x' and its mean on the row, then the row reduce is armed; the sum of h^2; the sum of o^2. The two sums use one microthread and one word: when totals arrive the first sum has
+// long left, since no packet leaves the mid row without r_pre, which the norm PE makes of every PE's first sum.
 fn start_block() void {
-  row_done = false; ended = false;
-  sent = 1;
-  const head = HEAD and b == NB;
-  @fmuls(f32_n(&t, X), f32_n(&h, X), f32_n(con(0), X));
-  @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = &x16, .extent = X }), f32_n(&t, X));
-  amc.send_n(@ptrcast([*]u32, &x16), X / 2);
-  if (!head) {
-    rmc.arm(&rec);
-  }
-  // the mean of x', for the row, and the sum of squares of h while x' travels
-  @fh2s(f32_n(&t, X), @get_dsd(mem1d_dsd, .{ .base_address = &x16, .extent = X }));
-  for ([4]u16{ 16, 8, 4, 2 }) |n| { @fadds(f32_n(&t, n), f32_n(&t, n), f32_n(@ptrcast([*]f32, &t[n]), n)); }
-  x16[X] = @as(f16, (t[0] + t[1]) * 0.0625);
-  if (head) { ended = true; return; }                 // nothing comes back
-  squares(&h);
+  @fmuls(d_t, d_h, d_pre);
+  @fs2h(d_x16, d_t);
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = X / 2, .output_queue = @get_output_queue(a_mc_res.oq) }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &x16), .extent = X / 2 }),
+         .{ .async = true, .ut_id = @get_ut_id(a_mc_res.ut), .activate = @get_local_task_id(a_mc_res.done) });
+  begun();
 }
+noinline fn begun() void {                            // x' travels: the rest of the block's start
+  mean_next = 1;
+  @fh2s(d_t, d_x16);
+  x16[X] = @as(f16, halves() * 0.0625);
+  if (HEAD and b == NB) { left = 1; return; }         // nothing comes back
+  left = 4;
+  rmc.arm(&rec);
+  @fmovs(d_post, con(at + X));
+  if (at + CB < NC) { @fmovs(d_pre, con(at + CB)); }
+  @fmovs(d_twin, d_h);
+  @fmuls(d_t, d_h, d_twin);
+  part[0] = halves();
+  nrd.start_at(&part, 1);
+}
+task x_sent() void {                                  // the row: x', then the mean, which was made meanwhile
+  if (mean_next != 0) {
+    mean_next = 0;
+    amc.send_n(@ptrcast([*]u32, &x16[X]), 1);
+    return;
+  }
+  if (!(HEAD and b == NB)) { brd.start(&total); }     // (root: both arms of the row reduce. Not before: it uses the microthread of the packets)
+  one_less();
+}
+task partial_out() void { one_less(); }               // this PE's part of a norm reduce is gone
 
 task total_in() void {
   stamp(1);
-  squares(&total);
-  @fmuls(f32_n(&a, X), f32_n(&total, X), f32_n(con(X), X));
-  if (STAMPS) { @fmovs(f32_n(&dbg, X), f32_n(&total, X)); }
+  @fmovs(d_twin, d_total);
+  @fmuls(d_t, d_total, d_twin);
+  part[0] = halves();
+  nrd.start_at(&part, 1);
+  @fmuls(d_a, d_total, d_post);
+  if (STAMPS) { @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X} -> dbg[i] }), d_total); }
 }
 
 task record_in() void {                               // r_post: the block's output, normalized, is added
   stamp(2);
-  @fmacs(f32_n(&h, X), f32_n(&h, X), f32_n(&a, X), @bitcast(f32, rec[0]));
-  ended = true;
-  const to_lane = lane.on and @as(f32, b) == c32[NC];
-  if (to_lane) { @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = &h16, .extent = X }), f32_n(&h, X)); }          // (before block_end: after the last block that takes the next position's h)
-  block_end();
+  @fmacs(d_h, d_h, d_a, @bitcast(f32, rec[0]));
+  const to_lane = lane.on and b == lane_block;
+  if (to_lane) { @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = &h16, .extent = X }), d_h); }          // (before the next block or pass: after the last block h takes the next position)
+  one_less();
   if (to_lane) {
     @mov32(@get_dsd(fabout_dsd, .{ .extent = X / 2, .output_queue = @get_output_queue(if (lane.on) lane_res.oq else 2) }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &h16), .extent = X / 2 }));
   }
 }
 var h16: [if (lane.on) X else 2]f16 align(4) = @zeros([if (lane.on) X else 2]f16);
+var lane_block: u16 = 0;
 
-fn block_end() void {                                 // the work is done and every send has been reported: nothing of this block comes later
-  if (!ended or !row_done or sums_busy or sums_held) { return; }
-  ended = false;
+fn one_less() void {
+  left -= 1;
+  if (left != 0) { return; }
   stamp(4 + b);
   b += 1; at += CB;
   if (b < (if (HEAD) NB + 1 else NB)) { start_block(); } else { finish(); }
@@ -179,6 +192,8 @@ fn begin() void {
   if (TAG) {                                          // one word into an empty queue: it does not wait
     @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(tg_res.oq) }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &h[X]), .extent = 1 }));
   }
+  @fmovs(d_pre, con(0));
+  if (lane.on) { lane_block = @as(u16, c32[NC]); }
   start_block();
 }
 fn rewind() void { b = 0; at = 0; }

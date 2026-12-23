@@ -71,37 +71,58 @@ noinline fn low(src: [*]u16, s: u16, v: bool) void { // the low bits of the next
 }
 
 // ---- sums
+// Registers: what a block or the mins need is loaded once, a position only moves the addresses of its values and sums.
+//   dest / src0 2   a block's f16 sums (part)          src1 2   the tile's columns, walking       src1 3   part again, as what is added       src1 4   steps, or mins
+//   dest / src0 3   a position's sums y                dest 4 / src0 4   part again, and a zero that stands still: part = 0 + column x begins the sums, nothing is cleared
 const g_dst = @get_dsr(dsr_dest, 2); const g_acc = @get_dsr(dsr_src0, 2); const g_col = @get_dsr(dsr_src1, 2);
+const y_dst = @get_dsr(dsr_dest, 3); const y_acc = @get_dsr(dsr_src0, 3); const g_part = @get_dsr(dsr_src1, 3);
+const g_new = @get_dsr(dsr_dest, 4); const g_zero = @get_dsr(dsr_src0, 4); const g_step = @get_dsr(dsr_src1, 4);
+const zero = [1]f16 { 0.0 };
 fn mac(x: f16) void { @fmach(g_dst, g_acc, g_col, x); }
+fn load_y(y: [*]f32, no: u16) void {
+  const d = f32_at(y, no);
+  @load_to_dsr(y_dst, d, .{ .save_address = false });
+  @load_to_dsr(y_acc, d, .{ .save_address = false });
+}
 // t: the block's first element, ni inputs, s its steps; np positions: values sx apart, sums sy apart
 noinline fn block(t: [*]u16, ni: u16, no: u16, s: [*]u16, x: [*]f16, sx: u16, np: u16, y: [*]f32, sy: u16) void {
   const z = @get_dsd(mem1d_dsd, .{ .base_address = &part, .extent = no });
   @load_to_dsr(g_dst, z, .{ .save_address = false });
   @load_to_dsr(g_acc, z, .{ .save_address = false });
-  const sd = f16_at(s, no);
-  var p: u16 = 0;
+  @load_to_dsr(g_part, z, .{ .save_address = false });
+  @load_to_dsr(g_new, z, .{ .save_address = false });
+  @load_to_dsr(g_zero, @set_dsd_length(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{64} -> zero[0] }), no), .{ .save_address = false });
+  @load_to_dsr(g_col, f16_at(t, no), .{ .save_address = true });
+  @load_to_dsr(g_step, f16_at(s, no), .{ .save_address = false });
+  load_y(y, no);
+  var p = np;
   var xp = x;
   var yp = y;
-  while (p < np) : (p += 1) {
-    @fmovh(g_dst, 0.0);
-    @load_to_dsr(g_col, f16_at(t, no), .{ .save_address = true });
-    @map(mac, @get_dsd(mem1d_dsd, .{ .base_address = xp, .extent = ni }));
-    @fmulh(g_dst, g_acc, sd);
-    const yd = f32_at(yp, no);
-    @faddhs(yd, yd, z);
+  var rest = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &x[1]), .extent = ni - 1 });
+  while (p > 0) : (p -= 1) {
+    @set_dsr_base_addr(g_col, t);
+    @fmach(g_new, g_zero, g_col, xp[0]);
+    @map(mac, rest);
+    @fmulh(g_dst, g_acc, g_step);
+    @set_dsr_base_addr(y_dst, yp);
+    @set_dsr_base_addr(y_acc, yp);
+    @faddhs(y_dst, y_acc, g_part);
     xp = @ptrcast([*]f16, &xp[sx]);
     yp = @ptrcast([*]f32, &yp[sy]);
+    rest = @increment_dsd_offset(rest, @as(i16, sx), f16);
   }
 }
 // y[p][0 .. no) += m sum[p]: the mins of a K-quant block; the sums of the positions' values are sx apart
 noinline fn mins(m: [*]u16, no: u16, sum: [*]f16, sx: u16, np: u16, y: [*]f32, sy: u16) void {
-  const md = f16_at(m, no);
-  var p: u16 = 0;
+  @load_to_dsr(g_step, f16_at(m, no), .{ .save_address = false });
+  load_y(y, no);
+  var p = np;
   var xp = sum;
   var yp = y;
-  while (p < np) : (p += 1) {
-    const yd = f32_at(yp, no);
-    @fmachs(yd, yd, md, xp[0]);
+  while (p > 0) : (p -= 1) {
+    @set_dsr_base_addr(y_dst, yp);
+    @set_dsr_base_addr(y_acc, yp);
+    @fmachs(y_dst, y_acc, g_step, xp[0]);
     xp = @ptrcast([*]f16, &xp[sx]);
     yp = @ptrcast([*]f32, &yp[sy]);
   }

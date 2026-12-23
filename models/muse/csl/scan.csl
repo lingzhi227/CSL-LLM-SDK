@@ -6,6 +6,7 @@
 //   sq_0, sq_1   the heads' sums of squares, two halves to be added
 //   untangle()   T -> q[i][h], contiguous over the heads
 //   scores       S[j][h] = sum over i of K[j][i] q[i][h]          in f16, i in order, one rounding per step; raw(m): as they are, the caller widens them
+//   scores_long  the same S for up to LB slots at once, S[h][j];  whole: a chunk of them
 //   sums         A[i][h] = sum over j of V[j][i] p[j][h]          in f16, j in order
 //   finish       part 0 or 1 of the dims of A, widened, times 2^(ks[h] / 128) PRE, into (first chunk) or onto acc
 //   wts          two chunks' weights: [ks, NH x i16 | p, f16 [j][h] | r of the new key f32]
@@ -13,10 +14,12 @@
 // ks = (k + KB) << 7 goes to the exponent field of an f32 by an integer add. It is never negative (csl/weights.csl): a sum that is exactly zero becomes a tiny number, not garbage. The factor PRE = 2^-24,
 // which makes room for KB, is the multiplier of the widening.
 //
-// Speed (simulator): 108 cycles per slot for either product (16 operations of 16 elements, 4 elements per cycle and 3 cycles each; nothing in the operands' places changes that).
+// Speed (simulator): 108 cycles per slot for either product: 16 operations of 16 elements, 5 cycles each, and 28 to go to the next slot. scores_long has vectors over the slots: 76 per slot with 64 slots, 80 with 48.
+// For the values there is no such way: the free index of p[j][h] with V[j][i] as the multiplier is the head, of V with p the dim, 16 either way.
 // A descriptor built at run time costs 20 to 50 cycles, more than many of the operations; one that is known at compile time a cycle.
 param NH: u16;
 param CM: u16;                                       // longest chunk
+param LB: u16 = CM;                                  // most slots of scores_long
 param PRE: f16;                                      // 2^-24
 const D: u16 = 16;
 const N: u16 = CM * NH;
@@ -29,8 +32,8 @@ const TC: i16 = @as(i16, NH) + 2;                    // columns of T
 const PKT: u16 = 10 * (NH + 2);                      // words of a packet
 var T: [2 * PKT]f16 align(16) = @zeros([2 * PKT]f16);
 var q: [NA]f16 align(16) = @zeros([NA]f16);
-var s16: [N]f16 align(16) = @zeros([N]f16);
-var a16: [NA]f16 align(16) = @zeros([NA]f16);        // s16 and a16 are always left cleared
+var s16: [LB * NH]f16 align(16) = @zeros([LB * NH]f16);
+var a16: [NA]f16 align(16) = @zeros([NA]f16);        // s16 (its first N) and a16 are always left cleared
 var wts: [2 * WW]i16 align(16) = @zeros([2 * WW]i16);          // two chunks: one comes in while the other is used
 var acc: [NA]f32 align(16) = @zeros([NA]f32);        // the sums of the page, all chunks
 var zero = @zeros([1]f32);
@@ -56,6 +59,7 @@ fn mac(x: f16) void { @fmach(pd, p0, p1, x); }
 fn off(p: [*]f16, i: u16) [*]f16 { return @ptrcast([*]f16, &p[i]); }
 fn h16(p: [*]f16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
 
+const new_key = @get_dsd(mem4d_dsd, .{ .tensor_access = |r, b|{D / 2, 2} -> T[2 * TC * r + b] });        // the packet's 16 numbers of the key, in order
 var sq_0: mem1d_dsd; var sq_1: mem1d_dsd;
 fn init() void {                                     // the two halves of the squares, f32 views of T (a pointer cannot be cast before the start)
   sq_0 = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &T[2 * (4 * (NH + 2) + 1)]), .extent = NH });
@@ -69,11 +73,11 @@ fn untangle() void {
 
 fn weights(odd: u16) [*]i16 { return @ptrcast([*]i16, &wts[odd * WW]); }
 fn raw(m: u16) mem1d_dsd { return h16(&s16, m * NH); }           // the scores of m slots, f16
-fn scores(k: [*]f16, m: u16) void {                  // m slots from k on
+fn scores(k: [*]f16, m: u16, apart: i8, next: u16) void {              // m slots from k on; a slot's dims are `apart` words apart, slots `next`
   @load_to_dsr(pd, slot, fixed); @load_to_dsr(p0, slot, fixed);
   @load_to_dsr(p1, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NH} -> q[i] }), walk);
   var sp: [*]f16 = &s16;
-  var kd = h16(k, D);
+  var kd = @set_dsd_stride(h16(k, D), apart);
   var j: u16 = 0;
   while (j < m) : (j += 1) {
     @set_dsr_base_addr(pd, sp);
@@ -81,10 +85,44 @@ fn scores(k: [*]f16, m: u16) void {                  // m slots from k on
     @set_dsr_base_addr(p1, &q);
     @map(mac, kd);
     sp = off(sp, NH);
-    kd = @increment_dsd_offset(kd, D, f16);
+    kd = @increment_dsd_offset(kd, @as(i16, next), f16);
   }
 }
 fn clear_scores(m: u16) void { @fmovh(raw(m), 0.0); }
+
+// Keys stored dim after dim: K[i][j], a dim's slots side by side, `room` words from one dim to the next. b slots from k on -> s16[h][j], b words from one head to the next: every sum in the same order as above, the
+// same bits. The first dim writes (0 + K q): nothing has to be cleared before.
+const nought = [1]f16 { 0.0 };
+fn begin(x: f16) void { @fmach(wd, w0, p1, x); }
+noinline fn scores_long(k: [*]f16, room: u16, b: u16) void {
+  const s = h16(&s16, b);
+  @load_to_dsr(p1, h16(k, b), fixed);
+  @load_to_dsr(wd, s, walk);
+  @load_to_dsr(w0, @set_dsd_length(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{LB} -> nought[0] }), b), fixed);
+  @load_to_dsr(pd, s, walk); @load_to_dsr(p0, s, walk);
+  var kp = k;
+  var qd = @get_dsd(mem1d_dsd, .{ .tensor_access = |h|{NH} -> q[h] });
+  @map(begin, qd);
+  var i: u16 = 1;
+  while (i < D) : (i += 1) {
+    kp = off(kp, room);
+    qd = @increment_dsd_offset(qd, NH, f16);
+    @set_dsr_base_addr(p1, kp);
+    @set_dsr_base_addr(pd, &s16);
+    @set_dsr_base_addr(p0, &s16);
+    @map(mac, qd);
+  }
+}
+// A whole chunk on its way, from slot j on, head after head, in one operation (loops of short ones share their cycles with the FIFO's thread: three times as slow), out of scores_long's scores, whose heads are
+// b = LB or 2 CM words apart, or (b = 0) out of scores'.
+const of_long = @get_dsd(mem4d_dsd, .{ .tensor_access = |h, j|{NH, CM} -> s16[@as(i16, LB) * h + j] });
+const of_two = @get_dsd(mem4d_dsd, .{ .tensor_access = |h, j|{NH, CM} -> s16[@as(i16, 2 * CM) * h + j] });
+const of_slots = @get_dsd(mem4d_dsd, .{ .tensor_access = |h, j|{NH, CM} -> s16[@as(i16, NH) * j + h] });
+fn whole(b: u16, j: u16) mem4d_dsd {
+  var d = of_slots; var at = j * NH;
+  if (b == LB) { d = of_long; at = j; } else if (b > 0) { d = of_two; at = j; }
+  return @increment_dsd_offset(d, @as(i16, at), f16);
+}
 
 fn sums(v: [*]f16, m: u16, odd: u16) void {          // a16 for m slots
   @load_to_dsr(pd, dim, walk); @load_to_dsr(p0, dim, walk); @load_to_dsr(p1, dim, fixed);

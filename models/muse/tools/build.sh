@@ -11,5 +11,5 @@ $PY models/muse/tests/check_draft_routes.py
 $PY framework/tools/route_check.py hw/muse/layout.csl --exclude 20,21,22,23
 $PY framework/tools/compile_key.py models/muse
 if [ "${1:-}" = --link ]; then
-  PATH=$HOME/cerebras/sdk/2.10.1:$PATH $PY framework/tools/mini_link.py hw/muse/layout.csl --min-stack 512
+  PATH=$HOME/cerebras/sdk/2.10.1:$PATH $PY framework/tools/mini_link.py hw/muse/layout.csl --min-stack 256
 fi

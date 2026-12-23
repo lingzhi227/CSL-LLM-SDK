@@ -25,7 +25,7 @@ class FakeDevice:
     def __init__(self, plan, rule, clock=749e6, speed=1.0, first=1_270_000, read=277_000, write=1_270_000):
         self.rule, self.hz, self.first, self.read, self.write = rule, clock * speed, first, read, write
         self.at = plan.fat().xy(plan.front.XD, plan.front.YC)
-        self.sym = dict(prompt=np.zeros(PMAX, np.uint32), ctl=np.zeros(8, np.uint32), cnt=np.zeros(8, np.uint32), log=np.zeros((LMAX, 4), np.uint32))
+        self.sym = dict(prompt=np.zeros(PMAX, np.uint32), ctl=np.zeros(9, np.uint32), cnt=np.zeros(8, np.uint32), log=np.zeros((LMAX, 4), np.uint32))
         self.kv, self.base, self.kept, self.running = [], 0, 0, False
         self.t0, self.start, self.out, self.calls = time.monotonic(), 0, None, []                   # calls: launches, for tests
 

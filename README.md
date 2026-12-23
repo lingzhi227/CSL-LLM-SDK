@@ -12,7 +12,7 @@ A second part, [disaggregated decoding](#disaggregated-decoding), measures what 
 | [Qwen3.8-27B](models/qwen38/README.md) | dense, Gated DeltaNet and full attention, drafting layer (MTP) | FP8, unchanged, 29 GB; FP8 KV cache | 44,352 | 810–1,227 with MTP | 568 at 40,000–44,352 (its limit) | **about 1,850**, up to 128K | verified |
 | [Gemma 4 26B-A4B](models/gemma4/README.md) | mixture of experts (128, 8 per token) and a dense MLP, window and full attention, with Google's drafter on the same wafer | Google's 4-bit QAT checkpoint and its drafter, exact as 4-bit codes and steps, 15 + 0.3 GB | 131,508 | 2,906–6,253 (1,390 plain) | 2,116 (828 plain) | not offered | verified, 1 failed token |
 | [DeepSeek-V2-Lite-Chat](models/deepseek_v2_lite/README.md) | mixture of experts (64 + 2, 6 per token), multi-head latent attention | experts int8 with a scale per channel, the rest f16, from the BF16 checkpoint | 163,840 | 1,897–2,435 (1,768–1,800 plain) | 811 (728 plain) | not offered | verified, open point |
-| [Muse Glimmer 30B](models/muse/README.md) | dense, window and full attention, with Meta's DFlash drafter on the same wafer | Meta's 4-bit GGUF (Q4_K, Q5_K, Q6_K), unchanged, 19.7 + 1.6 GB | 131,072 | 1,150–1,946, mean 1,554 (687 plain) | 1,284 (459 plain) | not offered | verified, open point |
+| [Muse Glimmer 30B](models/muse/README.md) | dense, window and full attention, with Meta's DFlash drafter on the same wafer | Meta's 4-bit GGUF (Q4_K, Q5_K, Q6_K), unchanged, 19.7 + 1.6 GB | 131,072 | 1,412–2,406, mean 1,909 (872 plain) | 1,517 (543 plain) | not offered | verified |
 | [Inkling 2 Mini](models/inkling2_mini/README.md) | mixture of experts (128, 8 per token), layers 6 to 17 run three times | NVFP4 and MXFP8 experts, BF16 exact as f16, unchanged, 19.6 GB | 1,024 | 864–997 (751 plain) | – | not offered | verified at 1,024 positions, open point |
 | [Qwen4-35B-A3B](models/qwen4/README.md) | mixture of experts (256 + 1, 8 per token), Gated DeltaNet and sparse attention, a hashed n-gram embedding, drafting layer (MTP) | from the BF16 checkpoint: experts and embedding 4-bit, n-gram table 2-bit, head 8-bit, the rest f16, 26.1 GiB; FP8 KV cache | 109,392 | 1,231–2,005 with MTP (718 plain) | 1,538 after 109,000 tokens, its limit (649 plain) | not offered | runs, gate in its own formats; open points |
 
@@ -28,7 +28,6 @@ the checkpoint's weights). At every step the wafer's token must be the reference
   prompt exchanges two room names, and so does the reference.
 * **DeepSeek-V2-Lite:** 20 of 5,721 tokens fail the gate. The cause is the 8-bit weights, not the engine: against the reference with the same 8-bit weights, none of 2,996 fails.
   Whether to accept them or to build weights with a scale per cell is open.
-* **Muse:** the chat service's acceptance on the CS-3 ran with an earlier build; on the final build it passed 86 checks on an emulated wafer, not yet on the CS-3.
 * **Inkling 2 Mini:** one failed token in 482 of its chat service, found when this release judged that conversation (none in 1,865 tokens of its runs).
 * **Qwen4-35B-A3B** is not verified in this sense: its weights are rounded (experts 4-bit, the n-gram table 2-bit; KL 0.135 against the exact model, Qwen's FP8
   release 0.031), and its gate's reference is the model in the wafer's formats. Against it 3 of 3,280 judged tokens fail (0.73 to 1.66 logits), all

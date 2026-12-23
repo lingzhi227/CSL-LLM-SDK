@@ -1,6 +1,6 @@
 # E1: the wafer's numerics on real text
 
-`ranges.py`: ranges of every value that is sent or stored, from the golden model. `emulate.py` + `wafer.c`: the rounding points of the wafer switched on in the golden model, first choices and KL against it (three texts done, the tool-call text not). Part B: single positions at which the device's logits are off by several percent.
+`ranges.py`: ranges of every value that is sent or stored, from the golden model. `emulate.py` + `wafer.c`: the rounding points of the wafer switched on in the golden model, first choices and KL against it: part C. Part B: single positions at which the device's logits are off by several percent.
 
 ## A. Ranges
 
@@ -107,3 +107,19 @@ only up to 0.3 % (json 47), 3.8 % (json 126) and 3.0 % (math 97), so this mild t
 
 Run 003 with the normal fill order equals golden in all 256 tokens of all six texts. With the other fill order `tool` leaves golden at token 250, where golden's two best are 0.011 apart. In the four texts with
 short prompts the logits of the two orders are bit-identical up to the one made by position 234; the first that differs is made by position 235, the first that the two rings of the window layers put on different page rows.
+
+## C. The wafer's arithmetic, against BF16 and against the 4-bit weights
+
+Teacher-forced on the six short texts, every position (KL in nats, mean over the positions; "other": positions with another first choice). `emulate.py run --config all` for the wafer; `official_bf16.py` runs the official checkpoint
+once with every intermediate in f32 and once in the BF16 arithmetic of the official code.
+
+| text | positions | wafer's arithmetic against f32 (same 4-bit weights) | BF16 arithmetic against f32 (same official weights) | 4-bit weights against the official ones (both f32) |
+|---|---:|---:|---:|---:|
+| code | 640 | 9.0e-6, 0 other | 1.2e-3, 8 other | 1.3e-2, 20 other |
+| json | 816 | 7.1e-6, 0 | 4.2e-4, 7 | 6.4e-3, 21 |
+| Chinese | 615 | 1.2e-5, 0 | 1.3e-3, 10 | 1.7e-2, 37 |
+| chat | 623 | 1.4e-5, 1 | 1.3e-3, 14 | 2.3e-2, 35 |
+| math | 647 | 1.1e-5, 3 | 9.7e-4, 6 | 1.1e-2, 18 |
+| tool | 1,255 | 7.1e-5, 0 | 1.5e-2, 15 | 3.6e-2, 50 |
+
+So the wafer's roundings change 60 to 200 times less than the arithmetic in which the official code runs, and that in turn less than the 4-bit weights do.

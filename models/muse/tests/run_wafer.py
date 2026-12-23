@@ -28,7 +28,9 @@ p = argparse.ArgumentParser()
 p.add_argument("--artifact", required=True); p.add_argument("--mode", default="hw"); p.add_argument("--dir", required=True); p.add_argument("--data", required=True); p.add_argument("--prompts", required=True)
 p.add_argument("--expect"); p.add_argument("--out", default="out.json"); p.add_argument("--scales", default="", help="XS:CA:CV"); p.add_argument("--clock", type=float, default=749e6)
 p.add_argument("--fills", default=""); p.add_argument("--draft", default="")
-p.add_argument("--leads", default="", help="with --draft: the texts below 1,000 tokens once more with drafts and lookup and these values of the driver's `lead` (csl/driver.csl, pace)")
+p.add_argument("--sweep-below", type=int, default=1000, help="--leads and --blocks take the texts with fewer tokens than this")
+p.add_argument("--leads", default="", help="with --draft: the short texts (--sweep-below) once more with drafts and lookup and these values of the driver's `lead` (csl/driver.csl, pace)")
+p.add_argument("--blocks", default="", help="with --draft: the texts below 1,000 tokens once more with drafts and lookup and blocks of these lengths")
 a = p.parse_args()
 w = plan_from_json(json.loads((Path(a.dir) / "plan.json").read_text()))
 z = pack.Scales(*(int(v) for v in a.scales.split(":"))) if a.scales else pack.Scales()
@@ -82,7 +84,10 @@ try:
                 for g in (0, GMAX): run(j, g, fill, draft[0])
     for lead in (int(v) for v in a.leads.split(",") if v):
         for j in jobs:
-            if len(j["tokens"]) < 1000: run(j, GMAX, None, draft[0], lead)
+            if len(j["tokens"]) < a.sweep_below: run(j, GMAX, None, draft[0], lead)
+    for block in (int(v) for v in a.blocks.split(",") if v):
+        for j in jobs:
+            if len(j["tokens"]) < a.sweep_below: run(j, GMAX, None, block)
 finally:
     dev.stop()
 n = sum("exact" in r for r in res)

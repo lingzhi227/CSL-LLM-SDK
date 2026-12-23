@@ -29,3 +29,42 @@ The earlier engines' list is `models/deepseek_v2_lite/docs/lessons.md` (and the 
     FIFOs, were right. Use 8 to 11 for explicit ones (stride registers from the high end too).
 16. **A queue of tasks hid the real limit of a line.** In a two-level tree reduce the segments' and the leaders' streams run over the same links in the same direction: two words per value and link. As long as leaders waited for their kernels that did not
     show. With FIFOs between the streams the waiting was gone and the sums of 256 values still needed 512 cycles; of 650 cycles expected from a trace 300 came. Count the words per link before estimating from gaps in one PE's time line.
+17. **The fixed cost of a vector operation decides, not its rate.** In the second round on the cells and the stream, norm and mid PEs no operation got faster. What went away: descriptors built at run time (about ten instructions each; 20 cycles
+    an operation, against 5 to 7 with a descriptor the compiler knows and 2 to 3 with a loaded register), loads of registers inside a phase (they can be loaded while the fabric works), `bool` flags (they share a word: five instructions to set one,
+    a `u16` takes one), a task between "the packet is there" and "the products begin". A region's layer went from 16.0 k to 12.0 k cycles with the same bits. `tools/pe_trace.py` shows it: one PE's instructions as source lines.
+18. **x times x runs at half speed.** Two vector operands are read in one cycle only from different banks: they have to start 2 or 4 sixteen-bit words apart modulo 8. A square has both at the same place: copy first, or keep a twin at an offset.
+19. **What a phase waits for changes when the work around it gets faster.** The down tile's decode could begin only when its place was free, and took longer than the packet's way. Halving the decode helped less than cutting it: the costly quarter is
+    expanded much earlier into a place of its own (512 bytes), the rest on the way. And a test without the KV pool measured the wrong thing: there the decodes that the pool hides are the limit. It waits now as long as a pool takes.
+20. **Equal segments are not the best tree.** All segments of a two-level reduce are ready at the same time, but the chain of the leaders reaches the ones near the root last. Segments that grow toward the root cost nothing and take half the adders off
+    the longest way. Only where all PEs of the line work: in a pool, where the pages near the root are the last ones, short equal segments are as good.
+21. **A kernel measured alone is not the kernel in its program.** Scores of the KV pool in vectors of 48 slots instead of 16: 25 % fewer cycles in the micro test, 12 % of a step expected, 1 % came. The scores leave through a FIFO that a thread
+    empties, one word every two cycles. Behind a long vector operation that thread costs almost nothing; beside scalar instructions each of the two slows the other down to half. Fewer, longer products left it nothing to hide behind. Sending a
+    chunk in one operation with a 4D descriptor instead of 16 short ones brought 5.6 %. Trace the whole program (old and new, same data) before believing a kernel's number.
+22. **Tune what waits for a measured time again after every speed-up.** The driver feeds a guess a fixed `lead` before region 0 is free. With regions 20 % faster the old value cost 2.7 % at short texts and 6 % at 130 K; a value 16 % below the best
+    one costs 40 %. It is a word the host writes, so finding that out needed no build: keep such constants out of the program.
+23. **A test that interrupts must make sure that there is something to interrupt.** "The client leaves after a second" failed twice on the CS-3 because the reply was over in 0.3 s; on the emulated wafer the same request runs for minutes.
+
+(24 to 31: from the two-part input of the MLP, an option that was built, measured and left out: design.md section 4)
+
+24. **What is linear can be begun before it is complete, if there is time to begin.** An MLP's input is the old state plus the attention block's output times a factor. The products with the old state are made while the KV pool works; only those
+    with the output are left on the critical path, and the factor need not be known for them, as it multiplies the sums. On the CS-3 740 cycles less per layer of 18,400, if the pool takes 7,000 cycles; nothing if it takes 4,350. The same for attention's input won nothing: between an MLP and the next attention block the
+    cells have no idle time to put the products into. Simulated in a small region both looked right; only the real region has the real distances. Look for the idle time first, then for work to put into it.
+25. **A list of jobs instead of flags.** The cell had a queue of tiles, bit masks of what is decoded and what may be overwritten. The order never changes, so two counters are enough: jobs done, and how far the phase allows. That gave back the memory
+    lesson 24 needs, and the program reads like its time table.
+26. **The first source gives the length of a vector operation**, not the destination, and not the second source. A register that is never the first source can be loaded once at compile time with the longest length. The other way round it bites: a source
+    descriptor longer than its destination writes on behind it.
+27. **A fatal error of the simulator stands in `sim.log` only;** the test waits for ever. What waits for a run has to look at that file, too. (The error: a tile's part decoded behind its buffer, over the table of tasks.)
+28. **Resources shared because two things never overlap have to be looked at again when the order changes.** The mid PE's sums and its packet used one microthread, as the sums came first. With the first part of the next sums under way while a packet
+    waits, the sums of a whole column stood still until the packet had left: up to 1,200 cycles in which the cells waited, all results right. Only the time line of one cell showed it.
+29. **A mean over texts hides single positions.** The rounding of the two-part inputs had the same mean error on five of six texts, and the generated tokens did not show it. One prompt position of the sixth was ten times worse. The test that told
+    chance from weakness: the same run three times with the input disturbed by one rounding's worth of noise, for the old arithmetic, the new one and f32.
+30. **Measure with the waits of the real machine.** The region was timed with a stand-in of 7,000 cycles for the pool; the real one takes 4,500 to 5,000 at short contexts, and there most of the gain is gone. A stand-in needs the whole range, and
+    the first question to a change that hides work behind a wait is how long that wait is at its shortest.
+31. **Compare totals before parts.** Two time stamps had moved to other events between two versions: the MLP block looked 800 cycles faster and the attention block 800 slower, and the sum was the same.
+32. **The simulator can lose the wake-up of a microthread that waits at an empty FIFO; the CS-3 does not.** A long-page pool test stood still, always at the same place, with one, two or three threads: the last words had been pushed, the reader
+    never took them. The instruction log showed when: the last push lands while the main thread is half way through writing a destination descriptor register (`@load_to_dsr`). Every stop had it (nine of nine) and none of 2,259 transfers that went on.
+    A program of nothing but such reduces stops in the simulator once in some 450 rounds; on the CS-3 120,000 roots made 2.6 x 10^12 rounds in 14 seconds, none stopped, no sum wrong. So a stall in the simulator alone is not yet the program's: find
+    the instruction, make it small, ask the machine. For a test in the simulator another starting point is enough.
+33. **Seconds are the wrong unit for "it hangs".** Two loop tests were taken for stalled: the host gave up after 300 and 600 seconds without a result, and a busy machine simulated 274 cycles per second. With an hour's patience the same program gave
+    the right tokens. A real stop ends by itself with `No data movement`; before calling anything a stall look whether the cycle counter still runs.
+34. **A limit on the time of a hardware job counts its queue.** `timeout 1500` killed the client twice before it had a machine, and the job stayed in the queue without it. Start the clock when the runtime is up, and cancel by the id in `run_meta.json`.

@@ -11,7 +11,7 @@ from models.muse.ref import pool_engine as ref                           # noqa:
 F32, F16, U32 = np.float32, np.float16, np.uint32
 NH, CM = 16, 16
 arg = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
-dev = Device(arg("--artifact", str(Path(arg("--dir", ".")) / "out")), arg("--mode", "sim"), 1)
+dev = Device(arg("--artifact", str(Path(arg("--dir", ".")) / "out")), arg("--mode", "sim"), 1, trace="--trace" in sys.argv)
 rng = np.random.default_rng(3)
 bits = lambda v: np.ascontiguousarray(v).view(U32)
 bad = 0

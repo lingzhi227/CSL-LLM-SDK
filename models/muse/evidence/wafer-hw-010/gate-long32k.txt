@@ -1,0 +1,7 @@
+long32k (guesses 0, guesses 24, guesses 0, guesses 24): prompt 31981, 205 tokens: 204 equal, 1 near ties, 0 FAILURES; largest logit, wafer - golden: mean +0.0125, mean size 0.0435, largest 0.8176 at token 39
+    near tie token   46 (position 32027): wafer 10691, golden 8553; the wafer's is golden's number 2, 0.033 logits behind
+long32k: runs (guesses 0) and (guesses 24): IDENTICAL, 205 tokens
+long32k: runs (guesses 0) and (guesses 0): IDENTICAL, 205 tokens
+long32k: runs (guesses 0) and (guesses 24): IDENTICAL, 205 tokens
+TOTAL: 205 tokens judged: 204 equal, 1 near ties (second choice, at most 0.5 behind), 0 FAILURES; largest logit, wafer - golden: mean size 0.0435, largest 0.8176
+GATE PASSED

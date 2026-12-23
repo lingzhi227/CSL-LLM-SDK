@@ -1,48 +1,36 @@
-"""Two wafer runs of the same texts against golden and against each other, token by token: are isolated logit errors at the same places?
-
-    python models/muse/tests/compare_runs.py A/gate.json B/gate.json [--above 0.02]           # both from tests/gate.py (with golden_logit), out.json beside each
-
-The relative error of the wafer's largest logit at every token: wafer / golden - 1, in raw head sums (golden's norm factor cancels). Only tokens up to the first difference between the two runs (and the one at it)
-stand on the same text and can be compared.
-"""
-import argparse
+"""Two builds whose roundings differ (another order of sums): the same tokens?   python3 models/muse/tests/compare_runs.py NEW/out.json OLD/out.json
+Files of run_wafer.py. Within a build every run of a text must be the same bits, guesses or not; between builds the tokens are compared, the logits measured, and the speeds set side by side."""
 import json
-from pathlib import Path
+import sys
 
 import numpy as np
 
-ap = argparse.ArgumentParser()
-ap.add_argument("a"); ap.add_argument("b"); ap.add_argument("--above", type=float, default=0.02)
-a = ap.parse_args()
-
-
-def load(f):
-    """name -> (tokens, relative error of the logit, difference in official logits, golden's logit), the first run of every text"""
-    g, out = json.loads(Path(f).read_text()), {}
-    runs = {}
-    for r in json.loads(Path(f).with_name("out.json").read_text()): runs.setdefault(r["name"], r)
-    for r in g["runs"]:
-        if "logit_difference" in r and r["name"] not in out:
-            assert "golden_logit" in r, f"{f}: made by an older gate.py, run it again"
-            d, y = np.array(r["logit_difference"]["all"]), np.array(r["golden_logit"])
-            out[r["name"]] = (runs[r["name"]]["tokens"], d / y, d, y)
-    return out
-
-
-A, B = load(a.a), load(a.b)
-line = lambda c: print("| " + " | ".join(c) + " |")
-line(["text", "tokens compared", "median size, A", "B", "99 %, A", "B", f"above {a.above:.0%}, A", "B", "both", "correlation of the signed errors"]); line(["---"] * 10)
-rows, at = [], 0
-for n in A:
-    if n not in B: print(f"{n} is missing in B"); continue
-    ta, tb = A[n][0], B[n][0]
-    k = next((i for i, (x, y) in enumerate(zip(ta, tb)) if x != y), min(len(ta), len(tb)))
-    ea, eb = A[n][1][:k], B[n][1][:k]
-    x, y = np.abs(ea) > a.above, np.abs(eb) > a.above
-    line([n, f"{k} of {len(ta)}", f"{np.median(np.abs(ea)):.2%}", f"{np.median(np.abs(eb)):.2%}", f"{np.quantile(np.abs(ea), .99):.1%}", f"{np.quantile(np.abs(eb), .99):.1%}", str(x.sum()), str(y.sum()), str((x & y).sum()),
-          f"{np.corrcoef(ea, eb)[0, 1]:+.2f}"])
-    rows += [(n, i, ta[i], A[n][3][i], ea[i], eb[i], A[n][2][i], B[n][2][i]) for i in np.flatnonzero(x | y)]
-    if k < min(len(ta), len(tb)): print(f"{n}: the runs differ from token {k} on ({ta[k]} and {tb[k]})")
-print(f"\nTokens with an error above {a.above:.0%} in either run:\n")
-line(["text, token", "id", "golden's logit", "A: error", "B: error", "A: wafer - golden", "B: wafer - golden"]); line(["---"] * 7)
-for n, i, t, y, ea, eb, da, db in sorted(rows, key=lambda r: -max(abs(r[4]), abs(r[5]))): line([f"{n} {i}", str(t), f"{y:.2f}", f"{ea:+.1%}", f"{eb:+.1%}", f"{da:+.2f}", f"{db:+.2f}"])
+new, old = (json.load(open(f)) for f in sys.argv[1:3])
+key = lambda r: (r["name"], r["guesses"], r.get("block", 0), r.get("lead", 0), str(r.get("fill")))
+kind = lambda r: ("plain", "lookup", "drafts", "both")[(r["guesses"] > 0) + 2 * (r.get("block", 0) > 0)]
+O = {key(r): r for r in old}
+bad = 0
+print("inside the new build:", sum(r.get("same") is True for r in new), "runs the same bits as the text's first,", sum(r.get("same") is False for r in new), "different;",
+      "wrong tags", sum(r["wrong_tags"] for r in new))
+bad += sum(r.get("same") is False for r in new)
+for name in dict.fromkeys(r["name"] for r in new):
+    a = next((r for r in new if r["name"] == name), None); b = next((r for r in old if r["name"] == name), None)
+    if b is None: print(f"{name:10} not in the old build"); continue
+    n = min(len(a["tokens"]), len(b["tokens"]))
+    first = next((i for i in range(n) if a["tokens"][i] != b["tokens"][i]), None)
+    m = n if first is None else first
+    d = np.abs(np.array(a["logits"][:m]) / np.array(b["logits"][:m]) - 1) * 100                      # (the log's logits carry a power of two)
+    print(f"{name:10} prompt {a['prompt']:6}: {n} tokens, " + ("the same" if first is None and len(a["tokens"]) == len(b["tokens"]) else f"DIFFERENT from token {first if first is not None else n} on") + (f"; logits differ by {np.median(d):.3f} % (median), {d.max():.2f} % at most" if m else ""))
+print("\ntokens per second (in brackets the old build)")
+kinds = ("plain", "lookup", "drafts", "both")
+print(f"{'':10} {'prompt':>6}" + "".join(f"{k:>18}" for k in kinds))
+for name in dict.fromkeys(r["name"] for r in new):
+    row = {}
+    for r in new:
+        if r["name"] == name and not r.get("lead") and not r.get("fill") and r.get("tokens_per_s") and kind(r) not in row:
+            o = O.get(key(r)); row[kind(r)] = f"{r['tokens_per_s']:.0f} ({o['tokens_per_s']:.0f})" if o else f"{r['tokens_per_s']:.0f}"
+    print(f"{name:10} {next(r['prompt'] for r in new if r['name'] == name):6}" + "".join(f"{row.get(k, '-'):>18}" for k in kinds))
+base = max((r.get("block", 0) for r in new[:8]), default=0)
+rest = [r for r in new if r.get("lead") or (r.get("block", 0) and r["block"] != base)]
+for r in rest: print(f"{r['name']:10} block {r.get('block', 0)}, lead {r.get('lead', 0) or 'as built'}: {r['tokens_per_s']:.0f}")
+sys.exit(bad != 0)

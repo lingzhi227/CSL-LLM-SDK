@@ -69,6 +69,14 @@ class Fill:
         at = (0 if self.kinds[l] == "g" else g * self.SF * 2 * D) + i * sl * 2 * D
         return at, at + sl * D, sl
 
+    def key_at(self, l, j, i):
+        """word of dim i of slot j (arrays) in layer l's K, counted from K's first word: a window layer's slot after slot, a global layer's in blocks of 32, 48, 48, .. slots, dim after dim (csl/chunks.csl)"""
+        j = np.asarray(j)
+        if self.kinds[l] == "w": return j * D + i
+        first = np.where(j < 2 * CM, 0, 2 * CM + (j - 2 * CM) // (3 * CM) * (3 * CM))
+        room = np.minimum(np.where(j < 2 * CM, 2 * CM, 3 * CM), self.SF - first)
+        return first * D + i * room + (j - first)
+
     @property
     def words(self): return self.kinds.count("g") * self.SF * 2 * D + self.kinds.count("w") * self.S * 2 * D
 

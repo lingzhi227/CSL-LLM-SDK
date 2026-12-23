@@ -1,23 +1,23 @@
 ok    context: 131072
 ok    streaming: the reply belongs to this conversation: 47 + 144 tokens, 0 cached
-ok    streaming: reasoning and answer, piece by piece: 20 pieces, first after 0.17 s, {'prompt_tokens': 47, 'cached_tokens': 0, 'prefill_s': 0.01873, 'decode_s': 0.22314, 'decode_tok_s': 640.9, 'total_s': 0.3907}
-ok    Which of them is bes: the reply belongs to this conversation: 206 + 113 tokens, 190 cached
+ok    streaming: reasoning and answer, piece by piece: 11 pieces, first after 0.05 s, {'prompt_tokens': 47, 'cached_tokens': 0, 'prefill_s': 0.01227, 'decode_s': 0.10003, 'decode_tok_s': 1429.6, 'total_s': 0.1563}
+ok    Which of them is bes: the reply belongs to this conversation: 206 + 120 tokens, 190 cached
 ok    ... everything before it was on the chip: 190 of 206
-ok    请用中文回答：里斯本在哪个国家？: the reply belongs to this conversation: 336 + 55 tokens, 318 cached
-ok    ... everything before it was on the chip: 318 of 336
-ok    Write a Python funct: the reply belongs to this conversation: 411 + 165 tokens, 390 cached
-ok    ... everything before it was on the chip: 390 of 411
+ok    请用中文回答：里斯本在哪个国家？: the reply belongs to this conversation: 343 + 55 tokens, 325 cached
+ok    ... everything before it was on the chip: 325 of 343
+ok    Write a Python funct: the reply belongs to this conversation: 418 + 160 tokens, 397 cached
+ok    ... everything before it was on the chip: 397 of 418
 ok    after four turns: the same reply from position 0: '```python\ndef is_leap_year(year: int) -> bool:\n    """Return'
-ok    without the reasoning: the reply belongs to this conversation: 567 + 126 tokens, 410 cached
-ok    ... the prompt before is on the chip, the answer is read again: 410, used before 575
+ok    without the reasoning: the reply belongs to this conversation: 569 + 123 tokens, 417 cached
+ok    ... the prompt before is on the chip, the answer is read again: 417, used before 577
 ok    after going back: the same reply from position 0: 'Marie Curie, née Maria Skłodowska, was a Polish-French physi'
-ok    another last message: the reply belongs to this conversation: 565 + 23 tokens, 0 cached
-ok    ... parts before the remembered position: read from the start: 0 of 567
+ok    another last message: the reply belongs to this conversation: 567 + 24 tokens, 0 cached
+ok    ... parts before the remembered position: read from the start: 0 of 569
 ok    the same request again: everything but its last token is on the chip
-ok    ... and gives the same answer: 'Stop here. Say goodbye.\n\nWe should comply.'
-WRONG max_tokens
-ok    a reply that max_tokens cut: the reply belongs to this conversation: 565 + 23 tokens, 564 cached
-ok    the turn after it: the reply belongs to this conversation: 597 + 60 tokens, 587 cached
+ok    ... and gives the same answer: 'Stop here. Say goodbye.\n\nWe'
+ok    max_tokens
+ok    a reply that max_tokens cut: the reply belongs to this conversation: 567 + 10 tokens, 566 cached
+ok    the turn after it: the reply belongs to this conversation: 593 + 60 tokens, 576 cached
 ok    a tool call: the reply belongs to this conversation: 418 + 96 tokens, 0 cached
 ok    ... as the API has it: [('get_weather', {'city': 'Zurich', 'days': 2})]
 ok    the tool's result: the reply belongs to this conversation: 547 + 106 tokens, 513 cached
@@ -26,25 +26,25 @@ ok    tool_choice none: no tools in the prompt
 ok    plain completion: greedy whatever temperature says: '17 + 25 = 42'
 ok    ... and the same every time
 ok    a stop string ends the answer before it: '27 28 29 30 31 32 33 34 35 36 '
-ok    ... and the turn on the chip: {'prompt_tokens': 74, 'completion_tokens': 175, 'total_tokens': 249, 'prompt_tokens_details': {'cached_tokens': 0}}
+ok    ... and the turn on the chip: {'prompt_tokens': 74, 'completion_tokens': 193, 'total_tokens': 267, 'prompt_tokens_details': {'cached_tokens': 0}}
 ok    without it, after it: the reply belongs to this conversation: 74 + 898 tokens, 73 cached
 ok    ... the whole answer: '93 394 395 396 397 398 399 400'
 ok    xhigh, a JSON schema, a date, control tokens in a message: the reply belongs to this conversation: 102 + 80 tokens, 0 cached
-ok    the turn ends when the client leaves: 0.06 s and 81 tokens
-ok    the turn after a client has left: the reply belongs to this conversation: 98 + 94 tokens, 77 cached
+ok    the turn ends when the client leaves: 0.07 s and 239 tokens
+ok    the turn after a client has left: the reply belongs to this conversation: 98 + 102 tokens, 77 cached
 ok    ... still has the prompt on the chip: 77
 ok    after a cancelled turn: the same reply from position 0: 'The capital of France is Paris.'
-ok    also without streaming: 0.02 s
-ok    a client that leaves while its long prompt is read: 1.64 s, 4096 of 20814 tokens read
+ok    also without streaming: 0.34 s, 639 of 971 tokens
+ok    a client that leaves while its long prompt is read: 1.03 s, 4096 of 20814 tokens read
 ok    ... at the end of a part: 4096
 ok    the same prompt, 20814 tokens: the reply belongs to this conversation: 20814 + 190 tokens, 4096 cached
-ok    ... goes on where it was left: 4096; {'prompt_tokens': 20814, 'cached_tokens': 4096, 'prefill_s': 6.28139, 'decode_s': 0.33126, 'decode_tok_s': 570.5, 'total_s': 6.8348}
+ok    ... goes on where it was left: 4096; {'prompt_tokens': 20814, 'cached_tokens': 4096, 'prefill_s': 4.35886, 'decode_s': 0.13433, 'decode_tok_s': 1407.0, 'total_s': 4.5559}
 ok    after a prompt that was cancelled while it was read: the same reply from position 0: 'The only thing that is ever said about the dog in the whole '
 ok    a second question to it: the reply belongs to this conversation: 21015 + 90 tokens, 21003 cached
-ok    ... reads only the question: prefill 0.00759 s, first text after 0.20 s
+ok    ... reads only the question: prefill 0.00535 s, first text after 0.04 s
 ok    two clients at once, 1: the reply belongs to this conversation: 73 + 340 tokens, 0 cached
-ok    two clients at once, 2: the reply belongs to this conversation: 73 + 328 tokens, 0 cached
-ok    ... one after the other; who left the queue is not served: 2 in the queue, first text after 0.29 and 1.05 s
+ok    two clients at once, 2: the reply belongs to this conversation: 73 + 320 tokens, 0 cached
+ok    ... one after the other; who left the queue is not served: 2 in the queue, first text after 0.08 and 0.31 s
 ok    refused: image input: 400 cannot render the messages: this service runs the text model only: it cannot read a content part of type 'image_url'
 ok    refused: a prompt that is too long: 400 the prompt has 131139 tokens, the wafer holds 131072
 ok    refused: bad JSON: 400 not JSON: Expecting value: line 1 column 15 (char 14)
@@ -67,8 +67,7 @@ ok    wrong key
 ok    no such path
 ok    the server is still ready
 ok    reset
-ok    client, chat.jsonl: 5 turns, all earlier tokens cached: [0, 165, 370, 671, 890] of [74, 191, 397, 690, 908]
-ok    client, chinese.jsonl: 4 turns, all earlier tokens cached: [0, 457, 526, 1164] of [76, 475, 556, 1179]
-ok    client, document.jsonl: 3 turns, all earlier tokens cached: [0, 19485, 19548] of [19181, 19509, 19569]
-72 checks, 1 wrong
-  max_tokens
+ok    client, chat.jsonl: 5 turns, all earlier tokens cached: [0, 165, 370, 726, 959] of [74, 191, 397, 745, 977]
+ok    client, chinese.jsonl: 4 turns, all earlier tokens cached: [0, 457, 526, 1248] of [76, 475, 556, 1263]
+ok    client, document.jsonl: 3 turns, all earlier tokens cached: [0, 19421, 19487] of [19106, 19445, 19508]
+72 checks, 0 wrong

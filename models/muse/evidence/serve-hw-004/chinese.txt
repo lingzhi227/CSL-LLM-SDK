@@ -23,9 +23,9 @@ We should comply.
 
                          INPUT  OUTPUT  TOTAL
 Tokens          76 (0 on chip)     382    458
-Wafer time (s)           0.029   0.603  0.632
-Speed (tok/s)            2,645     631
-Round trip: 0.79 s.  Context: 457 of 131,072 positions used, 130,615 left
+Wafer time (s)           0.019   0.303  0.322
+Speed (tok/s)            4,043   1,258
+Round trip: 0.37 s.  Context: 457 of 131,072 positions used, 130,615 left
 
 > 第二个城市现在属于哪个国家？一句话回答。
 第二个城市现在属于哪个国家？一句话回答。
@@ -38,9 +38,9 @@ Round trip: 0.79 s.  Context: 457 of 131,072 positions used, 130,615 left
 
                             INPUT  OUTPUT  TOTAL
 Tokens          475 (457 on chip)      52    527
-Wafer time (s)              0.009   0.071  0.080
-Speed (tok/s)               1,998     718
-Round trip: 0.27 s.  Context: 526 of 131,072 positions used, 130,546 left
+Wafer time (s)              0.006   0.030  0.036
+Speed (tok/s)               2,975   1,703
+Round trip: 0.08 s.  Context: 526 of 131,072 positions used, 130,546 left
 
 > 用 C++ 写一个函数，计算一个 UTF-8 字符串里有多少个汉字，并用中文加注释。
 用 C++ 写一个函数，计算一个 UTF-8 字符串里有多少个汉字，并用中文加注释。
@@ -51,87 +51,93 @@ Provide code with comments in Chinese.
 
 Probably simple.
 
+Return count.
+
+Provide function int countChinese(const std::string& s)
+
+Iterate bytes.
+
+UTF-8 Chinese is 3 bytes typically U+4E00-U+9FFF etc. Also extension ranges.
+
+Provide ranges: U+4E00-U+9FFF, U+3400-U+4DBF, U+20000-U+2A6DF etc.
+
+Simplify.
+
+Provide code.
+
 
 
 ```cpp
 #include <string>
 #include <cstdint>
 
+// 判断 Unicode 码点是否属于汉字范围
+bool isChineseChar(uint32_t cp) {
+    // 常用汉字
+    if (cp >= 0x4E00 && cp <= 0x9FFF) return true;
+    // 扩展A
+    if (cp >= 0x3400 && cp <= 0x4DBF) return true;
+    // 扩展B 部分
+    if (cp >= 0x20000 && cp <= 0x2A6DF) return true;
+    return false;
+}
+
+// 从 UTF-8 字符串中解析下一个码点，返回码点并移动索引
+uint32_t decode_utf8(const std::string& s, size_t& i) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    uint32_t cp = 0;
+    size_t len = 0;
+
+    if (c < 0x80) { len = 1; cp = c; }
+    else if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; }
+    else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; }
+    else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; }
+    else { len = 1; cp = 0xFFFD; } // 无效字节
+
+    for (size_t j = 1; j < len && i + j < s.size(); ++j) {
+        unsigned char cc = static_cast<unsigned char>(s[i + j]);
+        cp = (cp << 6) | (cc & 0x3F);
+    }
+    i += len;
+    return cp;
+}
+
 // 计算 UTF-8 字符串中汉字的个数
-// 汉字主要落在 U+4E00 ~ U+9FFF 的 CJK 统一表意文字区
-int countChineseChars(const std::string& str) {
+int countChinese(const std::string& str) {
     int count = 0;
     size_t i = 0;
-    size_t len = str.size();
-
-    while (i < len) {
-        unsigned char c = static_cast<unsigned char>(str[i]);
-        uint32_t codepoint = 0;
-        size_t bytes = 0;
-
-        // 判断 UTF-8 编码的字节数
-        if ((c & 0x80) == 0) {          // 1 字节 ASCII
-            bytes = 1;
-            codepoint = c;
-        } else if ((c & 0xE0) == 0xC0) { // 110xxxxx 2 字节
-            bytes = 2;
-            codepoint = c & 0x1F;
-        } else if ((c & 0xF0) == 0xE0) { // 1110xxxx 3 字节
-            bytes = 3;
-            codepoint = c & 0x0F;
-        } else if ((c & 0xF8) == 0xF0) { // 11110xxx 4 字节
-            bytes = 4;
-            codepoint = c & 0x07;
-        } else {
-            // 非法字节，直接跳过
-            i++;
-            continue;
+    while (i < str.size()) {
+        uint32_t cp = decode_utf8(str, i);
+        if (isChineseChar(cp)) {
+            ++count; // 遇到汉字计数加一
         }
-
-        // 解析后续字节
-        for (size_t j = 1; j < bytes && i + j < len; ++j) {
-            unsigned char cc = static_cast<unsigned char>(str[i + j]);
-            if ((cc & 0xC0) != 0x80) { // 不是合法的续字节
-                codepoint = 0;
-                break;
-            }
-            codepoint = (codepoint << 6) | (cc & 0x3F);
-        }
-
-        // 判断是否为汉字
-        // 基本汉字区 U+4E00-U+9FFF，扩展区可自行补充
-        if (codepoint >= 0x4E00 && codepoint <= 0x9FFF) {
-            count++;
-        }
-
-        i += bytes;
     }
     return count;
 }
 ```
 
-函数会遍历 UTF-8 字节流，先解码出 Unicode 码点，再判断码点是否在汉字常用区间内。
+函数 `countChinese` 会遍历整个 UTF-8 字符串，按字节解码出 Unicode 码点，再判断码点是否在汉字区间内。
 
                             INPUT  OUTPUT  TOTAL
-Tokens          556 (526 on chip)     609  1,165
-Wafer time (s)              0.013   0.936  0.949
-Speed (tok/s)               2,266     650
-Round trip: 1.17 s.  Context: 1,164 of 131,072 positions used, 129,908 left
+Tokens          556 (526 on chip)     693  1,249
+Wafer time (s)              0.009   0.358  0.367
+Speed (tok/s)               3,386   1,931
+Round trip: 0.41 s.  Context: 1,248 of 131,072 positions used, 129,824 left
 
 > 把我们的对话总结成一句话。
 把我们的对话总结成一句话。
 
-Summarize conversation: user asked about Silk Road significance and cities, then which country Samarkand belongs, then C++ function count Chinese chars, now summarize in one sentence.
+Summarize conversation: user asked about Silk Road significance and cities, then which country Samarkand belongs, then C++ function count Chinese chars in UTF-8, then summarize.
 
-Provide one sentence in Chinese.
+Provide one sentence summary in Chinese.
 
 
 
-我们先聊了丝绸之路的历史意义和重要城市撒马尔罕所属国家，随后我用 C++ 写了一个带中文注释的函数来统计 UTF-8 字符串中的汉字个数。
+我们先聊了丝绸之路的历史意义和重要城市撒马尔罕所属国家，随后我用 C++ 写了一个带中文注释的函数来统计 UTF-8 字符串中的汉字数量。
 
                                 INPUT  OUTPUT  TOTAL
-Tokens          1,179 (1,164 on chip)     101  1,280
-Wafer time (s)                  0.008   0.154  0.162
-Speed (tok/s)                   1,854     649
-Round trip: 0.35 s.  Context: 1,279 of 131,072 positions used, 129,793 left
+Tokens          1,263 (1,248 on chip)     103  1,366
+Wafer time (s)                  0.005   0.071  0.077
+Speed (tok/s)                   2,732   1,428
+Round trip: 0.11 s.  Context: 1,365 of 131,072 positions used, 129,707 left
 conversation cleared on the chip; the server keeps running

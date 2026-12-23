@@ -7,41 +7,42 @@ or the laws in `docs/design.md`. Speeds are the wafer's own: its cycle counter b
 
 | | |
 |---|---|
-| Final build | run **wafer-hw-008**, 2026-12-04: the model, the DFlash drafter and lookup guesses on one wafer |
+| Final build | run **wafer-hw-010**, 2026-12-22, compiled and packed from a clean checkout of this directory by its own guide: the model, the DFlash drafter and lookup guesses on one wafer |
 | Program | `sh models/muse/tools/build.sh` writes it to `hw/muse` (755 x 1,170 PEs of the 762 x 1,172 fabric). Its `content` in `program.json` is that of the measured program (`framework/tools/compile_key.py models/muse`) |
-| Compile | 27 minutes on the cluster with 8 GB and 4 CPUs; 9,470 ELF files (measured, wafer-hw-008) |
-| Load | the program about 11.5 minutes after the queue, the weights 227 s (4.00, 3.96, 4.05, 4.14, 3.84 GiB of cell words at about 120 MB/s, the embedding, the drafter's 2.8 GB) (measured, wafer-hw-008) |
-| Link | least stack room 656 bytes, in the fullest cell (region 3, a query column); every other program has more (`framework/tools/mini_link.py`) |
+| Compile | about 27 minutes on the cluster with 8 GB and 4 CPUs (measured) |
+| Load | the program about 9.5 minutes after the queue, the weights 325 to 424 s (4.00, 3.96, 4.05, 4.14, 3.84 GiB of cell words at 48 to 113 MB/s, the embedding, the drafter's 2.8 GB) (measured, wafer-hw-010); 589 s in a later start of the service from a busy user node (36 to 53 MB/s) |
+| Link | 982 classes of programs, least stack room 272 bytes, in the fullest cell; the deepest use found is 52 (`framework/tools/mini_link.py`, `tools/stack_used.py`) |
 
-## Speed (measured, wafer-hw-008)
+## Speed (measured, wafer-hw-010)
 
-48 runs: twelve texts, each without guesses, with lookup guesses, with drafts (a block of 6: the anchor and 5 drafts) and with drafts followed by lookup. 256 new tokens for the short
-texts, 50 for the documents, 189 to 220 for the long prompts (they end where the answer ends). Tokens per second; in brackets the right guesses per round where it helps.
+60 runs: twelve texts, each without guesses, with lookup guesses, with drafts (a block of 6: the anchor and 5 drafts), with drafts followed by lookup, and the last once more as the
+service runs it: a guess goes in 40,000 cycles before region 0 is free, not 52,000 as in the program itself (`LEAD` in `host/engine.py`, [design](design.md#8-positions-in-flight-drafts-going-back)). 256 new tokens for the
+short texts, 50 for the documents, 189 to 220 for the long prompts (they end where the answer ends). Tokens per second.
 
-| Text | Prompt | Without guesses | Lookup | Drafts | Drafts, then lookup |
-|---|---:|---:|---:|---:|---:|
-| chat | 112 | 690 | 878 | 1,325 | **1,385** |
-| Chinese | 104 | 690 | 850 | 1,085 | **1,150** |
-| code | 129 | 689 | 850 | 1,453 | **1,480** |
-| JSON | 305 | 686 | 1,138 | 1,700 | **1,946** |
-| mathematics | 136 | 689 | 1,094 | 1,677 | **1,884** |
-| tool call | 744 | 680 | 894 | 1,426 | **1,478** |
-| *mean of the six* | | *687* | *951* | *1,444* | ***1,554*** |
-| document | 2,475 | 658 | 1,617 | 1,592 | **1,824** |
-| document | 7,913 | 643 | 2,153 | 1,785 | **2,512** |
-| log with four hidden codes | 7,979 | 643 | 1,119 | 1,564 | **1,714** |
-| | 31,981 | 593 | 1,126 | 1,457 | **1,655** |
-| | 63,996 | 541 | 990 | 1,345 | **1,539** |
-| | 130,583 | 459 | 817 | 1,147 | **1,284** |
+| Text | Prompt | Without guesses | Lookup | Drafts | Drafts, then lookup | As the service runs |
+|---|---:|---:|---:|---:|---:|---:|
+| chat | 112 | 876 | 1,110 | 1,621 | 1,642 | **1,694** |
+| Chinese | 104 | 876 | 1,077 | 1,294 | 1,334 | **1,412** |
+| code | 129 | 875 | 1,071 | 1,767 | 1,749 | **1,791** |
+| JSON | 305 | 870 | 1,426 | 2,091 | 2,341 | **2,406** |
+| mathematics | 136 | 874 | 1,376 | 2,064 | 2,277 | **2,345** |
+| tool call | 744 | 859 | 1,113 | 1,739 | 1,777 | **1,809** |
+| *mean of the six* | | *872* | *1,195* | *1,763* | *1,853* | ***1,909*** |
+| document | 2,475 | 824 | 2,029 | 1,943 | 2,247 | **2,246** |
+| document | 7,913 | 800 | 2,685 | 2,165 | 3,110 | **3,109** |
+| log with four hidden codes | 7,979 | 800 | 1,393 | 1,892 | 2,084 | **2,083** |
+| | 31,981 | 725 | 1,379 | 1,735 | 1,978 | **1,991** |
+| | 63,996 | 660 | 1,206 | 1,602 | 1,893 | **1,893** |
+| | 130,583 | 543 | 946 | 1,347 | 1,430 | **1,517** |
 
-* A position takes 1.09 M cycles through the five regions at short context, 1.63 M after 130,583 positions (the global layers' attention grows with the context; the window layers'
+* A position takes 0.86 M cycles through the five regions at short context, 1.38 M after 130,583 positions (the global layers' attention grows with the context; the window layers'
   does not). A round with a right guesses costs about T + a d, d = one region (design.md section 8).
 * The second document repeats much of its text in the answer, so the lookup finds long runs; the drafter is better where the answer is new.
-* Earlier builds at 112 positions: wafer-hw-004 (without the drafter) 667 tokens/s without guesses and 821 with lookup; wafer-hw-007 (with the drafter) 676 without guesses and 1,339
-  with drafts and lookup ([design](design.md#11-measured-on-the-cs-3), section 11, has every build).
+* Earlier builds at 112 positions: wafer-hw-004 (without the drafter) 667 tokens/s without guesses and 821 with lookup; wafer-hw-008 (with the drafter) 687 without guesses and 1,554
+  with drafts and lookup, as the mean of the six short texts ([design](design.md#11-measured-on-the-cs-3), section 11, has every build).
 
-**Reading a prompt** (derived from wafer-hw-008: prompt tokens over the run's time minus its decoding; the host's time is included): 3,250 tokens/s at 2,475, 3,180 at 7,979, 3,010
-at 31,981, 2,840 at 63,996 and 2,580 at 130,583 tokens (the average over the whole prompt). Short prompts are dominated by fixed times. wafer-hw-004 measured 3,000 / 2,800 / 2,700 /
+**Reading a prompt** (derived from wafer-hw-010: prompt tokens over the run's time minus its decoding; the host's time is included): 3,970 tokens/s at 2,475, 3,960 at 7,979, 3,720
+at 31,981, 3,530 at 63,996 and 3,150 at 130,583 tokens (the average over the whole prompt). Short prompts are dominated by fixed times. wafer-hw-004 measured 3,000 / 2,800 / 2,700 /
 2,500 tokens/s at 8 K / 32 K / 64 K / 130 K with the wafer's clock.
 
 **The drafter alone on the CS-3** (draft-hw-001 to 003, the production drafter with feeders in place of the target): bit-exact against its twin in every token, feature, hidden vector
@@ -56,40 +57,33 @@ tensor of the GGUF against the BF16 checkpoint (`tests/check_gguf.py`, [ref/READ
 
 | What | Run | Result |
 |---|---|---|
-| six short texts against golden's greedy transcripts | wafer-hw-008 (measured) | every run equal in all 256 tokens: 1,536 tokens per mode, all four modes |
-| two documents against golden | wafer-hw-008 | equal in all 50 tokens of each |
-| four codes hidden at 3, 31, 64 and 93 % of logs of 7,979 to 130,583 tokens | wafer-hw-008 | 4 of 4 codes named in every answer |
-| runs of a text with and without guesses | wafer-hw-008 | tokens and logit bits the same in all 36 comparisons, 0 results with a wrong tag; the same bits as wafer-hw-007 in all 48 runs (9,820 tokens) |
-| **token gate**: golden reads the wafer's own tokens; each must be golden's first choice, or its second at most 0.5 logits behind | wafer-hw-002, the first whole-wafer build | **passed: 1,536 tokens, 1,534 equal, 2 near ties (0.012 and 0.008 logits), 0 failures**; largest logit difference 2.4 at isolated positions, mean size 0.024 |
-| the gate on the service's replies | serve-hw-001 (program of wafer-hw-002) | **passed** on 42 of 49 requests: 9,308 tokens, 9,297 equal, 11 near ties, 0 failures. The 7 longest requests (8 K to 21 K positions) were not judged |
+| six short texts against golden's greedy transcripts | wafer-hw-010 (measured) | every run equal in all 256 tokens: 1,536 tokens per mode, all four modes |
+| two documents against golden | wafer-hw-010 | equal in all 50 tokens of each |
+| four codes hidden at 3, 31, 64 and 93 % of logs of 7,979 to 130,583 tokens | wafer-hw-010 | 4 of 4 codes named in every answer |
+| runs of a text with and without guesses | wafer-hw-010 | tokens and logit bits the same in all 48 comparisons, 0 results with a wrong tag; the tokens of wafer-hw-008 in all 60 runs (12,275 tokens) and the bits of wafer-hw-009, the build before it |
+| **token gate**: golden reads the wafer's own tokens; each must be golden's first choice, or its second at most 0.5 logits behind | the answers of wafer-hw-010 (read from wafer-hw-008, whose tokens are the same) | **passed: 2,455 tokens, 2,453 equal, 2 near ties, 0 failures**: the short texts, the documents and the logs of 8 K, 32 K, 64 K and 130 K |
+| the gate on the service's replies | serve-hw-004 (the final build) | **passed: all 49 replies, 11,002 tokens, 10,999 equal, 3 near ties, 0 failures** |
 | the gate on golden's own transcripts (a test of the gate) | CPU | 3,072 of 3,072 tokens equal: reading a text in chunks gives the incremental run's choices |
-
-The gate has not read wafer-hw-008's tokens itself. Its short texts equal golden's own greedy transcripts token for token, which the gate counts as equal (row above), and it has the
-same bits as wafer-hw-007. At wafer-hw-002 one of the six texts left golden's transcript after 96 tokens at a near tie (golden's first two logits 0.012 apart); later builds changed
-the order of some sums, and that tie fell golden's way.
 
 **Where the logits differ most.** probe-hw-001 read h behind every region at nine positions: at the three largest logit differences h leaves golden gradually from region 1 on, and
 an emulation of the wafer's roundings on the CPU makes the same error at one of them. Three runs that differ only in the order of sums (wafer-hw-003, other fill orders of the
 pools) scatter by 7 to 10 % around golden at JSON token 47: the model amplifies small differences at such positions, golden's own rounding included ([lessons](lessons.md), 14).
 
 **Numerics before the program** (`experiments/E1-numerics`, golden on the CPU, 2,071 positions of three texts): x = h (1 + w) at most 3,240, scores at most 60.0 in log2 against the
-bound of 63.2, q, k, v at most 92, 27, 18; the emulation of the wafer's rounding points changed no first choice in those three texts and one in a fourth.
+bound of 63.2, q, k, v at most 92, 27, 18; the emulation of the wafer's rounding points changed no first choice in those three texts and one in a fourth. Over all positions of the six
+short texts (part C there) the wafer's arithmetic moves the model's distribution by 7e-6 to 7e-5 nats from golden; the BF16 arithmetic in which the official code runs moves it 60 to 200 times
+as much (4e-4 to 1.5e-2), and the 4-bit weights against the official ones more again (6e-3 to 4e-2).
 
 ## The service
 
 | What | Run | Result |
 |---|---|---|
-| the service from start to stop on the CS-3 (`tests/accept_on_cs3.py`) | serve-hw-001, program of wafer-hw-002, 2026-12-04 | 14 of 15 results right. The 15th: `tests/check_service.py` against the running server, 71 of 72 checks; the wrong one (`max_tokens`) was a fault of the check, which has been corrected since. Up after 12.5 minutes, short queue included; 50 requests at 571 to 882 tokens/s with lookup guesses, median 645 (without the drafter) |
-| the service with the plan of the final build, on an emulated wafer (`tests/check_service.py`, `serve/fake.py`) | no hardware | 86 checks, 0 wrong |
+| the service from start to stop on the CS-3 (`tests/accept_on_cs3.py`) | serve-hw-004, the final build, 2026-12-22 | **15 of 15 results right**: golden's prompts through the API, three conversations with the terminal client, `tests/check_service.py` against the running server (72 checks, 0 wrong). Up after 16 minutes, queue included; 48 replies of at least 24 tokens at 1,258 to 3,098 tokens/s, median 1,814 |
+| the service on an emulated wafer (`tests/check_service.py`, `serve/fake.py`) | no hardware | 86 checks, 0 wrong |
 | the host's engine and session on the emulated wafer (`tests/check_engine.py`) | no hardware | long prompts, cancelling, going back, the token log read too late |
 
 ## Open points
 
-* **The service's acceptance on the CS-3 with the final build** (serve-hw-002) has not run. Its command is in [running on ALCF](running-on-alcf.md#5-checks); the gate then judges
-  every reply (`tests/gate.py`).
-* **The gate on long contexts.** Nothing beyond 2,500 positions has been judged by `tests/gate.py`: the documents (2,475 and 7,913 tokens) were compared with golden's transcripts,
-  the long logs only by their codes. Golden on the CPU needs about 15 minutes per 8,000 positions with 12 threads; `ref/gpu.py` runs it on a GPU.
-* Golden's comparison with BF16 arithmetic (how large the wafer's rounding error is beside the official BF16 one) has not been made; E1 lacks the tool-call text.
 * At 32,000 positions a token takes about 20 k cycles more than the pool's time law says (design.md section 7). Not explained.
 * Two simulator crashes that did not come back (a drafter pass with P = 0 first; a fill-order test that the program does not use).
-* The closed loop with the real drafter in the simulator was never run to its end (its first token was right); the CS-3 runs wafer-hw-006 to 008 cover the same.
+* The closed loop with the real drafter in the simulator was never run to its end (its first token was right); the CS-3 runs wafer-hw-006 to 010 cover the same.

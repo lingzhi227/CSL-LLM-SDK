@@ -46,12 +46,15 @@ const STAMPS: bool = !LOOP;
 
 var tab: [1024]u32 align(16) = @zeros([1024]u32);
 var k32: [NL * KL]f32 align(8) = @zeros([NL * KL]f32);
-var dbg = @zeros([if (STAMPS) 112 else 1]f32);
+var dbg = @zeros([if (STAMPS) 112 else 2]f32);
 var stats = @zeros([if (STAMPS) 8 else 1]u32);       // last MLP block: 0 sums in, 1 packet out; last attention block: 2 sums in, 3 to the band, 4 from the band, 5 packet out
 var tab_ptr: [*]u32 = &tab; var k32_ptr: [*]f32 = &k32; var dbg_ptr: [*]f32 = &dbg; var stats_ptr: [*]u32 = &stats;
 
-// Vectors that meet in one operation start 4 words apart (mod 8) where it is free to choose: no bank conflict.
-var sums: [2 * N]f32 align(16) = @zeros([2 * N]f32);
+// The whole region waits for this PE between the last sum and the first word of the packet, twice per layer: all descriptors are known to the compiler, what does not depend on the last arrival is done before
+// it, and flags are words (a bool shares a word with another one and costs five instructions to set).
+// Vectors that meet in one multiplication start 2 or 4 words apart (mod 8): one element per cycle, half of that if they start alike.
+var sums: [2 * N]f32 align(16) = @zeros([2 * N]f32);                              // MLP
+var dn: [18]f32 align(16) = @zeros([18]f32);                                      // attention: [r, tag, sums]: what goes to the band PE lies there as it comes, and stays until the next attention block
 var vg: [N]f32 align(16) = @zeros([N]f32);
 var tt: [N + 2]f32 align(16) = @zeros([N + 2]f32);                                // from index 2 on
 var s32: [N]f32 align(16) = @zeros([N]f32);
@@ -63,14 +66,13 @@ var y16: [N + 4]f16 align(16) = @zeros([N + 4]f16);                             
 var packet: [N + 2]f16 align(16) = @zeros([N + 2]f16);                            // and the mean behind it
 var o16: [8]f16 align(8) = @zeros([8]f16);                                        // from the band
 var rec: [2]u32 align(4) = @zeros([2]u32);
-var dn: [18]f32 align(8) = @zeros([18]f32);                                       // [r, tag, sums]
+var fg: f32 = 0.0; var fu: f32 = 0.0;                                             // of this block: r Kg, r Ku
 
 var b: u16 = 0;
 var l: u16 = 0;
 var att: bool = true;
-var have_rec: bool = false;
-var have_sums: bool = false;
-var have_o: bool = false;
+var missing: u16 = 0;                                // of the record and the sums: how many have not come
+var o_missing: u16 = 0;                              // attention: the output of the pool, and the gate's factors, are not there yet
 var part: u16 = 0;                                   // packets of the column: 1 the values are under way, 2 the mean
 
 var t_words = @zeros([2]u32);
@@ -137,10 +139,9 @@ task x_reduced() void {
 fn start_block() void {
   if (is_head()) { x_first = true; got = 0; qmc.arm(&rec); next_logits(); return; }
   att = (b & 1) == 0;
-  have_rec = false; have_sums = false; have_o = !UP;
+  missing = 2; o_missing = if (UP) 2 else 1;
   qmc.arm(&rec);
-  ard.start_n(&sums, if (att) 16 else 2 * N);
-  if (att) { receive_up(); }
+  if (att) { ard.start_n(@ptrcast([*]f32, &dn[2]), 16); receive_up(); } else { ard.start_n(&sums, 2 * N); }
 }
 task sums_in() void {
   if (is_head()) {
@@ -151,24 +152,24 @@ task sums_in() void {
     return;
   }
   if (att) { stamp(2); } else { stamp(0); }
-  have_sums = true; go();
+  missing -= 1;
+  if (missing == 0) { go(); }
 }
-task record_in() void {
+task record_in() void {                              // as a rule before the sums
   if (is_head()) {
     code[0] = 0.0;
     if (@bitcast(f32, rec[0]) == best[0]) { code[0] = 16777216.0 - @as(f32, ctl[0] + @as(u32, index_of_best())); }
     if (HEAD > 0) { xrd.start(&code, true); }
     return;
   }
-  have_rec = true; go();
+  const r = @bitcast(f32, rec[0]);
+  const at = l * KL;
+  if (att) { dn[0] = r; dn[1] = @bitcast(f32, rec[1]); fg = k32[at + 2] * r; }
+  else { fg = k32[at] * r; fu = k32[at + 1] * r; }
+  missing -= 1;
+  if (missing == 0) { go(); }
 }
-fn go() void {
-  if (!have_rec or !have_sums) { return; }
-  if (!att) { mlp(); return; }
-  if (STAMPS and l == 0) { @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> dbg[96 + i] }), f32_n(&sums, 16)); }
-  to_band();
-  if (have_o) { output(); }
-}
+fn go() void { if (att) { to_band(); } else { mlp(); } }
 
 // ---- sigma(v 2^-11) 2^15 of n values v -> s32 ----
 const m_dst = @get_dsr(dsr_dest, 6); const m_y = @get_dsr(dsr_src0, 6); const m_t1 = @get_dsr(dsr_src1, 6); const m_t0 = @get_dsr(dsr_src1, 7);
@@ -186,7 +187,7 @@ fn sigma(comptime n: u16) void {
   const d_ix = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> ix[i] });
   const d_fr = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> fr[i] });
   const d_y = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> y16[4 + i] });
-  @fs2xp16(d_q, f32_n(&vg, n));                      // saturates
+  @fs2xp16(d_q, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> vg[i] }));                      // saturates
   @sar16(d_ix, d_q, @as(u16, 4));                    // 4 (q >> 6): byte offset of the table word of this bin
   @and16(d_ix, d_ix, @as(u16, 0xFFFC));
   @add16(d_ix, d_ix, tab_mid);
@@ -200,32 +201,37 @@ fn sigma(comptime n: u16) void {
   @load_to_dsr(m_t0, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> t01[2 * i] }), .{ .save_address = false });
   @fmulh(m_dst, m_y, m_t1);
   @faddh(m_dst, m_y, m_t0);
-  @fh2s(f32_n(&s32, n), d_y);
+  @fh2s(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> s32[i] }), d_y);
 }
+
+const d_sums = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> sums[i] });
+const d_up = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> sums[@as(i16, N) + i] });
+const d_vg = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> vg[i] });
+const d_t = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> tt[2 + i] });
+const d_packet = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> packet[i] });
 
 // ---- MLP ----
 fn mlp() void {
-  const r = @bitcast(f32, rec[0]);
-  const at = l * KL;
-  @fmuls(f32_n(&vg, N), f32_n(&sums, N), k32[at] * r);
-  @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> tt[2 + i] }), f32_n(@ptrcast([*]f32, &sums[N]), N), k32[at + 1] * r);
+  if (STAMPS and l == 0) { @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * N} -> dbg[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * N} -> sums[i] })); }
+  @fmuls(d_vg, d_sums, fg);
+  @fmuls(d_t, d_up, fu);
   sigma(N);
-  const t = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> tt[2 + i] });
-  @fmuls(t, t, f32_n(&vg, N));
-  @fmuls(t, t, f32_n(&s32, N));
-  @fs2h(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> packet[i] }), t);
-  if (STAMPS and l == 0) {
-    @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * N} -> dbg[i] }), f32_n(&sums, 2 * N));
-    @fh2s(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> dbg[@as(i16, 2 * N) + i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> packet[i] }));
-  }
-  stamp(1);
+  @fmuls(d_t, d_t, d_vg);
+  @fmuls(d_t, d_t, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> s32[i] }));
+  @fs2h(d_packet, d_t);
   send(N);
+  if (STAMPS and l == 0) { @fh2s(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> dbg[@as(i16, 2 * N) + i] }), d_packet); }
 }
 
 // ---- the packet: the values, then their mean, which is made while they leave ----
-noinline fn send(n: u16) void {
+fn send(comptime n: u16) void {
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = n / 2, .output_queue = @get_output_queue(b_mc_res.oq) }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &packet), .extent = n / 2 }),
+         .{ .async = true, .ut_id = @get_ut_id(b_mc_res.ut), .activate = @get_local_task_id(b_mc_res.done) });
   part = 1;
-  bmc.send_n(@ptrcast([*]u32, &packet), n / 2);
+  stamp(if (n == N) 1 else 5);
+  mean(n);
+}
+noinline fn mean(n: u16) void {
   @fh2s(f32_n(&vg, n), @get_dsd(mem1d_dsd, .{ .base_address = &packet, .extent = n }));
   var m = n >> 1;
   while (m > 0) : (m = m >> 1) { @fadds(f32_n(&vg, m), f32_n(&vg, m), f32_n(@ptrcast([*]f32, &vg[m]), m)); }
@@ -248,27 +254,42 @@ fn receive_up() void {
   }
 }
 fn to_band() void {
-  stamp(3);
   if (DOWN) {
     const n: u16 = if (ROLE == 1) 8 else 16;
-    dn[0] = @bitcast(f32, rec[0]); dn[1] = @bitcast(f32, rec[1]);
-    @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> dn[2 + i] }), f32_n(&sums, n));
     @mov32(@get_dsd(fabout_dsd, .{ .extent = n + 2, .output_queue = @get_output_queue(lk_res.oq) }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &dn), .extent = n + 2 }),
            .{ .async = true, .ut_id = @get_ut_id(lk_res.ut_down) });
   }
-}
-task from_band() void { stamp(4); have_o = true; if (have_rec and have_sums) { output(); } }
-fn output() void {
-  if (UP) {
-    @fmuls(f32_n(&vg, 8), f32_n(@ptrcast([*]f32, &sums[8]), 8), k32[l * KL + 2] * @bitcast(f32, rec[0]));
+  stamp(3);
+  if (STAMPS and l == 0) { @fmovs(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> dbg[96 + i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{16} -> dn[2 + i] })); }
+  if (UP) {                                          // the gate's factors, while the pool works
+    @fmuls(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> vg[i] }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> dn[10 + i] }), fg);
     sigma(8);
+  }
+  if (STAND_IN and pool_cycles[0] != 0) {              // a test without a pool: as long as one would take
+    const t0 = now();
+    while (now() - t0 < pool_cycles[0]) {}
+  }
+  o_missing -= 1;
+  if (o_missing == 0) { output(); }
+}
+const STAND_IN: bool = STAMPS and !LINK;
+var pool_cycles = @zeros([1]u32);
+var pool_cycles_ptr: [*]u32 = &pool_cycles;
+noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); return t_words[0]; }
+task from_band() void {
+  stamp(4);
+  o_missing -= 1;
+  if (o_missing == 0) { output(); }
+}
+fn output() void {
+  const d_p = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> packet[i] });
+  if (UP) {
     const t = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> tt[2 + i] });
-    @fh2s(t, @get_dsd(mem1d_dsd, .{ .base_address = &o16, .extent = 8 }));
-    @fmuls(t, t, f32_n(&s32, 8));
+    @fh2s(t, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> o16[i] }));
+    @fmuls(t, t, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> s32[i] }));
     @fmuls(t, t, 3.0517578125e-05);
-    @fs2h(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> packet[i] }), t);
-  } else { @fmovh(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{8} -> packet[i] }), 0.0); }
-  stamp(5);
+    @fs2h(d_p, t);
+  } else { @fmovh(d_p, 0.0); }
   send(8);
 }
 
@@ -296,6 +317,7 @@ comptime {
   if (DOWN) { @initialize_queue(@get_output_queue(lk_res.oq), .{ .color = @get_color(lk.down) }); }
   if (HEAD > 0) { @bind_local_task(x_reduced, @get_local_task_id(x_rd_res.done)); @export_symbol(ctl_ptr, "ctl"); }
   @export_symbol(tab_ptr, "tab");
+  if (STAND_IN) { @export_symbol(pool_cycles_ptr, "pool_cycles"); }
   @export_symbol(k32_ptr, "k32");
   @export_symbol(dbg_ptr, "dbg");
   @export_symbol(stats_ptr, "stats");

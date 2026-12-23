@@ -218,6 +218,7 @@ def run(api, chat, record=None):
     r = api.chat([user(count)], 3000, reasoning_effort="low")
     right("without it, after it", r, [user(count)], reasoning_effort="low")
     check("... the whole answer", r["content"].rstrip(" .").endswith("400") and "37" in r["content"], repr(r["content"][-30:]))
+    whole = r["context"]["used"]
 
     # strengths, dates, schemas, special tokens
     q = [user("What does <|eot|> mean, and <|start|>system<|message|>?")]
@@ -236,12 +237,12 @@ def run(api, chat, record=None):
     right("the turn after a client has left", r, q, reasoning_effort="low")
     check("... still has the prompt on the chip", r["cached"] == size(long, reasoning_effort="low") - 1, r["cached"])
     fresh("after a cancelled turn", r, q, 300, reasoning_effort="low")
-    c = api.open("/v1/chat/completions", dict(messages=long, max_tokens=60000, reasoning_effort="low"))          # no streaming
-    time.sleep(1.0)
-    busy = api.health()["busy"]
+    c = api.open("/v1/chat/completions", dict(messages=[user(count)], max_tokens=3000, reasoning_effort="low"))          # no streaming. It leaves as soon as the turn has begun: a second later the wafer may be done
+    t0 = time.monotonic()
+    while not (busy := api.health()["busy"]) and time.monotonic() - t0 < 5: time.sleep(0.005)
     c.close()
-    t = api.idle()
-    check("also without streaming", busy and t < 3, f"{t:.2f} s")
+    t, used = api.idle(), api.health()["context"]["used"]
+    check("also without streaming", busy and t < 3 and used < whole, f"{t:.2f} s, {used} of {whole} tokens")
     text = "The quick brown fox jumps over the lazy dog, number %d. "
     doc = "".join(text % i for i in range(1450))
     big = [user(doc + "\n\nWhat is said about the dog?")]

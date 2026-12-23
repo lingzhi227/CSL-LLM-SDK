@@ -14,7 +14,7 @@ def log(m): print(f"[{time.monotonic() - T0:7.1f} s] {m}", file=sys.stderr, flus
 class Device:
     """out = compiled directory (simulator) or artifact (CS-3). 32-bit transfers only; data is (height, width, words)."""
 
-    def __init__(self, out, mode="sim", threads=16, trace=False):
+    def __init__(self, out, mode="sim", threads=16, trace=False, core=False):
         self.mode = mode
         if mode == "hw":
             from cerebras.sdk.client import SdkRuntime                       # pylint: disable=import-error
@@ -26,9 +26,12 @@ class Device:
         else:
             from cerebras.sdk.runtime.sdkruntimepybind import (  # pylint: disable=import-error,no-name-in-module
                 SdkRuntime, MemcpyDataType as DT, MemcpyOrder as ORD, SimfabConfig, SdkTarget, get_platform)
-            self.rt = SdkRuntime(str(out), get_platform(None, SimfabConfig(num_threads=threads, suppress_trace=not trace, dump_core=False), SdkTarget.WSE3))
+            self.rt = SdkRuntime(str(out), get_platform(None, SimfabConfig(num_threads=threads, suppress_trace=not trace, dump_core=core), SdkTarget.WSE3))
             self.rt.load(); self.rt.run()
-            self._stop = self.rt.stop
+            def stop():
+                if core: self.rt.dump_core("corefile.cs1")                   # (for tools/stack_used.py)
+                self.rt.stop()
+            self._stop = stop
         self.kw = dict(streaming=False, order=ORD.ROW_MAJOR, nonblock=False, data_type=DT.MEMCPY_32BIT)
         log("runtime up")
 

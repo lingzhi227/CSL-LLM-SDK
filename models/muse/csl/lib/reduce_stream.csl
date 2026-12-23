@@ -6,6 +6,8 @@
 // whichever is ahead). An operation can have only one fabric input, hence the FIFO at a root as well.
 //
 //   const rr = @import_module("reduce_stream.csl", .{ .cfg = .., .res = .. });   rr.start(&y); rr.start_n(&y, n);
+//   rr.start_at(&y, n);     the vector and its length known to the compiler: the first word leaves about 30 cycles sooner, for a copy of the code per call
+//   rr.start_into(d, n);    at a root without a part of its own: any descriptor of n words of memory (another order than the wire's)
 // cfg: a reduce of gen/collectives.py (.is_reduce .n .acc .c_acc .fwd .c_fwd .out .c_out, optional .own .var_n).   res: .iq_acc .iq_fwd .oq .ut .ut2 .done; ut2: a second microthread for PEs with two streams.
 // y may be changed again when `done` runs; at a root it holds the sum then.
 param cfg;
@@ -46,6 +48,35 @@ fn start(y: [*]f32) void {
     const in = fin(if (has_acc) res.iq_acc else res.iq_fwd);
     if (own) { @fadds(m, m, in, .{ .async = true, .ut_id = ut, .activate = done_id }); } else { @fmovs(m, in, .{ .async = true, .ut_id = ut, .activate = done_id }); }
   } else { @activate(done_id); }
+}
+fn start_into(d: anytype, comptime len: u16) void {
+  @comptime_assert(!has_out and !own and (has_acc or has_fwd));
+  const acc = @get_dsd(fabin_dsd, .{ .extent = len, .input_queue = @get_input_queue(if (has_acc) res.iq_acc else res.iq_fwd) });
+  if (TWO) {
+    const fwd = @get_dsd(fabin_dsd, .{ .extent = len, .input_queue = @get_input_queue(if (has_fwd) res.iq_fwd else 2) });
+    @set_fifo_write_length(two.fifo, len);
+    @set_fifo_read_length(two.fifo, len);
+    @fmovs(two.fifo, acc, .{ .async = true, .ut_id = @get_ut_id(res.ut2) });
+    @fadds(d, fwd, two.fifo, .{ .async = true, .ut_id = ut, .activate = done_id });
+  } else { @fmovs(d, acc, .{ .async = true, .ut_id = ut, .activate = done_id }); }
+}
+fn start_at(comptime y: anytype, comptime len: u16) void {
+  const m = @get_dsd(mem1d_dsd, .{ .base_address = y, .extent = len });
+  const acc = @get_dsd(fabin_dsd, .{ .extent = len, .input_queue = @get_input_queue(if (has_acc) res.iq_acc else 2) });
+  const fwd = @get_dsd(fabin_dsd, .{ .extent = len, .input_queue = @get_input_queue(if (has_fwd) res.iq_fwd else 2) });
+  const out = @get_dsd(fabout_dsd, .{ .extent = len, .output_queue = @get_output_queue(if (has_out) res.oq else 2) });
+  if (TWO) {
+    @set_fifo_write_length(two.fifo, len);
+    @set_fifo_read_length(two.fifo, len);
+    if (own) { @fadds(two.fifo, m, acc, .{ .async = true, .ut_id = @get_ut_id(res.ut2) }); } else { @fmovs(two.fifo, acc, .{ .async = true, .ut_id = @get_ut_id(res.ut2) }); }
+    if (has_out) {
+      if (has_fwd) { @fadds(out, fwd, two.fifo, .{ .async = true, .ut_id = ut, .activate = done_id }); }
+      else { @fmovs(out, two.fifo, .{ .async = true, .ut_id = ut, .activate = done_id }); }
+    } else { @fadds(m, fwd, two.fifo, .{ .async = true, .ut_id = ut, .activate = done_id }); }
+  } else if (has_out) {
+    if (has_fwd) { @fadds(out, m, fwd, .{ .async = true, .ut_id = ut, .activate = done_id }); }
+    else { @fmovs(out, m, .{ .async = true, .ut_id = ut, .activate = done_id }); }
+  } else { start_n(y, len); }                        // a root with one arm, or a line of one PE
 }
 
 comptime {

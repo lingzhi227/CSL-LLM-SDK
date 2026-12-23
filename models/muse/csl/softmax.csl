@@ -70,7 +70,13 @@ noinline fn start_step() void {
   setup();
   srd.start_n(&wt.hdr, HW);
 }
-fn arm(i: u16) void { srd.start_n(if ((i & 1) == 1) &wt.y1 else &wt.y0, NH * slots_in(i)); }
+fn arm(i: u16) void {
+  const m = slots_in(i);
+  if (chunks.long(n)) {                              // y[slot][head] from what comes head after head: no slower, the fabric brings a word per cycle at most
+    if ((i & 1) == 1) { srd.start_into(wt.y1_heads, N); }
+    else { srd.start_into(wt.y0_heads, N); }
+  } else { srd.start_n(if ((i & 1) == 1) &wt.y1 else &wt.y0, NH * m); }
+}
 
 noinline fn other_position() void {                  // positions to go back, or not the one this PE counts
   const back = @as(u16, wt.hdr[NH + 2]);

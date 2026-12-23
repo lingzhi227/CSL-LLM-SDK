@@ -3,7 +3,7 @@
     (stream: block start -> totals in) - (cell: A values in -> B sums sent)      = way of x' to the cell + everything from its sums to the root (a row's reduce, waiting for its slowest cell included)
     (cell: A sums sent -> B values in) - (mid: sums in -> packet out)            = a column's reduce from this cell on + way of the packet back to it, and what its arrival waits for in the cell
 
-    python models/muse/tests/wires.py stamps-8.npz
+    python models/muse/tests/wires.py stamps-7000.npz
 """
 import sys
 

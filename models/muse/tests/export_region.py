@@ -19,10 +19,9 @@ from models.muse.ref.gguf import GGUF                                    # noqa:
 p = argparse.ArgumentParser()
 p.add_argument("--gguf", required=True); p.add_argument("--layers", type=int, nargs=2, required=True); p.add_argument("--nw", type=int, required=True); p.add_argument("--out", required=True)
 p.add_argument("--positions", type=int, default=3); p.add_argument("--model", default="CS3"); p.add_argument("--seed", type=int, default=11)
-p.add_argument("--sum16", action="store_true", help="for cells with f16 sums inside a tile")
 p.add_argument("--words-only", action="store_true", help="only words.npy: after a change of the packing the twin's answers (region.npz of another DIR) stay what they are")
+p.add_argument("--answers-only", action="store_true", help="only region.npz: after a change of the reduces the words of another DIR stay what they are")
 a = p.parse_args()
-qtile.SUM16 = a.sum16
 t0 = time.time()
 say = lambda m: print(f"[{time.time() - t0:6.0f} s] {m}", flush=True)
 out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
@@ -45,7 +44,7 @@ plan = RegionPlan(len(ls), a.nw, s, a.model)
 roles = {r: pack.fmt_of(info, r) for r in range(3)}
 say(f"layers {ls[0]}..{ls[-1]}: words per cell {[roles[r][1] for r in range(3)]} of {a.nw}")
 assert max(v[1] for v in roles.values()) <= a.nw
-w = np.lib.format.open_memmap(out / "words.npy", "w+", np.uint16, (s.H, s.W, a.nw))
+w = None if a.answers_only else np.lib.format.open_memmap(out / "words.npy", "w+", np.uint16, (s.H, s.W, a.nw))
 consts = dict(stream=pack.stream_constants(s, info, z), norm=pack.norm_constants(info, z), mid=pack.mid_constants(info, z))
 rng = np.random.default_rng(a.seed)
 h = [rng.normal(0, 2.0, (s.H, 32)).astype(F32) for _ in range(a.positions)]
@@ -55,7 +54,7 @@ first = None
 for l, (n, L0) in enumerate(zip(ls, info)):
     L = pack.layer_from(g, n)
     cells = pack.layer_cells(s, L)
-    pack.put_layer(w, s, info, l, L)
+    if w is not None: pack.put_layer(w, s, info, l, L)
     say(f"layer {n} packed")
     if a.words_only: continue
     for k in range(a.positions):
@@ -67,5 +66,5 @@ for l, (n, L0) in enumerate(zip(ls, info)):
     say(f"layer {n} twin: |h| max {max(np.abs(x).max() for x in h):.1f}")
 if not a.words_only: np.savez(out / "region.npz", h0=h0, h1=np.stack(h), r_last=np.array(r, F32), fmt=np.stack([roles[r][0] for r in range(3)]), role=np.array([pack.role_of(s, j) for j in range(s.W)]),
          stream=consts["stream"], norm=consts["norm"], mid=consts["mid"], sums_a=first["a"]["sums"], sums_m=first["m"]["sums"], packet_m=first["m"]["packet"], layers=np.array(ls))
-w.flush()
+if w is not None: w.flush()
 say("done")

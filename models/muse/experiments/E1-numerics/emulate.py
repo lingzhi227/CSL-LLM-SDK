@@ -15,6 +15,8 @@ Switches (--config: `all`, `none`, one of them alone, or `all-x`: everything but
     act     sigma from the table of 1,024 bins, gated attention output and MLP activations in f16 (times 2^CV, 2^CA)
     tile    (an option, not in `all`: all+tile) the cell's SUM16 variant (csl/qtile.csl, gen/qtile.py): f16 sums inside a tile's blocks, a = f16(a + t x'), t = c 2^(6 - b), inputs in order, one sum per
             block of 32 inputs (6 bits: 16; o tiles: 8), s = f16(S 2^(b - 6 + 13)), with that variant's scales XS = 3, CA = 2. Needs x. The largest partial sums and those that leave f16 are recorded.
+    split   (an option, not in `all`) a block's input in two parts, sent and multiplied apart: f16(h (1 + w_pre)) of h before the last sub-block, and f16(o w_post (1 + w_pre)) of that sub-block's raw output o; the sums are
+            W x1 + r_post W x2. On the wafer the first part can go out while the last sub-block is under way and the second as soon as o is there, so nothing waits for r_post's round trip to the norm PE. Needs x.
 The order of sums is not the device's. Scores are folded like the device's: raw q, K normalised, the query's norm factor on the sum.
 """
 import argparse
@@ -64,7 +66,7 @@ def parse(config):
     if config == "none": return frozenset()
     plus, *minus = config.split("-")
     on = frozenset(s for p in plus.split("+") for s in (SWITCHES if p == "all" else (p,)))
-    assert on | set(minus) <= frozenset(SWITCHES) | {"tile"}, config
+    assert on | set(minus) <= frozenset(SWITCHES) | {"tile", "split"}, config
     return on - frozenset(minus)
 
 
@@ -87,6 +89,7 @@ class Wafer(Model):
         from models.muse.ref.region_engine import sigma
         self.sig = sigma(np.arange(-32768, 32768).astype(F32)) * F32(2.0 ** -pack.SIG)          # every value of the i16 the table is entered with
         self.pages = {l: 377 * n for a, b, n in REGIONS for l in range(a, b)}
+        self.last = None                                                                        # split: (h before the last sub-block, its raw output, w_post, r_post)
 
     def f16(self, x, what, on=True):
         if not on: return x
@@ -136,11 +139,25 @@ class Wafer(Model):
             if name.endswith(f"self_attn.{kind}_proj.weight"): y = y[:, self.w._order(kind, rows)]
         return y
 
+    def sums(self, name, x):
+        """a product of what send() gave: x, or x1, x2 and the factor of the second"""
+        if not isinstance(x, tuple): return self.product(name, x)
+        return self.product(name, x[0]) + x[2] * self.product(name, x[1])
+
+    def add(self, h, o, eps, post):
+        """h + rms(o) w_post, the end of a sub-block"""
+        if "split" in self.on: self.last = h, o, post, 1 / np.sqrt((o * o).mean(-1, keepdims=True) + F32(eps))
+        return h + rms(o, eps) * post
+
     def send(self, h, pre, what):
         """(what the cells get, factor for the sums). x off: the golden order, the norm factor first"""
         r = 1 / np.sqrt((h * h).mean(-1, keepdims=True) + F32(self.c.rms_norm_eps))
         if "x" not in self.on: return h * r * pre, F32(1)
         s = F32(2.0 ** -self.XS)
+        if self.last is not None:
+            h0, o, post, rp = self.last
+            t = s * F32(4)                                                                      # o has an RMS of 0.005 to 3, h one of 0.35 to 21
+            return (self.f16(h0 * (pre * s), what), self.f16(o * (post * pre * t), what + ", second part"), rp * (s / t)), r / s
         return self.f16(h * (pre * s), what), r / s
 
     def gate(self, g):
@@ -182,19 +199,19 @@ class Wafer(Model):
         c, w, on, p = self.c, self.w, self.on, f"layers.{l}."
         a, R = p + "self_attn.", len(h)
         x, r = self.send(h, w.scale(p + "input_layernorm.weight"), "x attention")
-        q, k, v = ((self.product(a + f"{n}_proj.weight", x) * r).reshape(R, -1, c.head_dim) for n in "qkv")
+        q, k, v = ((self.sums(a + f"{n}_proj.weight", x) * r).reshape(R, -1, c.head_dim) for n in "qkv")
         o = self.attention(l, spans, q, k, v, rot)
         cv, ca = (F32(2.0 ** v) if "act" in on else F32(1) for v in (self.z.CV, self.z.CA))
-        o = self.f16(o * self.gate(self.product(a + "gate_proj.weight", x) * r) * cv, "o gated", "act" in on)
-        h = h + rms(self.product(a + "o_proj.weight", o, 8) / cv, c.post_norm_eps) * w.scale(p + "post_attention_layernorm.weight")
+        o = self.f16(o * self.gate(self.sums(a + "gate_proj.weight", x) * r) * cv, "o gated", "act" in on)
+        h = self.add(h, self.product(a + "o_proj.weight", o, 8) / cv, c.post_norm_eps, w.scale(p + "post_attention_layernorm.weight"))
         x, r = self.send(h, w.scale(p + "pre_feedforward_layernorm.weight"), "x mlp")
-        g, u = self.product(p + "mlp.gate_proj.weight", x) * r, self.product(p + "mlp.up_proj.weight", x) * r
+        g, u = self.sums(p + "mlp.gate_proj.weight", x) * r, self.sums(p + "mlp.up_proj.weight", x) * r
         act = self.f16(g * self.gate(g) * u * ca, "activation", "act" in on)
-        return h + rms(self.product(p + "mlp.down_proj.weight", act) / ca, c.post_norm_eps) * w.scale(p + "post_feedforward_layernorm.weight")
+        return self.add(h, self.product(p + "mlp.down_proj.weight", act) / ca, c.post_norm_eps, w.scale(p + "post_feedforward_layernorm.weight"))
 
     def step(self, batch, features, on_layer=None):
         (s, ids), = batch
-        h = self.embed(ids)
+        h, self.last = self.embed(ids), None
         f = np.empty((len(ids), len(features), h.shape[1]), F32) if len(features) else None
         pos = np.arange(s.n, s.n + len(ids))
         rot = device_rope.cos_sin(pos, device_rope.INV_FREQ)
@@ -220,6 +237,7 @@ class Wafer(Model):
         return np.stack(out)
 
     def logits(self, h):
+        self.last = None                                                                        # (h of any positions, not those of the last step)
         x, r = self.send(h, self.w.scale("norm.weight"), "x head")
         return self.product("lm_head.weight", x) * r * F32(self.c.output_multiplier)
 

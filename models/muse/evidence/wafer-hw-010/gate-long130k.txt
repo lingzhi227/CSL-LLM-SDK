@@ -1,0 +1,7 @@
+long130k (guesses 0, guesses 24, guesses 0, guesses 24): prompt 130583, 220 tokens: 219 equal, 1 near ties, 0 FAILURES; largest logit, wafer - golden: mean +0.0254, mean size 0.0689, largest 1.4360 at token 65
+    near tie token  136 (position 130719): wafer 544, golden 2621; the wafer's is golden's number 2, 0.002 logits behind
+long130k: runs (guesses 0) and (guesses 24): IDENTICAL, 220 tokens
+long130k: runs (guesses 0) and (guesses 0): IDENTICAL, 220 tokens
+long130k: runs (guesses 0) and (guesses 24): IDENTICAL, 220 tokens
+TOTAL: 220 tokens judged: 219 equal, 1 near ties (second choice, at most 0.5 behind), 0 FAILURES; largest logit, wafer - golden: mean size 0.0689, largest 1.4360
+GATE PASSED

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Two outputs of tests/run_wafer.py against each other: every run that both have (same text, guesses and block) must give the same tokens and the same logit bits.
 
-    python3 models/muse/tests/compare_out.py out.json models/muse/evidence/wafer-hw-008/out.json
+    python3 models/muse/tests/compare_out.py out.json models/muse/evidence/wafer-hw-010/out.json
 Exit code 0 only if at least one run was compared and all agree. Speeds are printed side by side; they may differ a little from load to load."""
 import json
 import struct

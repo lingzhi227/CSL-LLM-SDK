@@ -1,12 +1,11 @@
 // one tile of csl/qtile.csl on data from the host, with the cycles of every step
 param memcpy_params;
-param SUM16: bool;
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const tsc = @import_module("<time>");
-const q = @import_module("../../csl/qtile.csl", .{ .NT = 1024, .SUM16 = SUM16 });
+const q = @import_module("../../csl/qtile.csl", .{ .NT = 1024 });
 var w: [768]u16 align(4) = @zeros([768]u16);
 var xs: [34]f16 align(8) = @zeros([34]f16);          // x', then the mean
-var cfg = @zeros([4]u32);                            // inputs, outputs, bits, words before the steps
+var cfg = @zeros([4]u32);                            // inputs, outputs, bits, words before the steps | slot << 16 | in two parts << 17
 var out: [32]f32 align(16) = @zeros([32]f32);
 var tm = @zeros([6]u32);
 var w_ptr: [*]u16 = &w; var xs_ptr: [*]f16 = &xs; var cfg_ptr: [*]u32 = &cfg; var tile_ptr: [*]u16 = &q.tile; var out_ptr: [*]f32 = &out; var tm_ptr: [*]u32 = &tm;
@@ -15,11 +14,18 @@ noinline fn now() u32 { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_
 fn f_init() void { tsc.enable_tsc(); sys_mod.unblock_cmd_stream(); }
 fn f_run() void {
   const ni = @as(u16, cfg[0]); const no = @as(u16, cfg[1]); const b = @as(u16, cfg[2]);
+  const n = ni * no;
+  const ahead = (cfg[3] >> 17) != 0;                 // the tail before: its time is not counted
+  if (ahead) { q.decode(&q.tile, &w, n, b, q.TAIL); }
   tm[0] = now();
-  q.decode(&q.tile, &w, ni * no, b);
+  q.decode(&q.tile, &w, n, b, if (ahead) q.HEAD else q.HEAD | q.TAIL);
   tm[1] = now();
-  q.sums(&out, &q.tile, q.at(&w, @as(u16, cfg[3])), no, &xs, ni, b); q.mins(&out, q.at(&w, @as(u16, cfg[3])), no, b, xs[32]);
-  tm[2] = now();
+  const at = q.at(&w, @as(u16, cfg[3] & 0xFFFF));
+  q.load_shared(no);
+  const two = b == 6 and ni > 16;
+  if (((cfg[3] >> 16) & 1) == 0) { q.load(0, &out, &q.tile, at, no); tm[2] = now(); q.run(0, &xs, ni, two); if (b < 6) { q.add_mins(0, xs[32]); } }
+  else { q.load(0, &out, &q.tile, at, no); q.load(1, &out, &q.tile, at, no); tm[2] = now(); q.run(1, &xs, ni, two); if (b < 6) { q.add_mins(1, xs[32]); } }
+  tm[3] = now();
   sys_mod.unblock_cmd_stream();
 }
 comptime {

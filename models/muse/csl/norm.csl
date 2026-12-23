@@ -43,19 +43,21 @@ var part: [2]f32 align(8) = @zeros([2]f32);
 var r1 = @zeros([1]f32);                             // what is being sent: r_post
 var r2: [2]f32 align(8) = @zeros([2]f32);            // and [r_pre, tag]
 var tag = @zeros([1]u32);
-var have_tag: bool = false;
+var have_tag: u16 = 0;
 var b: u16 = 0;                                      // block whose sums come next; NB is the end of the pass
-var at_start: bool = true;                           // the next sum is that at the block's start
+var k0: f32 = 0.0;                                   // its K0
+// (flags as words: a bool shares a word with another one and costs five instructions to set)
+var at_start: u16 = 1;                               // the next sum is that at the block's start
 // what goes out: under way; ready
-var r_busy: bool = false;
-var q_ready: bool = false; var q_busy: bool = false;
+var r_busy: u16 = 0;
+var q_ready: u16 = 0; var q_busy: u16 = 0;
 var r_next: f32 = 0.0;                               // r_pre of the record that is ready for the row (r2 may still be on its way out)
-var last_out: bool = false;                          // the pass's last sums are dealt with
+var last_out: u16 = 0;                          // the pass's last sums are dealt with
 
 var t_words = @zeros([2]u32);
 fn stamp(k: u16) void { if (STAMPS) { tsc.get_timestamp(@ptrcast(*[tsc.tsc_size_words]u16, &t_words)); stats[k] = t_words[0]; } }
 
-noinline fn rsqrt(x: f32) f32 {                      // 4 Newton steps from a bit-trick start
+fn rsqrt(x: f32) f32 {                      // 4 Newton steps from a bit-trick start
   var y = @bitcast(f32, @as(u32, 0x5F3759DF) - (@bitcast(u32, x) >> 1));
   const hx = x * 0.5;
   for (@range(u16, 4)) |_| {
@@ -69,36 +71,38 @@ noinline fn rsqrt(x: f32) f32 {                      // 4 Newton steps from a bi
 
 // ---- records ----
 noinline fn pump_q() void {                          // mid row
-  if (q_busy or !q_ready or !have_tag) { return; }
-  q_busy = true; q_ready = false;
+  if (q_busy != 0 or q_ready == 0 or have_tag == 0) { return; }
+  q_busy = 1; q_ready = 0;
   r2[0] = r_next;
   r2[1] = @bitcast(f32, tag[0]);
   qmc.send(@ptrcast([*]u32, &r2));
 }
-task r_sent() void { r_busy = false; if (b < NB) { nrd.start(&part); } end_pass(); }        // (not before: the reduce uses the same microthread)
-task q_sent() void { q_busy = false; pump_q(); end_pass(); }
+task r_sent() void { r_busy = 0; if (b < NB) { nrd.start(&part); } end_pass(); }        // (not before: the reduce uses the same microthread)
+task q_sent() void { q_busy = 0; pump_q(); end_pass(); }
 
 task sums_in() void {
   const S = part[0];
   stamp(0);
-  if (at_start) {
-    at_start = false;
+  if (at_start != 0) {
+    at_start = 0;
     r_next = rsqrt(S * M1 + EPS_PRE);
-    q_ready = true; pump_q();
+    q_ready = 1; pump_q();
     nrd.start(&part);
-    dbg[1] = r_next; dbg[3] = S;
+    k0 = c32[b];
+    if (STAMPS) { dbg[1] = r_next; dbg[3] = S; }
     return;
   }
-  r1[0] = rsqrt(S * c32[b] * M1 + EPS_POST);
-  r_busy = true;
-  rmc.send(@ptrcast([*]u32, &r1));                    // to the stream column
-  dbg[0] = r1[0]; dbg[2] = S;
+  r1[0] = rsqrt(S * k0 * M1 + EPS_POST);              // the whole region waits for this number
+  @mov32(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = @get_output_queue(r_mc_res.oq) }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &r1), .extent = 1 }),
+         .{ .async = true, .ut_id = @get_ut_id(r_mc_res.ut), .activate = @get_local_task_id(r_mc_res.done) });          // to the stream column
+  r_busy = 1;
+  if (STAMPS) { dbg[0] = r1[0]; dbg[2] = S; }
   stamp(1);
-  at_start = true;
+  at_start = 1;
   b += 1;
   if (b < NB) { return; }
   if (HEAD) { x_first = true; mx[0] = -3.0e38; xrd.start(&mx, true); }
-  else { last_out = true; end_pass(); }
+  else { last_out = 1; end_pass(); }
 }
 
 // ---- head ----
@@ -112,7 +116,7 @@ task x_reduced() void {
       x_first = false;
       r_next = mx[0];
       result[1] = @bitcast(u32, mx[0]);
-      q_ready = true; pump_q();
+      q_ready = 1; pump_q();
       mx[0] = 0.0;
       xrd.start(&mx, true);
       return;
@@ -123,22 +127,22 @@ task x_reduced() void {
       @mov32(@get_dsd(fabout_dsd, .{ .extent = 3, .output_queue = @get_output_queue(if (HEAD) rs_res.oq else 2) }), @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{3} -> result[i] }),
              .{ .async = true, .ut_id = @get_ut_id(if (HEAD) rs_res.ut else 2) });
     }
-    last_out = true; end_pass();
+    last_out = 1; end_pass();
   }
 }
 
 // ---- the tag ----
 const t_tag = @get_local_task_id(tg_res.t);
 fn arm_tag() void {
-  have_tag = false;
+  have_tag = 0;
   @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> tag[i] }), @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = @get_input_queue(tg_res.iq) }),
          .{ .async = true, .ut_id = @get_ut_id(tg_res.ut), .activate = t_tag });
 }
-task tag_in() void { have_tag = true; pump_q(); }
+task tag_in() void { have_tag = 1; pump_q(); }
 
 fn end_pass() void {                                 // the last block's record is gone, nothing of this pass is left
-  if (!last_out or r_busy or q_busy or q_ready) { return; }
-  last_out = false;
+  if (last_out == 0 or r_busy != 0 or q_busy != 0 or q_ready != 0) { return; }
+  last_out = 0;
   b = 0;
   arm_tag();
   nrd.start(&part);

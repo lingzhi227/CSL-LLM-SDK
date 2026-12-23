@@ -1,0 +1,80 @@
+muse-glimmer-30b on a CS-3, 131,072 positions. /quit to leave, /new for a new conversation.
+
+> @accept/document-text.txt
+Three notes to the reader are hidden in this text, each with a code. List the three codes, each with the place it belongs to.
+
+We need find notes to reader.
+
+In design.md: "Note to the reader: the code of the archive room is 7319-KESTREL." That's one.
+
+Later: "Note to the reader: the code of the pump house is 2846-JUNIPER." That's second.
+
+In drafter.md: "Note to the reader: the code of the north gate is 9053-MARLIN."
+
+Also maybe another? The prompt says three notes. We have three.
+
+List codes with place.
+
+Probably place belongs to: archive room, pump house, north gate.
+
+Return list.
+
+
+
+The three “Note to the reader” markers in the two design files are:
+
+* **design.md – archive room**
+  *Note to the reader: the code of the archive room is 7319-KESTREL.*
+  → code **7319-KESTREL** belongs to the archive room
+
+* **design.md – pump house**
+  *Note to the reader: the code of the pump house is 2846-JUNIPER.*
+  → code **2846-JUNIPER** belongs to the pump house
+
+* **drafter.md – north gate**
+  *Note to the reader: the code of the north gate is 9053-MARLIN.*
+  → code **9053-MARLIN** belongs to the north gate
+
+                             INPUT  OUTPUT   TOTAL
+Tokens          19,106 (0 on chip)     316  19,422
+Wafer time (s)               4.899   0.161   5.059
+Speed (tok/s)                3,900   1,960
+Round trip: 5.35 s.  Context: 19,421 of 131,072 positions used, 111,651 left
+
+> Which of the three codes belongs to the archive room? Answer with the code only.
+Which of the three codes belongs to the archive room? Answer with the code only.
+
+Code is 7319-KESTREL
+
+
+
+7319-KESTREL
+
+                                  INPUT  OUTPUT   TOTAL
+Tokens          19,445 (19,421 on chip)      43  19,488
+Wafer time (s)                    0.009   0.020   0.029
+Speed (tok/s)                     2,810   2,055
+Round trip: 0.07 s.  Context: 19,487 of 131,072 positions used, 111,585 left
+
+> And what does the text say about the KV pool? Two sentences.
+And what does the text say about the KV pool? Two sentences.
+
+We need summarize? Probably extract two sentences about KV pool. From design.md section 7.
+
+Maybe give two sentences describing KV pool.
+
+We can pick: "Page = 9 PEs in a column, rows 0 .. 3 cache slices 0 .. 3, row 4 the softmax PE, rows 5 .. 8 slices 4 .. 7." and "377 pages side by side per KV group (group g in columns 377 g .. 377 g + 376) are a page row; 2 page rows in regions 0 and 4, 3 in regions 1 to 3."
+
+Provide two sentences.
+
+
+
+Page = 9 PEs in a column, rows 0 .. 3 cache slices 0 .. 3, row 4 the softmax PE, rows 5 .. 8 slices 4 .. 7. 
+377 pages side by side per KV group (group g in columns 377 g .. 377 g + 376) are a *page row*; 2 page rows in regions 0 and 4, 3 in regions 1 to 3.
+
+                                  INPUT  OUTPUT   TOTAL
+Tokens          19,508 (19,487 on chip)     254  19,762
+Wafer time (s)                    0.008   0.132   0.140
+Speed (tok/s)                     2,713   1,920
+Round trip: 0.18 s.  Context: 19,761 of 131,072 positions used, 111,311 left
+conversation cleared on the chip; the server keeps running

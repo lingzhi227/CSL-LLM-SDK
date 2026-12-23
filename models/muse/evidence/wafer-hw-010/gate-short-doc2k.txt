@@ -1,0 +1,30 @@
+chat (guesses 0, guesses 24, guesses 0, guesses 24): prompt 112, 256 tokens: 256 equal, 0 near ties, 0 FAILURES; largest logit, wafer - golden: mean +0.0022, mean size 0.0180, largest 0.1506 at token 163
+chat: runs (guesses 0) and (guesses 24): IDENTICAL, 256 tokens
+chat: runs (guesses 0) and (guesses 0): IDENTICAL, 256 tokens
+chat: runs (guesses 0) and (guesses 24): IDENTICAL, 256 tokens
+chinese (guesses 0, guesses 24, guesses 0, guesses 24): prompt 104, 256 tokens: 256 equal, 0 near ties, 0 FAILURES; largest logit, wafer - golden: mean +0.0034, mean size 0.0128, largest 0.0919 at token 8
+chinese: runs (guesses 0) and (guesses 24): IDENTICAL, 256 tokens
+chinese: runs (guesses 0) and (guesses 0): IDENTICAL, 256 tokens
+chinese: runs (guesses 0) and (guesses 24): IDENTICAL, 256 tokens
+code (guesses 0, guesses 24, guesses 0, guesses 24): prompt 129, 256 tokens: 256 equal, 0 near ties, 0 FAILURES; largest logit, wafer - golden: mean +0.0073, mean size 0.0280, largest 0.3540 at token 96
+code: runs (guesses 0) and (guesses 24): IDENTICAL, 256 tokens
+code: runs (guesses 0) and (guesses 0): IDENTICAL, 256 tokens
+code: runs (guesses 0) and (guesses 24): IDENTICAL, 256 tokens
+json (guesses 0, guesses 24, guesses 0, guesses 24): prompt 305, 256 tokens: 256 equal, 0 near ties, 0 FAILURES; largest logit, wafer - golden: mean -0.0009, mean size 0.0250, largest 0.7453 at token 82
+json: runs (guesses 0) and (guesses 24): IDENTICAL, 256 tokens
+json: runs (guesses 0) and (guesses 0): IDENTICAL, 256 tokens
+json: runs (guesses 0) and (guesses 24): IDENTICAL, 256 tokens
+math (guesses 0, guesses 24, guesses 0, guesses 24): prompt 136, 256 tokens: 256 equal, 0 near ties, 0 FAILURES; largest logit, wafer - golden: mean +0.0172, mean size 0.0272, largest 2.2590 at token 97
+math: runs (guesses 0) and (guesses 24): IDENTICAL, 256 tokens
+math: runs (guesses 0) and (guesses 0): IDENTICAL, 256 tokens
+math: runs (guesses 0) and (guesses 24): IDENTICAL, 256 tokens
+tool (guesses 0, guesses 24, guesses 0, guesses 24): prompt 744, 256 tokens: 256 equal, 0 near ties, 0 FAILURES; largest logit, wafer - golden: mean -0.0032, mean size 0.0169, largest 0.1518 at token 66
+tool: runs (guesses 0) and (guesses 24): IDENTICAL, 256 tokens
+tool: runs (guesses 0) and (guesses 0): IDENTICAL, 256 tokens
+tool: runs (guesses 0) and (guesses 24): IDENTICAL, 256 tokens
+doc2k (guesses 0, guesses 24, guesses 0, guesses 24): prompt 2475, 50 tokens: 50 equal, 0 near ties, 0 FAILURES; largest logit, wafer - golden: mean +0.0069, mean size 0.0349, largest 0.2501 at token 43
+doc2k: runs (guesses 0) and (guesses 24): IDENTICAL, 50 tokens
+doc2k: runs (guesses 0) and (guesses 0): IDENTICAL, 50 tokens
+doc2k: runs (guesses 0) and (guesses 24): IDENTICAL, 50 tokens
+TOTAL: 1586 tokens judged: 1586 equal, 0 near ties (second choice, at most 0.5 behind), 0 FAILURES; largest logit, wafer - golden: mean size 0.0217, largest 2.2590
+GATE PASSED

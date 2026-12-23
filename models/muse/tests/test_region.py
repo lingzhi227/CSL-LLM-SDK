@@ -20,8 +20,8 @@ from models.muse.tests.make_inputs import random_layers, random_mat            #
 
 p = argparse.ArgumentParser()
 p.add_argument("--dir", required=True)
-p.add_argument("--passes", type=int, default=2); p.add_argument("--mode-cell", type=int, default=0, help="csl/cell.csl turn(), late()"); p.add_argument("--seed", type=int, default=1)
-p.add_argument("--no-ref", action="store_true", help="cycles only"); p.add_argument("--threads", type=int, default=8); p.add_argument("--trace", action="store_true")
+p.add_argument("--passes", type=int, default=2); p.add_argument("--pool", type=int, default=0, help="cycles the mid PEs wait in place of the KV pool"); p.add_argument("--seed", type=int, default=1)
+p.add_argument("--no-ref", action="store_true", help="cycles only"); p.add_argument("--threads", type=int, default=8); p.add_argument("--trace", action="store_true"); p.add_argument("--core", action="store_true", help="leave corefile.cs1, for ext/tools/stack_used.py")
 p.add_argument("--mode", choices=["sim", "hw"], default="sim"); p.add_argument("--artifact")
 a = p.parse_args()
 d = Path(a.dir)
@@ -41,14 +41,12 @@ F32, U32 = np.float32, np.uint32
 def differ(u, v): return int((np.ascontiguousarray(u).astype(F32).view(U32) != np.ascontiguousarray(v).astype(F32).view(U32)).sum())
 
 
-dev = Device(a.artifact if a.mode == "hw" else d / "out", a.mode, a.threads, a.trace)
+dev = Device(a.artifact if a.mode == "hw" else d / "out", a.mode, a.threads, a.trace, a.core)
 res = dict(W=plan.W, H=plan.H, nl=plan.nl, bits=[pack.tile_bits(L, 1) for L in layers], passes=[])
 try:
     rg = Region(dev, plan, layers, z, head=head)
     rg.load()
-    if a.mode_cell:
-        role = np.array([pack.role_of(plan.shape, j) for j in range(plan.W)], U32) | a.mode_cell << 16
-        rg.put_cells("role", np.broadcast_to(role[None, :, None], (plan.H, plan.W, 1)))
+    if a.pool: rg.put_row("pool_cycles", np.full((plan.W, 1), a.pool, U32), plan.YC)
     rg.set_position(0)
     for t in range(a.passes):
         h = rng.normal(0, 2.0, (plan.H, 32)).astype(F32) * (30.0 if t == 1 else 1.0)

@@ -1,0 +1,6 @@
+long8k (guesses 0, guesses 24, guesses 0, guesses 24): prompt 7979, 189 tokens: 189 equal, 0 near ties, 0 FAILURES; largest logit, wafer - golden: mean -0.0025, mean size 0.0384, largest 0.7453 at token 89
+long8k: runs (guesses 0) and (guesses 24): IDENTICAL, 189 tokens
+long8k: runs (guesses 0) and (guesses 0): IDENTICAL, 189 tokens
+long8k: runs (guesses 0) and (guesses 24): IDENTICAL, 189 tokens
+TOTAL: 189 tokens judged: 189 equal, 0 near ties (second choice, at most 0.5 behind), 0 FAILURES; largest logit, wafer - golden: mean size 0.0384, largest 0.7453
+GATE PASSED

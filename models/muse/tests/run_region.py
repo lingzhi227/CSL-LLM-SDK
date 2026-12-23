@@ -18,8 +18,8 @@ from models.muse.host.device import Device, Region, log                  # noqa:
 
 p = argparse.ArgumentParser()
 p.add_argument("--artifact", required=True); p.add_argument("--mode", default="hw"); p.add_argument("--dir", required=True, help="the layout directory (plan.json)"); p.add_argument("--data", required=True); p.add_argument("--out", default="result.json"); p.add_argument("--repeat", type=int, default=3)
-p.add_argument("--stamps", default="", help="save all time stamps as NAME-MODE.npz")
-p.add_argument("--modes", default="0", help="csl/cell.csl: how a decode gets its time, several to compare: steps per turn, + 16: after the reduce has left")
+p.add_argument("--stamps", default="", help="save every PE's time stamps of the last pass as NAME-POOL.npz, for tests/wires.py")
+p.add_argument("--pool", default="0", help="cycles the mid PEs wait in every attention block in place of the KV pool; several to compare")
 a = p.parse_args()
 plan = plan_from_json(json.loads((Path(a.dir) / "plan.json").read_text()))
 d = np.load(Path(a.data) / "region.npz")
@@ -27,7 +27,7 @@ words = np.load(Path(a.data) / "words.npy", mmap_mode="r")
 F32, U32 = np.float32, np.uint32
 differ = lambda u, v: int((np.ascontiguousarray(u).astype(F32).view(U32) != np.ascontiguousarray(v).astype(F32).view(U32)).sum())
 dev = Device(a.artifact, "hw")
-res = dict(layers=d["layers"].tolist(), passes=[])
+runs = {}
 try:
     rg = Region(dev, plan)
     s = plan.shape
@@ -47,9 +47,9 @@ try:
     rg.put_row("k32", np.tile(d["mid"], (s.W, 1)), plan.YC)
     log("weights and constants uploaded")
     rg.set_position(0)
-    res["modes"] = {}
-    for mode in (int(v) for v in a.modes.split(",")):
-        rg.put_cells("role", np.broadcast_to((d["role"].astype(U32) | mode << 16)[None, :, None], (s.H, s.W, 1)))
+    for pool in (int(v) for v in a.pool.split(",")):
+        rg.put_row("pool_cycles", np.full((s.W, 1), pool, U32), plan.YC)
+        res = runs[pool] = {}
         res["passes"] = []
         for t in range(len(d["h0"]) * a.repeat):
             k = t % len(d["h0"])
@@ -78,14 +78,14 @@ try:
         dd = lambda x, y: np.percentile((x - y) & 0xFFFFFFFF, (0, 50, 100)).astype(int).tolist()
         m = rg.get_row("stats", 8, plan.YC, U32).astype(np.int64)
         res["mid"] = dict(sums_to_packet=dd(m[:, 1], m[:, 0]), attention_sums_to_packet=dd(m[:, 5], m[:, 2]))
-        if a.stamps: np.savez_compressed(f"{a.stamps}-{mode}.npz", cell=c.astype(U32), stream=sm.astype(U32), mid=m.astype(U32))          # every PE's stamps of the last pass, for tests/wires.py
-        bad_here = sum(v for q in res["passes"] for k, v in q.items() if k.endswith("wrong"))
-        res["modes"][mode] = dict(wrong=bad_here, total=int(np.median([q["total"] for q in res["passes"]])), mlp=int(np.median([v for q in res["passes"] for v in q["mlp"]])), attention=int(np.median([v for q in res["passes"] for v in q["attention"]])),
-                                  **{k: res[k] for k in ("cell", "stream_last_block", "mid")})
-        log(f"mode {mode}: " + json.dumps(res["modes"][mode]))
+        if a.stamps: np.savez_compressed(f"{a.stamps}-{pool}.npz", cell=c.astype(U32), stream=sm.astype(U32), mid=m.astype(U32))
+        res["wrong"] = sum(v for q in res["passes"] for k, v in q.items() if k.endswith("wrong"))
+        res["total"] = int(np.median([q["total"] for q in res["passes"]]))
+        for k in ("mlp", "attention"): res[k] = int(np.median([v for q in res["passes"] for v in q[k]]))
+        log(json.dumps({k: res[k] for k in ("total", "mlp", "attention", "cell", "stream_last_block", "mid")}))
 finally:
-    Path(a.out).write_text(json.dumps(res, indent=1) + "\n")
+    Path(a.out).write_text(json.dumps(runs, indent=1) + "\n")
     dev.stop()
-bad = sum(m["wrong"] for m in res["modes"].values())
-print("EXACT" if bad == 0 and res["modes"] else f"WRONG: {bad} values", json.dumps({k: {q: v[q] for q in ("total", "mlp", "attention")} for k, v in res["modes"].items()}))
-sys.exit(bad != 0)
+ok = bool(runs) and all(r.get("wrong") == 0 for r in runs.values())
+print("EXACT" if ok else "WRONG", json.dumps({p: {k: r.get(k) for k in ("wrong", "total", "mlp", "attention")} for p, r in runs.items()}))
+sys.exit(not ok)

@@ -26,9 +26,9 @@ fn f_run() void {
   const K = @ptrcast([*]f16, &inp[PK]); const V = @ptrcast([*]f16, &inp[PK + KW]);
   sc.init();
   tm[0] = now(); @fadds(@get_dsd(mem1d_dsd, .{ .tensor_access = |h|{NH} -> hdr[h] }), sc.sq_0, sc.sq_1); sc.untangle();
-  tm[1] = now(); sc.scores(K, m0); @fh2s(wide(0, m0), sc.raw(m0));
+  tm[1] = now(); sc.scores(K, m0, 1, 16); @fh2s(wide(0, m0), sc.raw(m0));
   tm[2] = now(); sc.clear_scores(m0);
-  if (m1 > 0) { sc.scores(@ptrcast([*]f16, &K[m0 * 16]), m1); @fh2s(wide(1, m1), sc.raw(m1)); sc.clear_scores(m1); }
+  if (m1 > 0) { sc.scores(@ptrcast([*]f16, &K[m0 * 16]), m1, 1, 16); @fh2s(wide(1, m1), sc.raw(m1)); sc.clear_scores(m1); }
   tm[3] = now(); sc.sums(V, m0, 0); sc.finish(0, 0, true);
   tm[7] = now(); sc.finish(1, 0, true);
   tm[4] = now(); sc.clear_values();

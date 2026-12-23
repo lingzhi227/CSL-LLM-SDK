@@ -17,6 +17,9 @@ from models.muse.ref.pool_engine import Fill
 FILL = Path(__file__).resolve().parents[1] / "plan" / "fill.json"     # how the pools take positions (plan/fill_plan.py): run-time data
 
 
+LEAD = 40000                                                                   # cycles before region 0 is free at which a guess goes in (csl/driver.csl, pace); measured with wafer-hw-009, docs/design.md section 8
+
+
 class Overrun(RuntimeError):
     """The host read the log too late: tokens are lost. The turn goes on."""
 
@@ -79,15 +82,15 @@ class Engine:
     def turn(self, prompt, max_new, stop=(), guesses=GMAX, poll=0.02, timeout=600.0, on_tokens=None, cancelled=None, draft=None):
         """One turn. Returns (tokens, logits 2^EH f32, time stamps, cnt); the conversation then has cnt[6] + cnt[0] positions.
         on_tokens(ids) gets new tokens as they come. cancelled() is asked at every poll: once it is true the turn ends with its next token, behind the whole prompt if that is still being read.
-        draft: (tokens of a block, positions that the drafter's context holds), ctl[6] and ctl[7] of the driver (docs/drafter.md section 9); a block of 0: lookup guesses. None: the two words are not written (a program
-        without a drafter may not have them), so it is as it was, off after loading."""
+        draft: (tokens of a block, positions that the drafter's context holds[, lead]), ctl[6] to ctl[8] of the driver (docs/drafter.md section 9); a block of 0: lookup guesses; without a lead: LEAD; a lead of 0:
+        the program's own. None: the words are not written (a program without a drafter may not have them), so it is as it was, off after loading."""
         prompt = [int(t) for t in prompt]
         assert 0 < len(prompt) <= PMAX and len(stop) <= 3
         self.put("prompt", prompt)
         ctl = [len(prompt), max_new, *(list(stop) + [0xFFFFFFFF] * 3)[:3], guesses]
         if draft is not None:
             if not getattr(self.plan, "draft", None): raise ValueError("this program has no drafter")
-            ctl += [int(v) for v in draft]
+            ctl += [int(v) for v in (*draft, LEAD)[:3]]
         self.put("ctl", ctl)
         self.dev.launch("f_run")
         out, t0, last = [], time.monotonic(), (-1, time.monotonic())

@@ -69,15 +69,14 @@ class WaferPlan:
     """layers: per region the number of layers; nws: words of its cells; rows: page rows of its KV pool (0: no pool, the attention output is zero), PG: pages of a page row and KV group;
     head: tokens per column of the last region's vocabulary head; emb: (embedding columns, tokens of each); look: (lookup PEs, tokens of each)"""
 
-    def __init__(self, shape, layers, nws, head, emb, look, rows=None, PG=377, model="CS3", size=None, pool_par=None, draft=None, sum16=False):
+    def __init__(self, shape, layers, nws, head, emb, look, rows=None, PG=377, model="CS3", size=None, pool_par=None, draft=None):
         self.shape, self.layers, self.nws, self.head, self.emb, self.look, self.model = shape, list(layers), list(nws), head, emb, look, model
         n = len(self.layers)
         self.rows, self.PG, self.pool_par = list(rows or [0] * n), PG, dict(pool_par or {})
-        self.sum16 = sum16                                                 # f16 sums inside the cells' tiles
         self.draft = draft                                                 # the drafter's description, or None
         lane = LANE if draft else -1
         last = n - 1
-        self.regions = [RegionPlan(nl, nw, shape, model, looped=True, link=self.rows[r] > 0, head=head if r == last else 0, result=r == last, lane=lane, sum16=sum16) for r, (nl, nw) in enumerate(zip(self.layers, self.nws))]
+        self.regions = [RegionPlan(nl, nw, shape, model, looped=True, link=self.rows[r] > 0, head=head if r == last else 0, result=r == last, lane=lane) for r, (nl, nw) in enumerate(zip(self.layers, self.nws))]
         self.RW, self.RH = shape.W + 1, shape.H + 1
         self.XS = self.RW                                                  # the strip's west edge
         self.XR = self.XS + Front.width_of(emb[0])                          # the column of the results
@@ -319,14 +318,12 @@ class WaferPlan:
     def to_json(self):
         from dataclasses import asdict
         return dict(shape=asdict(self.shape), layers=self.layers, nws=self.nws, head=self.head, emb=list(self.emb), look=list(self.look) if self.look else None, model=self.model, size=[self.width, self.height],
-                    rows=self.rows, PG=self.PG, pool_par=self.pool_par, draft=self.draft, sum16=self.sum16, hand=[dict(a=h.a, color=h.color, hops=n) for h, n in zip(self.hand, self.longest)], result=dict(color=self.c_res, hops=self.longest[-1]), most_colors=self.most)
+                    rows=self.rows, PG=self.PG, pool_par=self.pool_par, draft=self.draft, hand=[dict(a=h.a, color=h.color, hops=n) for h, n in zip(self.hand, self.longest)], result=dict(color=self.c_res, hops=self.longest[-1]), most_colors=self.most)
 
 
 def plan_from_json(d) -> WaferPlan:
-    from models.muse.gen import qtile
     from models.muse.gen.shape import Shape
-    qtile.SUM16 = d.get("sum16", False)                                        # the packed steps and the twin follow the program
-    return WaferPlan(Shape(**d["shape"]), d["layers"], d["nws"], d["head"], tuple(d["emb"]), tuple(d["look"]) if d["look"] else None, d["rows"], d["PG"], d["model"], tuple(d["size"]), d["pool_par"], d.get("draft"), d.get("sum16", False))
+    return WaferPlan(Shape(**d["shape"]), d["layers"], d["nws"], d["head"], tuple(d["emb"]), tuple(d["look"]) if d["look"] else None, d["rows"], d["PG"], d["model"], tuple(d["size"]), d["pool_par"], d.get("draft"))
 
 
 def main():
@@ -336,7 +333,6 @@ def main():
     a.add_argument("--emb", default="125:1617"); a.add_argument("--look", default="64:2048"); a.add_argument("--model", default="CS3", choices=["SIM", "CS3"]); a.add_argument("--no-pool", action="store_true")
     a.add_argument("--rows", default="", help="page rows of the pools, per region"); a.add_argument("--PG", type=int, default=377, help="pages of a page row and KV group"); a.add_argument("--pool", default="", help="further parameters of gen/pool.PoolPlan, kvw=..,keep=..")
     a.add_argument("--draft", default="", help="a drafter: json, e.g. '{\"kind\": \"stub\"}'")
-    a.add_argument("--sum16", action="store_true", help="f16 sums inside the cells' tiles")
     a.add_argument("--out", required=True); a.add_argument("--compile", action="store_true"); a.add_argument("--channels", type=int, default=1)
     a = a.parse_args()
     ints = lambda s, c=",": tuple(int(v) for v in s.split(c)) if s else None
@@ -345,7 +341,7 @@ def main():
     nws = ints(a.nws) or (17104,) * (len(layers) - 1) + (15904,)
     rows = ints(a.rows) or tuple(n for _, _, n in REGIONS)
     par = dict((k, int(v)) for k, v in (q.split("=") for q in a.pool.split(",") if q))
-    w = WaferPlan(s, layers, nws, a.head, ints(a.emb, ":"), ints(a.look, ":"), None if a.no_pool else rows, a.PG, a.model, WAFER if s == PROD else None, par, json.loads(a.draft) if a.draft else None, a.sum16)
+    w = WaferPlan(s, layers, nws, a.head, ints(a.emb, ":"), ints(a.look, ":"), None if a.no_pool else rows, a.PG, a.model, WAFER if s == PROD else None, par, json.loads(a.draft) if a.draft else None)
     d = ROOT / a.out
     d.mkdir(parents=True, exist_ok=True)
     (d / "layout.csl").write_text(w.layout(os.path.relpath(ROOT / "models/muse/csl", d)))

@@ -1,0 +1,54 @@
+request0 (guesses served): prompt 112, 512 tokens: 511 equal, 1 near ties, 0 FAILURES; no logits in the run
+    near tie token  435 (position 547): wafer 23285, golden 290; the wafer's is golden's number 2, 0.004 logits behind
+request1 (guesses served): prompt 129, 512 tokens: 512 equal, 0 near ties, 0 FAILURES; no logits in the run
+request2 (guesses served): prompt 305, 512 tokens: 512 equal, 0 near ties, 0 FAILURES; no logits in the run
+request3 (guesses served): prompt 136, 512 tokens: 511 equal, 1 near ties, 0 FAILURES; no logits in the run
+    near tie token  378 (position 514): wafer 3537, golden 327; the wafer's is golden's number 2, 0.001 logits behind
+request4 (guesses served): prompt 744, 512 tokens: 512 equal, 0 near ties, 0 FAILURES; no logits in the run
+request5 (guesses served): prompt 104, 512 tokens: 512 equal, 0 near ties, 0 FAILURES; no logits in the run
+request6 (guesses served): prompt 2475, 50 tokens: 50 equal, 0 near ties, 0 FAILURES; no logits in the run
+request7 (guesses served): prompt 7913, 50 tokens: 50 equal, 0 near ties, 0 FAILURES; no logits in the run
+request8 (guesses served): prompt 74, 92 tokens: 92 equal, 0 near ties, 0 FAILURES; no logits in the run
+request9 (guesses served): prompt 191, 180 tokens: 180 equal, 0 near ties, 0 FAILURES; no logits in the run
+request10 (guesses served): prompt 397, 330 tokens: 330 equal, 0 near ties, 0 FAILURES; no logits in the run
+request11 (guesses served): prompt 745, 215 tokens: 215 equal, 0 near ties, 0 FAILURES; no logits in the run
+request12 (guesses served): prompt 977, 74 tokens: 74 equal, 0 near ties, 0 FAILURES; no logits in the run
+request13 (guesses served): prompt 76, 382 tokens: 381 equal, 1 near ties, 0 FAILURES; no logits in the run
+    near tie token   93 (position 169): wafer 193904, golden 598; the wafer's is golden's number 2, 0.001 logits behind
+request14 (guesses served): prompt 475, 52 tokens: 52 equal, 0 near ties, 0 FAILURES; no logits in the run
+request15 (guesses served): prompt 556, 693 tokens: 693 equal, 0 near ties, 0 FAILURES; no logits in the run
+request16 (guesses served): prompt 1263, 103 tokens: 103 equal, 0 near ties, 0 FAILURES; no logits in the run
+request17 (guesses served): prompt 19106, 316 tokens: 316 equal, 0 near ties, 0 FAILURES; no logits in the run
+request18 (guesses served): prompt 19445, 43 tokens: 43 equal, 0 near ties, 0 FAILURES; no logits in the run
+request19 (guesses served): prompt 19508, 254 tokens: 254 equal, 0 near ties, 0 FAILURES; no logits in the run
+request20 (guesses served): prompt 47, 144 tokens: 144 equal, 0 near ties, 0 FAILURES; no logits in the run
+request21 (guesses served): prompt 206, 120 tokens: 120 equal, 0 near ties, 0 FAILURES; no logits in the run
+request22 (guesses served): prompt 343, 55 tokens: 55 equal, 0 near ties, 0 FAILURES; no logits in the run
+request23 (guesses served): prompt 418, 160 tokens: 160 equal, 0 near ties, 0 FAILURES; no logits in the run
+request24 (guesses served): prompt 418, 160 tokens: 160 equal, 0 near ties, 0 FAILURES; no logits in the run
+request25 (guesses served): prompt 569, 123 tokens: 123 equal, 0 near ties, 0 FAILURES; no logits in the run
+request26 (guesses served): prompt 569, 123 tokens: 123 equal, 0 near ties, 0 FAILURES; no logits in the run
+request27 (guesses served): prompt 567, 24 tokens: 24 equal, 0 near ties, 0 FAILURES; no logits in the run
+request28 (guesses served): prompt 567, 10 tokens: 10 equal, 0 near ties, 0 FAILURES; no logits in the run
+request29 (guesses served): prompt 593, 60 tokens: 60 equal, 0 near ties, 0 FAILURES; no logits in the run
+request30 (guesses served): prompt 418, 96 tokens: 96 equal, 0 near ties, 0 FAILURES; no logits in the run
+request31 (guesses served): prompt 547, 106 tokens: 106 equal, 0 near ties, 0 FAILURES; no logits in the run
+request32 (guesses served): prompt 68, 388 tokens: 388 equal, 0 near ties, 0 FAILURES; no logits in the run
+request33 (guesses served): prompt 64, 38 tokens: 38 equal, 0 near ties, 0 FAILURES; no logits in the run
+request34 (guesses served): prompt 64, 38 tokens: 38 equal, 0 near ties, 0 FAILURES; no logits in the run
+request35 (guesses served): prompt 74, 193 tokens: 193 equal, 0 near ties, 0 FAILURES; no logits in the run
+request36 (guesses served): prompt 74, 898 tokens: 898 equal, 0 near ties, 0 FAILURES; no logits in the run
+request37 (guesses served): prompt 102, 80 tokens: 80 equal, 0 near ties, 0 FAILURES; no logits in the run
+request38 (guesses served): prompt 78, 240 tokens: 240 equal, 0 near ties, 0 FAILURES; no logits in the run
+request39 (guesses served): prompt 98, 102 tokens: 102 equal, 0 near ties, 0 FAILURES; no logits in the run
+request40 (guesses served): prompt 98, 102 tokens: 102 equal, 0 near ties, 0 FAILURES; no logits in the run
+request41 (guesses served): prompt 74, 566 tokens: 566 equal, 0 near ties, 0 FAILURES; no logits in the run
+request42 (guesses served): prompt 20814, 190 tokens: 190 equal, 0 near ties, 0 FAILURES; no logits in the run
+request43 (guesses served): prompt 20814, 190 tokens: 190 equal, 0 near ties, 0 FAILURES; no logits in the run
+request44 (guesses served): prompt 21015, 90 tokens: 90 equal, 0 near ties, 0 FAILURES; no logits in the run
+request45 (guesses served): prompt 78, 110 tokens: 110 equal, 0 near ties, 0 FAILURES; no logits in the run
+request46 (guesses served): prompt 73, 340 tokens: 340 equal, 0 near ties, 0 FAILURES; no logits in the run
+request47 (guesses served): prompt 73, 320 tokens: 320 equal, 0 near ties, 0 FAILURES; no logits in the run
+request48 (guesses served): prompt 396, 30 tokens: 30 equal, 0 near ties, 0 FAILURES; no logits in the run
+TOTAL: 11002 tokens judged: 10999 equal, 3 near ties (second choice, at most 0.5 behind), 0 FAILURES
+GATE PASSED

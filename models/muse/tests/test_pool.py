@@ -56,6 +56,7 @@ if a.fills:
     fill = ref.Fill(a.kinds, f["segs"], f["ring"], f["win"])
     a.win = fill.win
 else: fill = ref.Fill(a.kinds, nums(a.segs), nums(a.ring)[0], a.win)
+assert "w" not in a.kinds or a.junk <= fill.RING - fill.win + 1, "the ring has lost what the pass after so much junk needs: at most RING - win + 1 passes"
 assert fill.words <= plan.kvw and fill.rows <= R and fill.ranks <= PG and -(-fill.SF // ref.CM) <= plan.mc, (fill.words, plan.kvw, fill.rows, fill.ranks)
 F32, F16, U32 = np.float32, np.float16, np.uint32
 H = 1 + plan.height
@@ -117,7 +118,7 @@ try:
             for g in range(GR):
                 x = np.array([plan.rank[g].index(i) for i in range(fill.ranks)])[q]
                 for i in range(D):
-                    kv[g, r, x, :, ka + j * D + i] = K[l, g, u, :, i]
+                    kv[g, r, x, :, ka + fill.key_at(l, j, i)] = K[l, g, u, :, i]
                     kv[g, r, x, :, va + j * D + i] = V[l, g, u, :, i]
         for g in range(GR):
             for k in range(R):
@@ -195,7 +196,7 @@ try:
                     if a.kv and n == a.steps - 1:
                         if (g, rr, rk_) not in mem: mem[g, rr, rk_] = np.stack([dev.get("kv", g * PG + plan.rank[g].index(rk_), Y(y_of(rr, plan.row_of(c))), 1, 1, plan.kvw // 2, F16)[0, 0] for c in range(NS)])
                         col = mem[g, rr, rk_]
-                        rec["bad_kv"] += int((col[:, ka + j * D:ka + j * D + D].view(np.uint16) != K[l, g, t].view(np.uint16)).sum() + (col[:, va + j * D:va + j * D + D].view(np.uint16) != V[l, g, t].view(np.uint16)).sum())
+                        rec["bad_kv"] += int((col[:, ka + np.array([int(fill.key_at(l, j, i)) for i in range(D)])].view(np.uint16) != K[l, g, t].view(np.uint16)).sum() + (col[:, va + j * D:va + j * D + D].view(np.uint16) != V[l, g, t].view(np.uint16)).sum())
             st = np.stack([dev.get("stats", x, Y(0), QC, 1, 2 * NL, U32)[0].astype(np.int64) for _, _, x in blocks])
             rec["cycles"] = [int(v) for v in np.max(st[..., 1::2] - st[..., ::2], (0, 1))]
             rec["rows"] = [fill.active(t, kind) for kind in a.kinds]
