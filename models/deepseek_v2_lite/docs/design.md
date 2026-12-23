@@ -47,7 +47,7 @@ Block letters: `a` attention, `m` mixture of experts (or the dense MLP of layer 
 
 | Value | Where | Format |
 |---|---|---|
-| expert matrices (gate, up, down) | cell | int8 codes; one f32 scale per expert and channel at the mid PEs (below) |
+| expert matrices (gate, up, down) | cell | int8cb: int8 codes times 2^-k per channel and cell (k = 0 .. 15, in the cell); one f32 scale per expert and channel at the mid PEs (below) |
 | attention matrices, fused (section 5) | cell | f16 2^k |
 | router matrix, embedding, lm_head | stream PE, cells | f16 2^k |
 | hidden vector | stream PE | f32 |
@@ -76,9 +76,38 @@ the official BF16 chain's own distance is reported next to it (experiments/E1-nu
 The wafer's arithmetic adds nothing to the distance that the 8-bit weights make. A scale per cell would halve that distance for about 10 % more weight memory and 200 cycles per block; weighing the
 hidden dims by their activations did not help (4.4e-3).
 
-**int8 per channel.** gate and up rows, down columns: code = round(w / s), s = largest magnitude of the channel / 127, over all 2,048 hidden dims. Measured on five layers: 41 dB signal to
-error against 31.5 dB for FP8 E4M3 with a scale per 128 x 128 (the Qwen engine's format) and 44 dB for a power-of-two scale per cell. The scale belongs to the mid PE's side of both matrices, so it is
-applied once: to the finished gate / up sums, and to the activation before the down products. Cells hold no scales and do no scaling.
+**The weight formats on the gate's yardstick** (`experiments/E1-numerics/topk.py` and `judge.py`, the exact model on an NVIDIA A100, results in `gate_formats.json`): every step
+of the ten answers of `walk-5d19299` and of the 22 answers of `service-hw-001` (5,721 steps), teacher-forced on the wafer's own text; a chain fails a step when its first choice is neither golden's
+first choice nor golden's runner-up within 0.5 logits (the rule of `tests/gate.py`). The wafer's own tokens give that record's 20 fails (13 prompts, 7 service); judged against the int8-per-channel
+chain instead of golden they give 0, so the yardstick reproduces the engine.
+
+| Chain (f32 arithmetic) | fails of 5,721 | of them wafer fails too |
+|---|---:|---:|
+| int8 per channel (the weights of `walk-5d19299`) | 24 | 18 |
+| **int8cb**: int8 per channel times 2^-k per channel and 5 hidden dims (one cell's share), k = 0..15 | **4** | 2 |
+| bfp8: a power-of-two scale per cell and channel (the "scale per cell" above) | 7 | 2 |
+| int8 per channel, shared experts and dense layer 0 in f16 2^k | 12 | 4 |
+| int8cb, shared experts and dense layer 0 in f16 2^k | 3 | 0 |
+
+Two of int8cb's four fails are one step seen twice (the service's sixth conversation replays the Chinese prompt), one is a three-way near tie (0.02 logits). int8cb keeps int8c's codes wherever
+k = 0 (signal to error on real matrices: 45.1 dB against 38.7-41.6 dB; bfp8 44.4 dB; an error-minimising scale per channel gained 0.1 dB and was dropped). Chosen: int8cb for every MLP matrix, the
+shared experts and the dense layer 0 included (one format; 3 against 4 fails is not worth a second kind of holder).
+
+**int8 per channel (int8c, the format of `walk-5d19299` and the runs before it).** gate and up rows, down columns: code = round(w / s), s = largest magnitude of the channel / 127, over all 2,048
+hidden dims. Measured on five layers: 41 dB signal to error against 31.5 dB for FP8 E4M3 with a scale per 128 x 128 (the Qwen engine's format) and 44 dB for a power-of-two scale per cell. The scale
+belongs to the mid PE's side of both matrices, so it is applied once: to the finished gate / up sums, and to the activation before the down products.
+
+**int8cb (the format of this program).** The same scale s per channel; in addition, per channel and block of 5 hidden dims (exactly a cell's share: the hidden dims 5 i .. 5 i + 4 of row i),
+k = the largest of 0 .. 15 with round(max |w / s| 2^k) <= 127, and code = round(w / s 2^k). k = 0 everywhere gives int8c's codes. The cell keeps the factor 2^-k as one byte (the high byte of its
+f16 bits; 2^-15 is subnormal, the low byte is zero), decodes it with its codes and multiplies the decoded tile by it in place (f16 x f16, exact: a code that is not zero stays at least 2^-7). The mid
+PEs and their constants are unchanged. `gen/pack.int8cb` (numpy) equals `ref/formats.int8cb` (torch) in codes, scales and k (`tests/check_pack.py`, 69 matrices of layers 0, 1, 13, 26).
+In those matrices k = 15 occurs only in all-zero blocks (the padding of 2,048 to 2,050).
+In the simulator, region amam of 32 x 8 cells is bit-exact with the emulator over 9 passes at t = 0, 40, 361, and the closed loop eamamh (dense layer 0 included) over 5 turns; the MLP block takes
+3,302 cycles against 3,301 with int8c (the cell's shared slices take 30 cycles more, which the pipeline hides). On our own large simulator (CS-3 times; not part of this repository) the whole region 1
+(layers 7 to 13, 352 x 410 cells, the production pool) with the checkpoint's weights and a real text is bit-exact with the emulator at t = 0, 1, 1000, 1001 (hidden vector, router, sums, packets,
+stored latents and keys of all 7 layers), and so are region 0's seven layers (the dense MLP of layer 0 first; its MLP block 6,266 cycles). The same region 1 with int8c on the same simulator: the
+MLP block takes 6,260 cycles against 6,175 (+85: the shared slices 200 against 165, the selected 494 against 408, the wait for them 26 less), the region's pass 107,476 against 106,866 at t = 0;
+about 0.5 % of a token, estimated. On the CS-3: section 9.
 
 ## 4. Index maps
 
@@ -91,12 +120,16 @@ applied once: to the finished gate / up sums, and to the activation before the d
 **Cell memory** (host symbol `w`, u16 words), layer after layer, MLP layers first, then attention layers, then `e` / `h` tables:
 
 * MLP layer: `nsl` slices (66; 8 for the dense layer) of A words, then `nsl` slices of B words.
-  * A slice, 20 words: word 4 c + q (c = input 0 .. 4, q = channel 0 .. 3): high byte = code of gate[q][c], low byte = code of up[q][c].
-  * B slice, 10 words: word 5 p + o (p = 0, 1; o = hidden output 0 .. 4): high byte = code of down[o][channel 2 p], low byte = down[o][channel 2 p + 1].
+  * A slice, 24 words: word 4 c + q (c = input 0 .. 4, q = channel 0 .. 3): high byte = code of gate[q][c], low byte = code of up[q][c]; word 20 + q: the factors of channel q (gate | up).
+  * B slice, 12 words: word 5 p + o (p = 0, 1; o = hidden output 0 .. 4): high byte = code of down[o][channel 2 p], low byte = down[o][channel 2 p + 1]; word 10 + p: the factors of
+    channels 2 p | 2 p + 1.
 * attention layer, 320 words f16: A tile [input 5][output 32], then B tile [input 32][output 5].
 * `e`: [VC tokens][5] f16 2^k; `h`: [input 5][VC tokens] f16 2^k. Column j holds tokens j VC ..; VC = 291 (102,400 / 352), production may use 466 (Kimi's 163,840).
 
-Bytes per cell: 3,960 per MoE layer, 640 per attention layer, 480 for the dense MLP, 10 VC for a table: at most 32.2 KB + table (region 1, 2: 32,200; region 0: 28,720 + 2,910; region 3: 27,600 + 2,910).
+Bytes per cell: 4,752 per MoE layer (3,960 with int8c), 640 per attention layer, 576 for the dense MLP, 10 VC for a table: at most 37.7 KB + table (region 1, 2: 37,744; region 0: 33,568 + 2,910;
+region 3: 32,352 + 2,910).
+The factor words go through the same `and` / `shl` and are left as bits (an f16 2^-k); one `fmulh` per tile multiplies each column by its channels' factors (a stride-0 operand): A tile of the
+two shared slices 80 values (while the router works), of the six chosen 240, B tile 160 (while the A reduce runs).
 
 **Decoding.** A code in the high byte of an i16 is the value * 256: high bytes `and 0xFF00`, low bytes `shl 8`, then i16 -> f16 (exact: 7 bits). The factor 2^8 goes into the constants.
 
@@ -210,7 +243,7 @@ the end of the f32 range. Cycles:
 | 131,000 | 34,673 | 6,210 | 286,664 | 1,114,900 | 672 |
 | 163,000 | 39,522 | 6,214 | 320,607 | 1,245,900 | 601 |
 
-The MLP block is faster than the plan (7,647), the attention block slower in the middle (19,704 instead of 15,500 at 32,000). The last two columns are estimates made before the whole wafer ran; it measured 1,768 to 1,800 tokens/s at short contexts and 728 at 130,000 tokens (section 9), with the rewritten kernels.
+The MLP block is faster than the plan (7,647), the attention block slower in the middle (19,704 instead of 15,500 at 32,000). The last two columns are estimates made before the whole wafer ran; it measured 1,768 to 1,800 tokens/s at short contexts and 728 at 130,000 tokens with the rewritten kernels and int8c weights, 1,757 to 1,789 and 726 with int8cb (section 9).
 
 **In the simulator**, 37 columns wide, the kernels after the rewrite (band PE in to band PE out):
 
@@ -227,12 +260,15 @@ The MLP block is faster than the plan (7,647), the attention block slower in the
 
 | Program | classes | low end, bytes | room left for the stack |
 |---|---:|---:|---:|
+| cell (7 MLP and 7 attention layers: up to 37,744 B of weights) | 192 | 46,496 | 2,656 |
 | router (region 0, with prompt and log buffers) | 4 | 44,640 | 4,512 |
 | cache PE (7 layers, 109 slots) | 112 | 42,560 | 6,592 |
-| cell (7 MLP and 7 attention layers: up to 32,200 B of weights) | 192 | 40,640 | 8,512 |
 | mid PE | 10 | 30,352 | 18,800 |
 | softmax PE | 22 | 21,488 | 27,664 |
 | lookup, band, stream, idle | 167 | 13,184 or less | 35,968 or more |
+
+With int8c weights the cell's low end was 40,640 B (up to 32,200 B of weights, 8,512 B of room). With int8cb it has the least room of all programs; the link check's floor is
+1,024 B of stack.
 
 ## 7. Regions in a ring, the token loop, guesses, going back
 
@@ -246,24 +282,39 @@ The programs leave room for Moonshot AI's Moonlight, a model of the same family;
 
 ## 9. The whole model on CS-3: speeds
 
-walk-5d19299 (the program of wafer-hw-004: no time stamps, a softmax bias per layer and head from data/score_bias.json; built and compiled from the released repository), one request, greedy, clock 749 MHz. wafer-hw-005, the same program with the biases of its own calibration, measured the same plain speeds. A prompt token costs less than a generated one, because four tokens are under way in the ring.
+wafer-hw-006 (the program of `program.json`: the int8cb weights of section 3, no time stamps, a softmax bias per layer and head from data/score_bias.json), one request, greedy,
+clock 749 MHz, the ten prompts of walk-5d19299. A prompt token costs less than a generated one, because four tokens are under way in the ring.
 
 | Prompt | tokens | plain, tok/s | cycles per token | with guesses, tok/s | guesses right | reading, tok/s |
 |---|---:|---:|---:|---:|---:|---:|
-| a_chat_lisbon | 25 | 1,773 | 422,805 | 1,980 | 105 of 646 | 6,424 |
-| a_chinese_history | 25 | 1,800 | 416,132 | 1,897 | 17 of 139 | 6,426 |
-| a_code_lru | 31 | 1,768 | 423,159 | 2,310 | 261 of 1,000 | 6,577 |
-| a_json_tool | 36 | 1,798 | 416,250 | 2,435 | 66 of 194 | 6,666 |
-| a_math_trains | 80 | 1,789 | 419,950 | 2,394 | 67 of 228 | 6,954 |
-| b_08000 | 8,000 | 1,550 | 483,131 | 1,866 | 51 of 314 | 6,513 |
-| b_16000 | 16,000 | 1,419 | 528,029 | 1,723 | 79 of 449 | 6,139 |
-| b_32000 | 32,000 | 1,231 | 608,551 | 1,704 | 144 of 538 | 5,640 |
-| b_64000 | 64,000 | 992 | 755,047 | 1,115 | 70 of 625 | 4,842 |
-| c_130000 | 130,000 | 728 | 1,028,858 | 811 | 26 of 264 | 3,887 |
+| a_chat_lisbon | 25 | 1,766 | 424,921 | 1,893 | 63 of 553 | 6,386 |
+| a_chinese_history | 25 | 1,789 | 418,614 | 1,859 | 13 of 139 | 6,387 |
+| a_code_lru | 31 | 1,757 | 425,756 | 2,250 | 246 of 1,013 | 6,537 |
+| a_json_tool | 36 | 1,787 | 418,831 | 2,444 | 68 of 194 | 6,625 |
+| a_math_trains | 80 | 1,771 | 423,264 | 2,446 | 126 of 423 | 6,912 |
+| b_08000 | 8,000 | 1,541 | 486,041 | 1,983 | 139 of 645 | 6,475 |
+| b_16000 | 16,000 | 1,412 | 530,682 | 1,858 | 121 of 523 | 6,106 |
+| b_32000 | 32,000 | 1,225 | 611,625 | 1,624 | 114 of 490 | 5,609 |
+| b_64000 | 64,000 | 988 | 757,851 | 1,198 | 98 of 600 | 4,818 |
+| c_130000 | 130,000 | 726 | 1,031,749 | 802 | 21 of 239 | 3,871 |
 
-Plain and guessed tokens are the same for every prompt. Gate against the exact model with the original weights: evidence/gate.json (all ten prompts and the 22 answers of
-service-hw-001): 5,721 tokens, 5,588 equal, 113 ties, 20 fails; at 130,000 tokens 152 / 145 / 6 / 1.
-With the 8-bit weights in the exact model as well: 2,996 tokens up to 64,000, 2,974 equal, 22 ties, 0 fails (12 with the original weights), so the rounding of the weights makes all of them.
+Plain and guessed tokens are the same for every prompt; no step out of range. Against walk-5d19299 (int8c weights, the program otherwise the same; 1,773 / 1,800 / 1,768 / 1,798 / 1,789 /
+1,550 / 1,419 / 1,231 / 992 / 728 tok/s plain) the median cycles per token grew 0.28 to 0.79 %, as our own simulator had estimated (about 0.5 %, section 3). The answers differ from the walk's
+(other weights); with guesses the speed follows the answers. The service on the same program (service-hw-002): 26 checks, 0 wrong.
+
+Gate against the exact model with the original weights (evidence/gate.json: the ten prompts and the 22 answers of service-hw-002):
+
+| | tokens | equal | ties | fails |
+|---|---:|---:|---:|---:|
+| prompts, int8cb (wafer-hw-006) | 3,372 | 3,326 | 40 | 6 |
+| service, int8cb (service-hw-002) | 2,816 | 2,792 | 21 | 3 |
+| **all, int8cb** | **6,188** | **6,118** | **61** | **9** |
+| all, int8c (walk-5d19299 and service-hw-001, evidence/walk-5d19299/gate.json) | 5,721 | 5,588 | 113 | 20 |
+
+The prompts' fails are at most 0.62 logits below golden's first choice (the walk's up to 0.98); the service's three are golden's runner-up 0.83 to 1.02 below. At 130,000 tokens:
+136 / 131 / 3 / 2 (0.02 and 0.03 logits). Judged by the exact formulas on the wafer's own int8cb weights the wafer has 7 fails (the walk on its int8c weights: 0); the two largest (runner-up
+0.78 and 0.58 below) are made by the wafer's planned rounding: the CPU reference with numerics="engine" and the same weights chooses the wafer's token at the first and puts it 0.36 below at
+the second (experiments/E1-numerics/at_step.py).
 
 ## 10. Where the scan can still get faster
 

@@ -1,0 +1,237 @@
+{
+ "run": "service-hw-002",
+ "build": "wafer-hw-006 (int8cb weights, packed/wafer3; commit 68992c6)",
+ "date": "2026-12-23 UTC",
+ "system": "cer-anl-wse002-cs-sy02",
+ "checks": 26,
+ "wrong": 0,
+ "test": "tests/accept_on_cs3.py as service-hw-001 (the same file), only --packed differs",
+ "loading": {
+  "runtime_up_after_s": 3256.2,
+  "weights_s": 343,
+  "note": "runtime_up includes the cluster queue (about 45 min: the job list showed it 59 min old, 14 min running, when it ended); weights of four regions 343 s"
+ },
+ "requests": [
+  {
+   "prompt": 25,
+   "cached": 0,
+   "generated": 42,
+   "prefill_s": 0.004,
+   "tok_s": 1805,
+   "guesses_right": 0,
+   "guesses_fed": 30,
+   "finish": "stop"
+  },
+  {
+   "prompt": 92,
+   "cached": 66,
+   "generated": 442,
+   "prefill_s": 0.004,
+   "tok_s": 2387,
+   "guesses_right": 178,
+   "guesses_fed": 609,
+   "finish": "stop"
+  },
+  {
+   "prompt": 560,
+   "cached": 533,
+   "generated": 307,
+   "prefill_s": 0.005,
+   "tok_s": 2671,
+   "guesses_right": 163,
+   "guesses_fed": 454,
+   "finish": "stop"
+  },
+  {
+   "prompt": 885,
+   "cached": 866,
+   "generated": 94,
+   "prefill_s": 0.004,
+   "tok_s": 2414,
+   "guesses_right": 40,
+   "guesses_fed": 128,
+   "finish": "stop"
+  },
+  {
+   "prompt": 996,
+   "cached": 978,
+   "generated": 55,
+   "prefill_s": 0.004,
+   "tok_s": 2788,
+   "guesses_right": 31,
+   "guesses_fed": 85,
+   "finish": "stop"
+  },
+  {
+   "prompt": 25,
+   "cached": 0,
+   "generated": 177,
+   "prefill_s": 0.004,
+   "tok_s": 1861,
+   "guesses_right": 13,
+   "guesses_fed": 139,
+   "finish": "stop"
+  },
+  {
+   "prompt": 219,
+   "cached": 201,
+   "generated": 9,
+   "prefill_s": 0.003,
+   "tok_s": 2260,
+   "guesses_right": 3,
+   "guesses_fed": 15,
+   "finish": "stop"
+  },
+  {
+   "prompt": 263,
+   "cached": 227,
+   "generated": 807,
+   "prefill_s": 0.006,
+   "tok_s": 2392,
+   "guesses_right": 336,
+   "guesses_fed": 1052,
+   "finish": "stop"
+  },
+  {
+   "prompt": 1084,
+   "cached": 1069,
+   "generated": 40,
+   "prefill_s": 0.003,
+   "tok_s": 2506,
+   "guesses_right": 19,
+   "guesses_fed": 59,
+   "finish": "stop"
+  },
+  {
+   "prompt": 16063,
+   "cached": 0,
+   "generated": 294,
+   "prefill_s": 2.632,
+   "tok_s": 1627,
+   "guesses_right": 65,
+   "guesses_fed": 480,
+   "finish": "stop"
+  },
+  {
+   "prompt": 16380,
+   "cached": 16356,
+   "generated": 11,
+   "prefill_s": 0.005,
+   "tok_s": 2805,
+   "guesses_right": 7,
+   "guesses_fed": 16,
+   "finish": "stop"
+  },
+  {
+   "prompt": 16412,
+   "cached": 16390,
+   "generated": 64,
+   "prefill_s": 0.005,
+   "tok_s": 1543,
+   "guesses_right": 11,
+   "guesses_fed": 124,
+   "finish": "stop"
+  },
+  {
+   "prompt": 31,
+   "cached": 0,
+   "generated": 84,
+   "prefill_s": 0.005,
+   "tok_s": 2008,
+   "guesses_right": 17,
+   "guesses_fed": 118,
+   "finish": "cancelled"
+  },
+  {
+   "prompt": 72,
+   "cached": 30,
+   "generated": 11,
+   "prefill_s": 0.007,
+   "tok_s": 1798,
+   "guesses_right": 0,
+   "guesses_fed": 15,
+   "finish": "stop"
+  },
+  {
+   "prompt": 29,
+   "cached": 0,
+   "generated": 172,
+   "prefill_s": 0.005,
+   "tok_s": 1849,
+   "guesses_right": 11,
+   "guesses_fed": 139,
+   "finish": "stop"
+  },
+  {
+   "prompt": 216,
+   "cached": 200,
+   "generated": 9,
+   "prefill_s": 0.003,
+   "tok_s": 2573,
+   "guesses_right": 4,
+   "guesses_fed": 14,
+   "finish": "length"
+  },
+  {
+   "prompt": 244,
+   "cached": 224,
+   "generated": 7,
+   "prefill_s": 0.004,
+   "tok_s": 1926,
+   "guesses_right": 1,
+   "guesses_fed": 9,
+   "finish": "stop"
+  },
+  {
+   "prompt": 271,
+   "cached": 250,
+   "generated": 77,
+   "prefill_s": 0.004,
+   "tok_s": 2448,
+   "guesses_right": 32,
+   "guesses_fed": 92,
+   "finish": "stop"
+  },
+  {
+   "prompt": 356,
+   "cached": 347,
+   "generated": 21,
+   "prefill_s": 0.002,
+   "tok_s": 1759,
+   "guesses_right": 0,
+   "guesses_fed": 14,
+   "finish": "stop"
+  },
+  {
+   "prompt": 356,
+   "cached": 355,
+   "generated": 21,
+   "prefill_s": 0.001,
+   "tok_s": 1759,
+   "guesses_right": 0,
+   "guesses_fed": 14,
+   "finish": "stop"
+  },
+  {
+   "prompt": 17,
+   "cached": 0,
+   "generated": 12,
+   "prefill_s": 0.003,
+   "tok_s": 2652,
+   "guesses_right": 5,
+   "guesses_fed": 16,
+   "finish": "stop"
+  },
+  {
+   "prompt": 41,
+   "cached": 0,
+   "generated": 60,
+   "prefill_s": 0.007,
+   "tok_s": 2383,
+   "guesses_right": 21,
+   "guesses_fed": 50,
+   "finish": "length"
+  }
+ ],
+ "gate": "results/gate-hw-006.json (service group)"
+}

@@ -4,34 +4,35 @@ DeepSeek's DeepSeek-V2-Lite-Chat (15.7 billion weights, 2.4 billion per token) r
 64 + 2 experts per layer, the embedding, the vocabulary head, the token loop, and a cache for 163,840 positions per conversation, the model's full context. The host starts a
 turn and reads the tokens; it is not in the loop.
 
-**State: verified, with open points.** The whole model runs on one CS-3, and its chat service passed its acceptance. The token gate does not pass without exception: 20 of 5,721
-judged tokens fail it. They come from the rounding of the experts' weights to 8 bits, not from the engine (below). Whether these 20 are accepted, or the experts get weights with a
-scale per cell, is not decided.
+**State: verified, with 9 failed tokens.** The whole model runs on one CS-3, and its chat service passed its acceptance. The token gate does not pass without exception: 9 of
+6,188 judged tokens fail it, at most 1.02 logits below the exact model's choice. The experts' weights are 8-bit codes with a scale per channel and a power of two per cell (int8cb);
+the release before, with a scale per channel alone, had 20 failures in 5,721 tokens (below).
 
 ## Performance (measured on an ALCF CS-3)
 
-Run `walk-5d19299` (this repository as released, cloned, built and compiled by its own guide), program [`program.json`](program.json), one load, greedy decoding:
+Run `wafer-hw-006`, program [`program.json`](program.json), one load, greedy decoding (the walk of this release, `walk-int8cb`, gave the same tokens on another CS-3):
 
 | | |
 |---|---|
-| Decode, short prompts | 1,768 to 1,800 tokens/s plainly; 1,897 to 2,435 with guesses from the conversation |
-| Decode after a 32,000 / 64,000 / 130,000-token prompt | 1,231 / 992 / 728 tokens/s plainly; 1,704 / 1,115 / 811 with guesses |
-| Reading a prompt | 6,424 to 6,954 tokens/s for short prompts, 5,640 over 32,000 tokens, 3,887 over 130,000 |
+| Decode, short prompts | 1,757 to 1,789 tokens/s plainly; 1,859 to 2,446 with guesses from the conversation |
+| Decode after a 32,000 / 64,000 / 130,000-token prompt | 1,225 / 988 / 726 tokens/s plainly; 1,624 / 1,198 / 802 with guesses |
+| Reading a prompt | 6,386 to 6,912 tokens/s for short prompts, 5,609 over 32,000 tokens, 3,871 over 130,000 |
 | Context | 163,840 positions per conversation: per layer and position the normalised latent (512 values) and the rotated shared key (64), f16 |
-| Load | about 12 minutes after the queue (program about 8, weights about 4; `service-hw-001`) |
-| Compile | 21 minutes on the cluster, once (`wafer-hw-004`) |
+| Load | about 13 minutes after the queue (program about 8, weights 4 to 6; `wafer-hw-006`, `service-hw-002`) |
+| Compile | 12 to 14 minutes on the cluster, once (`wafer-hw-006`, `walk-int8cb`) |
 
 **Quality.** Judged token by token against an exact model (the published formulas, f32 everywhere, the checkpoint's weights) on the wafer's own answers. A step passes if the wafer's
-token is the exact model's first choice, or its second choice at most 0.5 logits below (a near-tie). Of 5,721 tokens (ten prompts up to 130,000 tokens and the 22 answers of the
-service's acceptance), 5,588 are the first choice, 113 near-ties, and **20 fail** (0.35 %); the answer after 130,000 tokens has 152 tokens with one failure.
+token is the exact model's first choice, or its second choice at most 0.5 logits below (a near-tie). Of 6,188 tokens (ten prompts up to 130,000 tokens and the 22 answers of the
+service's acceptance), 6,118 are the first choice, 61 near-ties, and **9 fail** (0.15 %); the answer after 130,000 tokens has 136 tokens with two failures, 0.02 and 0.03 logits below.
 
-The cause is the 8-bit weights. Judged by the exact model *with the same 8-bit weights*, the nine prompts up to 64,000 tokens have no failure in 2,996 tokens instead of 12. The
-wafer's arithmetic adds almost nothing to the distance that the weights' rounding makes. Details: [results](docs/results.md#quality).
+Most of the distance is the 8-bit weights. Judged by the exact model *with the same 8-bit weights* the wafer has 7 failures; the two largest come from the 16-bit rounding the wafer
+was designed with (the reference with that rounding chooses as the wafer does). With a scale per channel alone (`walk-5d19299`, the release before) the gate had 20 failures in 5,721
+tokens. Details: [results](docs/results.md#quality).
 
 ## How it works, in short
 
-Four regions of 352 x 410 cells hold 7, 7, 7 and 6 layers and pass the hidden vector on in a ring around the middle of the wafer. Every cell holds up to 32 KB of weights: its
-slice of all 66 experts of its layers as 8-bit codes, and of the attention matrices in f16. An expert is an index into the cell's memory, so no route depends on which six experts a
+Four regions of 352 x 410 cells hold 7, 7, 7 and 6 layers and pass the hidden vector on in a ring around the middle of the wafer. Every cell holds up to 38 KB of weights: its
+slice of all 66 experts of its layers as 8-bit codes with a power-of-two factor per channel and cell, and of the attention matrices in f16. An expert is an index into the cell's memory, so no route depends on which six experts a
 token uses. The attention projections are folded into the cells' matrices, so the cache keeps only the latent and the rotary key of every position, in one pool of 1,508 pages per
 region at the outer edges of the wafer. While a token travels through the four regions, the
 driver feeds up to three guesses behind it: the continuation of the last place in the conversation where the same words occurred. Wrong guesses are taken back, so the output
@@ -48,14 +49,13 @@ bin/csl-llm deepseek_v2_lite stop
 ```
 
 The server speaks OpenAI's chat completions (streaming included). A conversation stays on the wafer between turns. To check the measurements yourself (the tokens of
-`walk-5d19299`, the service acceptance, the gate): [running on ALCF, section 5](docs/running-on-alcf.md#5-measure-it-yourself).
+`wafer-hw-006`, the service acceptance, the gate): [running on ALCF, section 5](docs/running-on-alcf.md#5-measure-it-yourself).
 
 ## Known limits
 
-* The 20 failures of the gate above: the price of 8-bit weights with one scale per channel. A scale per cell would halve the distance to the exact model for about 10 % more weight
-  memory (experiment E1, [design](docs/design.md#3-numerics)); it is not built.
+* The 9 failures of the gate above, at most 1.02 logits below the exact model's choice: the price of 8-bit expert weights and 16-bit arithmetic ([design](docs/design.md#3-numerics)).
 * The model card gives a context of 32,000 tokens. The wafer reads up to 163,840, but the model's answers get weaker: the long test prompts hide three codes, and the model names
-  them only in the 32,000-token answer. At 8,000 tokens, where every step of the answer is the exact model's first choice or a near-tie, it does not name them either.
+  them only in the 32,000-token answer. At 16,000 tokens, where every step of the answer is the exact model's first choice or a near-tie, it does not name them either.
 * Greedy decoding only; one conversation at a time.
 * No function calls: the model has no format for them, and the service refuses `tools`. Text only.
 

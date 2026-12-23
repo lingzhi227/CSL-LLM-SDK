@@ -21,7 +21,7 @@ from models.deepseek_v2_lite.config import DSV2LITE as C                    # no
 from models.deepseek_v2_lite.gen import pack                                # noqa: E402
 from models.deepseek_v2_lite.ref import rope                                # noqa: E402
 
-VERSION = 2                                                                 # raise it when gen/pack.py changes what it writes
+VERSION = 3                                                                 # raise it when gen/pack.py changes what it writes
 
 
 def key(wafer) -> dict:

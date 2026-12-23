@@ -78,3 +78,23 @@ start). Each point is a fact with the rule that follows from it. Where nothing e
     step 33, 62, 119 and 295). Only the walk found it: a clean clone, built, packed, compiled and run as the guide says, compared token by token. The same tree with the run's own
     biases gave that run's tokens exactly, on another CS-3. The record is now the walk (`evidence/walk-5d19299`), judged again. Rule: after any change of a data file the program
     reads, the record is made again.
+
+## Measuring and judging
+
+19. **The PEs' clocks are not aligned: compare stamps of two PEs only after adding 2.38 cycles per hop of x + y** (pool stamps on the CS-3, 22 December). Read raw, the stamps
+    said that the band's left groups get their sums 835 cycles after the right ones and that a packet reaches every page right of its tap at the same cycle, whatever the distance,
+    and that all four page rows get it at once. All three are the clocks: a PE's counter starts with a wave from the low corner (x = 0, y = 0) that travels as fast as the data,
+    2.38 cycles per hop, so data moving right or down seems to take no time and data moving left seems to take twice its time. Corrected, the band's inputs form the V that the row
+    multicast from the centre column makes (0 at the centre, 407 at the edges) and the packets travel 2.38 cycles per column. Differences within one PE need no correction.
+20. **A test with nothing to do must stop before it asks for a CS-3** (23 December). The first run of the int8cb program was given an earlier run's `tokens.json` as `--prompts`,
+    which the runner of the development tree did not read (it took only a directory of transcripts). It found no prompt, waited for its CS-3, loaded the model (2,299 s), printed
+    `{}` and ended without a complaint. `tests/run_wafer.py` now exits with "no prompts" before the device is opened, and the inputs of a waiting run are checked on the login node
+    first (the prompts against the record's, the packed weights against the plan).
+21. **A whole production region runs on a large simulator** (our own, not part of this repository; 23 December): region 1 (layers 7 to 13, 145,083 PEs of program, 220,000
+    simulated) with the checkpoint's weights and a real text in 38 minutes, bit-exact against the emulator, and the cost of a format change measured on the same simulator for both
+    builds (int8cb: +85 cycles per MLP block). The 32 x 8 region of the SDK's simulator had shown +1: in a small region the selected experts' slices hide the extra work.
+22. **Judge the wafer on its own weights too, and settle its outliers with the planned rounding, not with guesses** (`evidence/gate.json`, 23 December). Against the exact model
+    int8cb more than halved the failures (9 of 6,188 against 20 of 5,721), but against the exact formulas on its own weights the wafer had 7 failures where the int8c wafer had
+    none: an f32 chain on a GPU models neither the wafer's f16 cache nor its f16 activations and attention matrices. The two largest cases (0.78 and 0.58 logits) were settled by
+    one pass of the CPU reference up to those steps only (`experiments/E1-numerics/at_step.py`, numerics="engine": the wafer's token first, and 0.36 below), instead of a full
+    check of the packed weights or a CS-3 region test. An expectation of "0 differences" between an f32 chain and the wafer is wrong: both 8-bit builds differ at about 0.7 % of the steps.

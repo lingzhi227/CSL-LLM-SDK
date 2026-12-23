@@ -61,7 +61,7 @@ if "a" in a.what:
             worst["attention_to_golden"] = max(worst.get("attention_to_golden", 0), e["to_golden"])
             print(json.dumps(e), flush=True)
 if "m" in a.what:
-    w = Weights(root, layers=range(a.layers), quant="int8c")
+    w = Weights(root, layers=range(a.layers), quant="int8cb")
     m = Model(w, "golden")
     with torch.inference_mode():
         moe8 = []
@@ -76,14 +76,14 @@ if "m" in a.what:
             new, rec = ref.moe_block(plan, L, pad(between[l][t]))
             d = (rec["total"] * L.cb).reshape(-1)[:2048]
             g8, g = moe8[l][0][t].numpy(), moe32[l][t].numpy()
-            e = dict(kind="m", layer=l, position=t, to_golden_int8c=round(rel(d, g8), 6), int8c_to_golden=round(rel(g8, g), 6), to_golden=round(rel(d, g), 6),
+            e = dict(kind="m", layer=l, position=t, to_golden_int8cb=round(rel(d, g8), 6), int8cb_to_golden=round(rel(g8, g), 6), to_golden=round(rel(d, g), 6),
                      largest_packet=float(np.abs(rec["packet"]).max()), largest_act=moe8[l][1].stats["act_absmax"][0])
             if l:
                 e["ids_equal"] = [int(v) for v in rec["ids"]] == moe8[l][1].experts[0][t].tolist()
                 z = moe8[l][1].router[0][t]
                 e["p_error"] = float(np.abs(rec["p"] / torch.softmax(z, -1)[torch.tensor(rec["ids"])].numpy() - 1).max())
                 worst["ids_differ"] = worst.get("ids_differ", 0) + (not e["ids_equal"])
-            worst["mlp_to_golden_int8c"] = max(worst.get("mlp_to_golden_int8c", 0), e["to_golden_int8c"])
-            worst["int8c_to_golden"] = max(worst.get("int8c_to_golden", 0), e["int8c_to_golden"])
+            worst["mlp_to_golden_int8cb"] = max(worst.get("mlp_to_golden_int8cb", 0), e["to_golden_int8cb"])
+            worst["int8cb_to_golden"] = max(worst.get("int8cb_to_golden", 0), e["int8cb_to_golden"])
             print(json.dumps(e), flush=True)
 print(json.dumps(dict(layers=a.layers, worst=worst)))

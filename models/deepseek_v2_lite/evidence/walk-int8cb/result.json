@@ -1,0 +1,100 @@
+{
+ "run": "walk-int8cb",
+ "date": "2026-12-23",
+ "what": "this release walked as docs/running-on-alcf.md says: the commit of the release before its walk records were added (cbd8f5d) cloned on the ALCF user node from a git bundle, tools/build.sh (key and content as recorded), the weights packed with host/packed.py (cer-usn-02), the program compiled from the commit's tree, then section 5's ten prompts on a CS-3 and their tokens compared with wafer-hw-006",
+ "differs_from_the_guide": "the clone came from a bundle (the commit was not on GitHub yet); the compile and the CS-3 run went through framework/tools/alcf_job.py (submit --compile-only --no-reuse, then rerun with the guide's command), which keeps the account's limit of CS-3 jobs, instead of compile.py and a direct start",
+ "system": "cer-anl-wse001-cs-sy01 (wafer-hw-006: cer-anl-wse002-cs-sy02)",
+ "build": "as recorded: key 11e5fee27a141c113cc50d1802cf0ce0, content 42d42b22dc2b620ee928e9042d23d6ba89b8911deb2e1d36ce7a97c934ad11f9; 523,695 hand-off routes, 0 differ",
+ "pack": {
+  "node": "cer-usn-02 (64 cores, shared)",
+  "seconds": [
+   93,
+   100,
+   104,
+   91
+  ],
+  "peak_mb": [
+   18343,
+   19499,
+   19572,
+   17736
+  ],
+  "bytes": "21 GB in four regions"
+ },
+ "compile": {
+  "minutes": 14,
+  "key": "11e5fee27a141c113cc50d1802cf0ce0",
+  "artifact": "cs_f08e5d71.. (wafer-hw-006: cs_0b72f34f..)",
+  "programs_equal_wafer_hw_006": "6,091 of 6,091 PE programs equal in what is loaded (framework/tools/compare_artifacts.py)"
+ },
+ "loading": {
+  "cluster_queue_s": 1958,
+  "program_load_s": 465,
+  "weights_s": 294
+ },
+ "tokens_equal_wafer_hw_006": true,
+ "tokens_note": "all ten prompts, plain and with guesses, the same ids as evidence/wafer-hw-006/tokens.json (the guide's comparison: 'all tokens equal'); guesses equal plain in every prompt; overflows 0",
+ "prompts": {
+  "a_chat_lisbon": {
+   "plain_tok_s": 1765.6,
+   "guesses_tok_s": 1892.4,
+   "cycles_per_token": 424985.0
+  },
+  "a_chinese_history": {
+   "plain_tok_s": 1788.9,
+   "guesses_tok_s": 1858.7,
+   "cycles_per_token": 418547.5
+  },
+  "a_code_lru": {
+   "plain_tok_s": 1757.1,
+   "guesses_tok_s": 2248.7,
+   "cycles_per_token": 425747.0
+  },
+  "a_json_tool": {
+   "plain_tok_s": 1786.6,
+   "guesses_tok_s": 2443.1,
+   "cycles_per_token": 418756.0
+  },
+  "a_math_trains": {
+   "plain_tok_s": 1770.7,
+   "guesses_tok_s": 2444.3,
+   "cycles_per_token": 423272.5
+  },
+  "b_08000": {
+   "plain_tok_s": 1539.5,
+   "guesses_tok_s": 1979.8,
+   "cycles_per_token": 486445.0
+  },
+  "b_16000": {
+   "plain_tok_s": 1410.8,
+   "guesses_tok_s": 1857.9,
+   "cycles_per_token": 530961.0
+  },
+  "b_32000": {
+   "plain_tok_s": 1223.7,
+   "guesses_tok_s": 1646.4,
+   "cycles_per_token": 612120.0
+  },
+  "b_64000": {
+   "plain_tok_s": 987.3,
+   "guesses_tok_s": 1206.9,
+   "cycles_per_token": 758246.0
+  },
+  "c_130000": {
+   "plain_tok_s": 725.6,
+   "guesses_tok_s": 804.7,
+   "cycles_per_token": 1032222.0
+  }
+ },
+ "service": {
+  "run": "tests/accept_on_cs3.py as docs/running-on-alcf.md section 5 says (the same clone, packed weights and program; user_32000.txt made by tests/user_text.py, the same bytes as for service-hw-002)",
+  "checks": 26,
+  "wrong": 0,
+  "loading": {
+   "cluster_queue_s": 761,
+   "runtime_up_after_s": 1239.2,
+   "ready_after_s": 1553.2
+  },
+  "record_against_service_hw_002": "20 of 22 requests the same (prompt, cached part, generated ids). The other two: request 13 is the check where the client leaves during the stream: the reply is the same as far as both went (93 and 84 tokens; the turn ends 0.03 s after the connection closed, so the length follows the timing); request 14 carries that cut reply, so its prompt differs from token 54 on and so does its answer of 11 tokens"
+ }
+}

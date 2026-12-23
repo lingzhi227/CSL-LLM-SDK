@@ -125,8 +125,8 @@ def moe_block(plan, L, h):
     # ---- A phase ----
     acc = np.empty((H, W, KA, 2, C), F32)
     for e, s in enumerate(sl):
-        for n, m in enumerate((L.gate, L.up)):
-            t = m[s].astype(F32).reshape(W, C, H, X) * F32(256.0)
+        for n, which in enumerate(("gate", "up")):
+            t = getattr(L, which)[s].astype(F32).reshape(W, C, H, X) * F32(256.0) * L.factor(which, s).reshape(W, C, H, 1)     # f16 code 2^8 2^-k, exact
             a = np.zeros((H, W, C), F32)
             for c in range(X):
                 a = a + t[:, :, :, c].transpose(2, 0, 1) * x32[:, c][:, None, None]
@@ -137,7 +137,7 @@ def moe_block(plan, L, h):
     pkt = act.reshape(W, KA, C // 2, 2).transpose(0, 3, 2, 1)        # [W, n, p, e]
     # ---- B phase ----
     acc = np.zeros((W, H, X), F32)
-    d = L.down[sl].astype(F32).reshape(KA, W, C // 2, 2, H, X) * F32(256.0)
+    d = L.down[sl].astype(F32).reshape(KA, W, C // 2, 2, H, X) * F32(256.0) * np.stack([L.factor("down", s) for s in sl]).reshape(KA, W, C // 2, 2, H, 1)
     for n in range(2):
         for q in range(C // 2):
             for e in range(KA):

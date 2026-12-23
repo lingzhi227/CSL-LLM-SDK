@@ -1,64 +1,44 @@
 {
- "run": "walk-5d19299 and service-hw-001",
- "date": "2026-12-22",
- "what": "the wafer's greedy tokens judged with the exact model (f32, the checkpoint's weights; ref/reader.py on an Apple M4 GPU). tie: golden's runner-up, at most 0.5 logits below; 'below' = how far the wafer's token is below golden's first choice. service 6 is the same conversation as a_chinese_history (its 180 tokens and 2 fails are counted in both groups); the answers equal to wafer-hw-005 keep that run's verdicts, the four that differ (a_code_lru, b_16000, b_64000, c_130000) were judged on 22 December the same way (a_math_trains judged again as a control: same verdict)",
+ "run": "wafer-hw-006 and service-hw-002",
+ "date": "2026-12-23",
+ "what": "the wafer's greedy tokens (int8cb weights) judged with the exact model (f32, the checkpoint's weights; ref/reader.py on one A100 of ALCF Sophia, experiments/E1-numerics/topk.py at commit 68992c6, teacher-forced on the wafer's own text). tie: golden's runner-up, at most 0.5 logits below; 'below' = how far the wafer's token is below golden's first choice. service 6 is the same conversation as a_chinese_history (its 177 tokens counted in both groups). int8cb_weights: the same tokens judged by the exact formulas with the wafer's int8cb weights (separates the wafer's arithmetic from the weights' rounding). differ: [text, step, wafer's token, that chain's first choice, how far above the wafer's token] wherever the int8cb chain's first choice is not the wafer's token",
+ "made_by": "experiments/E1-numerics/topk.py (one chain per format and token file, A100), then gate_file.py OUT hw006-none.pt hw006-int8cb.pt svc002-none.pt svc002-int8cb.pt",
+ "record_before": "results/gate-walk-5d19299.json (int8c weights): 5,721 tokens, 5,588 equal, 113 ties, 20 fails (prompts 13 of 3,148, service 7 of 2,573); the walk's wafer against its own int8c weights: 41 of 5,721 steps differ, at most 0.423 logits",
  "original_weights": {
   "prompts": {
    "a_chat_lisbon": {
-    "tokens": 619,
-    "equal": 601,
-    "ties": 17,
+    "tokens": 533,
+    "equal": 526,
+    "ties": 6,
     "fails": 1,
     "failed_steps": [
      {
-      "step": 100,
-      "wafer": 11,
-      "golden": 4167,
-      "below": 1.146,
-      "runner_up": true
+      "step": 396,
+      "wafer": 185,
+      "golden": 417,
+      "below": 0.2452,
+      "runner_up": false
      }
     ]
    },
    "a_chinese_history": {
-    "tokens": 180,
-    "equal": 175,
-    "ties": 3,
-    "fails": 2,
-    "failed_steps": [
-     {
-      "step": 34,
-      "wafer": 37678,
-      "golden": 49063,
-      "below": 0.7225,
-      "runner_up": true
-     },
-     {
-      "step": 93,
-      "wafer": 570,
-      "golden": 45326,
-      "below": 0.7462,
-      "runner_up": true
-     }
-    ]
+    "tokens": 177,
+    "equal": 176,
+    "ties": 1,
+    "fails": 0,
+    "failed_steps": []
    },
    "a_code_lru": {
     "tokens": 700,
-    "equal": 695,
-    "ties": 3,
-    "fails": 2,
+    "equal": 691,
+    "ties": 8,
+    "fails": 1,
     "failed_steps": [
      {
-      "step": 113,
-      "wafer": 12998,
-      "golden": 11095,
-      "below": 0.7513,
-      "runner_up": true
-     },
-     {
-      "step": 407,
-      "wafer": 291,
-      "golden": 1791,
-      "below": 0.6132,
+      "step": 116,
+      "wafer": 1791,
+      "golden": 16446,
+      "below": 0.5834,
       "runner_up": true
      }
     ]
@@ -71,114 +51,78 @@
     "failed_steps": []
    },
    "a_math_trains": {
-    "tokens": 174,
-    "equal": 171,
-    "ties": 2,
-    "fails": 1,
-    "failed_steps": [
-     {
-      "step": 15,
-      "wafer": 418,
-      "golden": 543,
-      "below": 0.2477,
-      "runner_up": false
-     }
-    ]
-   },
-   "b_08000": {
-    "tokens": 190,
-    "equal": 178,
-    "ties": 12,
+    "tokens": 301,
+    "equal": 301,
+    "ties": 0,
     "fails": 0,
     "failed_steps": []
    },
+   "b_08000": {
+    "tokens": 395,
+    "equal": 387,
+    "ties": 7,
+    "fails": 1,
+    "failed_steps": [
+     {
+      "step": 217,
+      "wafer": 11450,
+      "golden": 254,
+      "below": 0.6159,
+      "runner_up": true
+     }
+    ]
+   },
    "b_16000": {
-    "tokens": 269,
-    "equal": 263,
+    "tokens": 320,
+    "equal": 315,
+    "ties": 5,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "b_32000": {
+    "tokens": 300,
+    "equal": 296,
+    "ties": 4,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "b_64000": {
+    "tokens": 344,
+    "equal": 338,
     "ties": 5,
     "fails": 1,
     "failed_steps": [
      {
-      "step": 193,
-      "wafer": 254,
-      "golden": 6177,
-      "below": 0.2978,
-      "runner_up": false
-     }
-    ]
-   },
-   "b_32000": {
-    "tokens": 342,
-    "equal": 334,
-    "ties": 5,
-    "fails": 3,
-    "failed_steps": [
-     {
-      "step": 144,
-      "wafer": 8370,
-      "golden": 7772,
-      "below": 0.7648,
-      "runner_up": true
-     },
-     {
-      "step": 167,
-      "wafer": 372,
-      "golden": 279,
-      "below": 0.2525,
-      "runner_up": false
-     },
-     {
-      "step": 322,
-      "wafer": 6184,
-      "golden": 12424,
-      "below": 0.5996,
-      "runner_up": false
-     }
-    ]
-   },
-   "b_64000": {
-    "tokens": 356,
-    "equal": 334,
-    "ties": 20,
-    "fails": 2,
-    "failed_steps": [
-     {
-      "step": 284,
-      "wafer": 3850,
-      "golden": 6161,
-      "below": 0.9281,
-      "runner_up": true
-     },
-     {
-      "step": 298,
-      "wafer": 47367,
-      "golden": 774,
-      "below": 0.9779,
+      "step": 188,
+      "wafer": 327,
+      "golden": 754,
+      "below": 0.14,
       "runner_up": false
      }
     ]
    },
    "c_130000": {
-    "tokens": 152,
-    "equal": 145,
-    "ties": 6,
-    "fails": 1,
+    "tokens": 136,
+    "equal": 131,
+    "ties": 3,
+    "fails": 2,
     "failed_steps": [
      {
-      "step": 12,
-      "wafer": 2030,
-      "golden": 2742,
-      "below": 0.2547,
+      "step": 2,
+      "wafer": 12997,
+      "golden": 786,
+      "below": 0.0194,
+      "runner_up": false
+     },
+     {
+      "step": 100,
+      "wafer": 2752,
+      "golden": 12439,
+      "below": 0.0334,
       "runner_up": false
      }
     ]
    }
-  },
-  "prompts_total": {
-   "tokens": 3148,
-   "equal": 3061,
-   "ties": 74,
-   "fails": 13
   },
   "service": {
    "service 1": {
@@ -189,30 +133,22 @@
     "failed_steps": []
    },
    "service 2": {
-    "tokens": 408,
-    "equal": 405,
-    "ties": 3,
+    "tokens": 442,
+    "equal": 442,
+    "ties": 0,
     "fails": 0,
     "failed_steps": []
    },
    "service 3": {
-    "tokens": 345,
-    "equal": 339,
-    "ties": 5,
-    "fails": 1,
-    "failed_steps": [
-     {
-      "step": 303,
-      "wafer": 31629,
-      "golden": 1477,
-      "below": 0.2425,
-      "runner_up": false
-     }
-    ]
+    "tokens": 307,
+    "equal": 307,
+    "ties": 0,
+    "fails": 0,
+    "failed_steps": []
    },
    "service 4": {
-    "tokens": 111,
-    "equal": 110,
+    "tokens": 94,
+    "equal": 93,
     "ties": 1,
     "fails": 0,
     "failed_steps": []
@@ -225,117 +161,95 @@
     "failed_steps": []
    },
    "service 6": {
-    "tokens": 180,
-    "equal": 175,
-    "ties": 3,
-    "fails": 2,
-    "failed_steps": [
-     {
-      "step": 34,
-      "wafer": 37678,
-      "golden": 49063,
-      "below": 0.7225,
-      "runner_up": true
-     },
-     {
-      "step": 93,
-      "wafer": 570,
-      "golden": 45326,
-      "below": 0.7462,
-      "runner_up": true
-     }
-    ]
-   },
-   "service 7": {
-    "tokens": 9,
-    "equal": 9,
-    "ties": 0,
+    "tokens": 177,
+    "equal": 176,
+    "ties": 1,
     "fails": 0,
     "failed_steps": []
    },
-   "service 8": {
-    "tokens": 665,
-    "equal": 656,
-    "ties": 7,
-    "fails": 2,
+   "service 7": {
+    "tokens": 9,
+    "equal": 8,
+    "ties": 0,
+    "fails": 1,
     "failed_steps": [
      {
-      "step": 255,
-      "wafer": 23,
-      "golden": 28675,
-      "below": 1.5227,
-      "runner_up": false
-     },
-     {
-      "step": 475,
-      "wafer": 3041,
-      "golden": 4493,
-      "below": 0.9188,
+      "step": 6,
+      "wafer": 33269,
+      "golden": 2493,
+      "below": 0.8995,
       "runner_up": true
      }
     ]
    },
+   "service 8": {
+    "tokens": 807,
+    "equal": 798,
+    "ties": 9,
+    "fails": 0,
+    "failed_steps": []
+   },
    "service 9": {
-    "tokens": 38,
-    "equal": 37,
+    "tokens": 40,
+    "equal": 39,
     "ties": 1,
     "fails": 0,
     "failed_steps": []
    },
    "service 10": {
-    "tokens": 237,
-    "equal": 227,
-    "ties": 9,
+    "tokens": 294,
+    "equal": 290,
+    "ties": 3,
     "fails": 1,
     "failed_steps": [
      {
-      "step": 84,
-      "wafer": 276,
-      "golden": 2065,
-      "below": 0.5999,
+      "step": 120,
+      "wafer": 12,
+      "golden": 63,
+      "below": 1.0193,
       "runner_up": true
      }
     ]
    },
    "service 11": {
-    "tokens": 6,
-    "equal": 6,
+    "tokens": 11,
+    "equal": 11,
     "ties": 0,
     "fails": 0,
     "failed_steps": []
    },
    "service 12": {
-    "tokens": 98,
-    "equal": 94,
-    "ties": 3,
-    "fails": 1,
-    "failed_steps": [
-     {
-      "step": 36,
-      "wafer": 254,
-      "golden": 14558,
-      "below": 0.5,
-      "runner_up": true
-     }
-    ]
-   },
-   "service 13": {
-    "tokens": 58,
-    "equal": 58,
+    "tokens": 64,
+    "equal": 64,
     "ties": 0,
     "fails": 0,
     "failed_steps": []
    },
-   "service 14": {
-    "tokens": 8,
-    "equal": 7,
+   "service 13": {
+    "tokens": 84,
+    "equal": 83,
     "ties": 1,
     "fails": 0,
     "failed_steps": []
    },
+   "service 14": {
+    "tokens": 11,
+    "equal": 10,
+    "ties": 0,
+    "fails": 1,
+    "failed_steps": [
+     {
+      "step": 2,
+      "wafer": 372,
+      "golden": 581,
+      "below": 0.8293,
+      "runner_up": true
+     }
+    ]
+   },
    "service 15": {
-    "tokens": 106,
-    "equal": 102,
+    "tokens": 172,
+    "equal": 168,
     "ties": 4,
     "fails": 0,
     "failed_steps": []
@@ -384,155 +298,649 @@
    },
    "service 22": {
     "tokens": 60,
-    "equal": 58,
-    "ties": 2,
+    "equal": 59,
+    "ties": 1,
     "fails": 0,
     "failed_steps": []
    }
   },
+  "prompts_total": {
+   "tokens": 3372,
+   "equal": 3326,
+   "ties": 40,
+   "fails": 6
+  },
   "service_total": {
-   "tokens": 2573,
-   "equal": 2527,
-   "ties": 39,
-   "fails": 7
+   "tokens": 2816,
+   "equal": 2792,
+   "ties": 21,
+   "fails": 3
   },
   "total": {
-   "tokens": 5721,
-   "equal": 5588,
-   "ties": 113,
-   "fails": 20
+   "tokens": 6188,
+   "equal": 6118,
+   "ties": 61,
+   "fails": 9
   }
  },
- "int8c_weights": {
-  "what": "the same answers against the exact model with the wafer's 8-bit weights",
+ "int8cb_weights": {
   "prompts": {
    "a_chat_lisbon": {
-    "tokens": 619,
-    "equal": 615,
-    "ties": 4,
+    "tokens": 533,
+    "equal": 530,
+    "ties": 3,
     "fails": 0,
     "failed_steps": []
    },
    "a_chinese_history": {
-    "tokens": 180,
-    "equal": 180,
-    "ties": 0,
+    "tokens": 177,
+    "equal": 176,
+    "ties": 1,
     "fails": 0,
     "failed_steps": []
    },
    "a_code_lru": {
     "tokens": 700,
-    "equal": 695,
-    "ties": 5,
+    "equal": 698,
+    "ties": 2,
     "fails": 0,
     "failed_steps": []
    },
    "a_json_tool": {
     "tokens": 166,
-    "equal": 165,
-    "ties": 1,
-    "fails": 0,
-    "failed_steps": []
-   },
-   "a_math_trains": {
-    "tokens": 174,
-    "equal": 174,
+    "equal": 166,
     "ties": 0,
     "fails": 0,
     "failed_steps": []
    },
-   "b_08000": {
-    "tokens": 190,
-    "equal": 189,
+   "a_math_trains": {
+    "tokens": 301,
+    "equal": 300,
     "ties": 1,
     "fails": 0,
     "failed_steps": []
    },
+   "b_08000": {
+    "tokens": 395,
+    "equal": 388,
+    "ties": 6,
+    "fails": 1,
+    "failed_steps": [
+     {
+      "step": 332,
+      "wafer": 3920,
+      "golden": 29389,
+      "below": 0.0218,
+      "runner_up": false
+     }
+    ]
+   },
    "b_16000": {
-    "tokens": 269,
-    "equal": 267,
-    "ties": 2,
-    "fails": 0,
-    "failed_steps": []
+    "tokens": 320,
+    "equal": 318,
+    "ties": 1,
+    "fails": 1,
+    "failed_steps": [
+     {
+      "step": 119,
+      "wafer": 10957,
+      "golden": 1217,
+      "below": 0.1831,
+      "runner_up": false
+     }
+    ]
    },
    "b_32000": {
-    "tokens": 342,
-    "equal": 340,
-    "ties": 2,
+    "tokens": 300,
+    "equal": 297,
+    "ties": 3,
     "fails": 0,
     "failed_steps": []
    },
    "b_64000": {
-    "tokens": 356,
-    "equal": 349,
-    "ties": 7,
+    "tokens": 344,
+    "equal": 339,
+    "ties": 4,
+    "fails": 1,
+    "failed_steps": [
+     {
+      "step": 188,
+      "wafer": 327,
+      "golden": 366,
+      "below": 0.1415,
+      "runner_up": false
+     }
+    ]
+   },
+   "c_130000": {
+    "tokens": 136,
+    "equal": 135,
+    "ties": 1,
     "fails": 0,
     "failed_steps": []
    }
   },
-  "total": {
-   "tokens": 2996,
-   "equal": 2974,
+  "service": {
+   "service 1": {
+    "tokens": 42,
+    "equal": 41,
+    "ties": 1,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 2": {
+    "tokens": 442,
+    "equal": 442,
+    "ties": 0,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 3": {
+    "tokens": 307,
+    "equal": 306,
+    "ties": 1,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 4": {
+    "tokens": 94,
+    "equal": 93,
+    "ties": 1,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 5": {
+    "tokens": 55,
+    "equal": 55,
+    "ties": 0,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 6": {
+    "tokens": 177,
+    "equal": 176,
+    "ties": 1,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 7": {
+    "tokens": 9,
+    "equal": 8,
+    "ties": 0,
+    "fails": 1,
+    "failed_steps": [
+     {
+      "step": 6,
+      "wafer": 33269,
+      "golden": 2493,
+      "below": 0.7837,
+      "runner_up": true
+     }
+    ]
+   },
+   "service 8": {
+    "tokens": 807,
+    "equal": 804,
+    "ties": 2,
+    "fails": 1,
+    "failed_steps": [
+     {
+      "step": 298,
+      "wafer": 93198,
+      "golden": 68503,
+      "below": 0.5842,
+      "runner_up": true
+     }
+    ]
+   },
+   "service 9": {
+    "tokens": 40,
+    "equal": 39,
+    "ties": 1,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 10": {
+    "tokens": 294,
+    "equal": 294,
+    "ties": 0,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 11": {
+    "tokens": 11,
+    "equal": 11,
+    "ties": 0,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 12": {
+    "tokens": 64,
+    "equal": 63,
+    "ties": 0,
+    "fails": 1,
+    "failed_steps": [
+     {
+      "step": 11,
+      "wafer": 1143,
+      "golden": 5592,
+      "below": 0.5268,
+      "runner_up": true
+     }
+    ]
+   },
+   "service 13": {
+    "tokens": 84,
+    "equal": 83,
+    "ties": 0,
+    "fails": 1,
+    "failed_steps": [
+     {
+      "step": 1,
+      "wafer": 16,
+      "golden": 505,
+      "below": 0.271,
+      "runner_up": false
+     }
+    ]
+   },
+   "service 14": {
+    "tokens": 11,
+    "equal": 11,
+    "ties": 0,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 15": {
+    "tokens": 172,
+    "equal": 170,
+    "ties": 2,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 16": {
+    "tokens": 9,
+    "equal": 9,
+    "ties": 0,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 17": {
+    "tokens": 7,
+    "equal": 7,
+    "ties": 0,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 18": {
+    "tokens": 77,
+    "equal": 77,
+    "ties": 0,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 19": {
+    "tokens": 21,
+    "equal": 21,
+    "ties": 0,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 20": {
+    "tokens": 21,
+    "equal": 21,
+    "ties": 0,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 21": {
+    "tokens": 12,
+    "equal": 12,
+    "ties": 0,
+    "fails": 0,
+    "failed_steps": []
+   },
+   "service 22": {
+    "tokens": 60,
+    "equal": 59,
+    "ties": 1,
+    "fails": 0,
+    "failed_steps": []
+   }
+  },
+  "prompts_total": {
+   "tokens": 3372,
+   "equal": 3347,
    "ties": 22,
-   "fails": 0
+   "fails": 3
   },
-  "same_prompts_original_weights": {
-   "tokens": 2996,
-   "equal": 2916,
-   "ties": 68,
-   "fails": 12
+  "service_total": {
+   "tokens": 2816,
+   "equal": 2802,
+   "ties": 10,
+   "fails": 4
   },
-  "fails_with_both": [],
-  "fails_only_with_int8c": [],
-  "fails_only_with_original": [
-   [
-    "a_chat_lisbon",
-    100
-   ],
-   [
-    "a_chinese_history",
-    34
-   ],
-   [
-    "a_chinese_history",
-    93
-   ],
-   [
-    "a_code_lru",
-    113
-   ],
-   [
-    "a_code_lru",
-    407
-   ],
-   [
-    "a_math_trains",
-    15
-   ],
-   [
-    "b_16000",
-    193
-   ],
-   [
-    "b_32000",
-    144
-   ],
-   [
-    "b_32000",
-    167
-   ],
-   [
-    "b_32000",
-    322
-   ],
-   [
-    "b_64000",
-    284
-   ],
-   [
-    "b_64000",
-    298
-   ]
+  "total": {
+   "tokens": 6188,
+   "equal": 6149,
+   "ties": 32,
+   "fails": 7
+  }
+ },
+ "differ": [
+  [
+   "a_chat_lisbon",
+   190,
+   56917,
+   66107,
+   0.0286
+  ],
+  [
+   "a_chat_lisbon",
+   191,
+   97775,
+   87651,
+   0.0641
+  ],
+  [
+   "a_chat_lisbon",
+   457,
+   2653,
+   5189,
+   0.1771
+  ],
+  [
+   "a_chinese_history",
+   21,
+   28815,
+   6409,
+   0.0066
+  ],
+  [
+   "a_code_lru",
+   627,
+   366,
+   19742,
+   0.0004
+  ],
+  [
+   "a_code_lru",
+   657,
+   276,
+   372,
+   0.088
+  ],
+  [
+   "a_math_trains",
+   170,
+   185,
+   83,
+   0.0208
+  ],
+  [
+   "b_08000",
+   67,
+   334,
+   276,
+   0.0023
+  ],
+  [
+   "b_08000",
+   258,
+   24361,
+   42072,
+   0.0699
+  ],
+  [
+   "b_08000",
+   327,
+   7793,
+   19242,
+   0.0189
+  ],
+  [
+   "b_08000",
+   332,
+   3920,
+   29389,
+   0.0218
+  ],
+  [
+   "b_08000",
+   333,
+   6824,
+   2189,
+   0.095
+  ],
+  [
+   "b_08000",
+   346,
+   1273,
+   429,
+   0.2688
+  ],
+  [
+   "b_08000",
+   389,
+   11450,
+   3850,
+   0.0675
+  ],
+  [
+   "b_16000",
+   79,
+   2383,
+   13,
+   0.0327
+  ],
+  [
+   "b_16000",
+   119,
+   10957,
+   1217,
+   0.1831
+  ],
+  [
+   "b_32000",
+   80,
+   3409,
+   254,
+   0.0118
+  ],
+  [
+   "b_32000",
+   81,
+   11971,
+   7119,
+   0.0417
+  ],
+  [
+   "b_32000",
+   111,
+   440,
+   2030,
+   0.3545
+  ],
+  [
+   "b_64000",
+   125,
+   2030,
+   254,
+   0.0702
+  ],
+  [
+   "b_64000",
+   177,
+   17191,
+   3064,
+   0.0307
+  ],
+  [
+   "b_64000",
+   188,
+   327,
+   366,
+   0.1415
+  ],
+  [
+   "b_64000",
+   306,
+   285,
+   457,
+   0.0548
+  ],
+  [
+   "b_64000",
+   307,
+   344,
+   5181,
+   0.04
+  ],
+  [
+   "c_130000",
+   119,
+   63,
+   46120,
+   0.0842
+  ],
+  [
+   "service 1",
+   37,
+   4750,
+   1345,
+   0.0362
+  ],
+  [
+   "service 3",
+   181,
+   1273,
+   58313,
+   0.4088
+  ],
+  [
+   "service 4",
+   46,
+   317,
+   280,
+   0.2459
+  ],
+  [
+   "service 6",
+   21,
+   28815,
+   6409,
+   0.0066
+  ],
+  [
+   "service 7",
+   6,
+   33269,
+   2493,
+   0.7837
+  ],
+  [
+   "service 8",
+   298,
+   93198,
+   68503,
+   0.5842
+  ],
+  [
+   "service 8",
+   746,
+   1382,
+   3352,
+   0.119
+  ],
+  [
+   "service 8",
+   757,
+   6489,
+   16169,
+   0.0002
+  ],
+  [
+   "service 9",
+   8,
+   339,
+   34,
+   0.0052
+  ],
+  [
+   "service 12",
+   11,
+   1143,
+   5592,
+   0.5268
+  ],
+  [
+   "service 13",
+   1,
+   16,
+   505,
+   0.271
+  ],
+  [
+   "service 15",
+   3,
+   9217,
+   22518,
+   0.0129
+  ],
+  [
+   "service 15",
+   21,
+   8602,
+   5941,
+   0.0157
+  ],
+  [
+   "service 22",
+   40,
+   279,
+   11,
+   0.1344
   ]
+ ],
+ "differ_summary": {
+  "steps": 6188,
+  "differ": 39,
+  "largest_gap": 0.7837
+ },
+ "own_weights_note": {
+  "what": "the wafer against its own weights' exact formulas: 7 fails of 6,188 here, 0 of 5,721 in the walk (int8c). The two largest (runner-up 0.78 and 0.58 below) checked on the CPU (ref/model.py, int8cb weights, the wafer's text up to that step): with numerics='engine' (the wafer's planned rounding: folded norm, f16 inputs, f16 attention matrices and cache, f16 silu product; matrix products still f32) the wafer's token is first at service 7 step 6 and 0.356 below at service 8 step 298. So the wafer's own planned arithmetic makes them, not the packing. numerics='golden' on the CPU gives the GPU's numbers (control)",
+  "steps": [
+   {
+    "text": "service 7",
+    "step": 6,
+    "context": 225,
+    "wafer": 33269,
+    "golden_int8cb": {
+     "first": 2493,
+     "wafer_below": 0.7837
+    },
+    "engine_int8cb": {
+     "first": 33269,
+     "wafer_below": 0.0,
+     "runner_up": 2493,
+     "runner_up_below": 0.1066
+    }
+   },
+   {
+    "text": "service 8",
+    "step": 298,
+    "context": 561,
+    "wafer": 93198,
+    "golden_int8cb": {
+     "first": 68503,
+     "wafer_below": 0.5843
+    },
+    "engine_int8cb": {
+     "first": 68503,
+     "wafer_below": 0.3563
+    }
+   }
+  ],
+  "script": "experiments/E1-numerics/at_step.py MODEL record.jsonl 7:6 8:298"
  }
 }

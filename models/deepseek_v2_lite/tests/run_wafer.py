@@ -3,10 +3,10 @@
 
     framework/tools/alcf_job.py adds --mode hw --artifact:
     run_wafer.py --dir hw/deepseek_v2_lite --packed PACKED --prompts DIR_OF_TRANSCRIPTS --new 500 --out tokens.json
-    run_wafer.py --dir hw/deepseek_v2_lite --packed PACKED --prompts models/deepseek_v2_lite/evidence/walk-5d19299/tokens.json --new 700 --out tokens.json
+    run_wafer.py --dir hw/deepseek_v2_lite --packed PACKED --prompts models/deepseek_v2_lite/evidence/wafer-hw-006/tokens.json --new 700 --out tokens.json
 
 PACKED: the weights in the wafer's layout (host/packed.py). --prompts: a directory of transcripts of experiments/E1-numerics (prompt ids and the exact model's greedy ids),
-or the tokens.json of an earlier run, whose prompts are read again. The wafer's tokens
+or the tokens.json of an earlier run, whose prompts are read again. No prompt stops the run before a CS-3 is asked for. The wafer's tokens
 are compared with the transcripts' for information only: the gate is against the exact model on the wafer's own tokens
 (tests/gate.py on a machine with torch). Cycles come from the driver's TSC stamps. Every prompt is decoded twice from the same state: plainly, and
 with the lookup column's guesses; the tokens must be the same.
@@ -50,6 +50,9 @@ def transcripts(where):
 
 
 prompts = [(n, tr) for n, tr in transcripts(a.prompts) if not a.only or n in a.only]
+if not prompts:
+    sys.exit(f"no prompts in {a.prompts}" + (f" named {a.only}" if a.only else ""))
+log(f"{len(prompts)} prompts: " + ", ".join(f"{n} ({len(tr['prompt'])} tokens)" for n, tr in prompts))
 wafer = plan_from_json(json.loads((Path(a.dir) / "plan.json").read_text()))
 weights = packed.Packed(a.packed, wafer)
 dev = Device(a.artifact, a.mode)

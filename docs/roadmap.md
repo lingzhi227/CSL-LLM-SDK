@@ -7,8 +7,6 @@ not fixed.
 * Qwen4-35B-A3B (in this release, its gate against the model in its own formats): a faster drafting layer, the slowest stage while a prompt is read (39,000 to 43,000 cycles a
   position, 19,000 to 17,000 tokens/s).
 * Inkling 2 Mini with the checkpoint's own draft model; the wafer has a field for it.
-* DeepSeek-V2-Lite with weights scaled per cell instead of per channel, which halves the weights' distance to the exact model (experiment E1) for about 10 % more
-  weight memory; Kimi Moonlight on the same program.
 
 **Serving**
 * sampling: temperature and the parameters around it, chosen on the wafer

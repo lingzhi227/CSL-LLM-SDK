@@ -59,15 +59,16 @@ measured (`models/deepseek_v2_lite/program.json`).
 $P/venv-sdk/bin/python models/deepseek_v2_lite/host/packed.py --dir hw/deepseek_v2_lite --model $P/DeepSeek-V2-Lite-Chat --out $P/deepseek-packed
 ```
 
-This is where the experts become 8-bit: every row of the gate and up matrices and every column of the down matrix gets one scale, the largest magnitude over its 2,048 inputs
-divided by 127, and every weight the integer nearest to weight / scale (`gen/pack.py`). The attention matrices are folded with each other in f32 and stored in f16; embedding, head
-and router are stored in f16. The result is 18 GB in four regions. One region took 49 s and up to 17 GB of memory (the mapped checkpoint included) on a 28-core server, so expect
-3 to 4 minutes; `--regions 0`, `--regions 1` and so on pack the regions in separate processes. The program refuses weights packed for another layout (`key.json`).
+This is where the experts become 8-bit (int8cb, `gen/pack.py`): every row of the gate and up matrices and every column of the down matrix gets one scale, the largest magnitude
+over its 2,048 inputs divided by 127; every block of 5 of those inputs (one cell's share) gets a power of two 2^-k on top, the smallest that keeps the block's codes within 127
+(k = 0 .. 15); every weight becomes the integer nearest to weight / (scale 2^-k). The attention matrices are folded with each other in f32 and stored in f16; embedding, head
+and router are stored in f16. The result is 21 GB in four regions. One region took 91 to 104 s and up to 19.6 GB of memory (the mapped checkpoint included) on the user node
+`cer-usn-02` (64 cores, shared), so expect 6 to 7 minutes; `--regions 0`, `--regions 1` and so on pack the regions in separate processes. The program refuses weights packed for another layout (`key.json`).
 
 **e. Compile** on the cluster (no CS-3):
 
 ```sh
-nohup $P/venv-sdk/bin/python framework/tools/compile.py models/deepseek_v2_lite > compile.log 2>&1 &      # about 21 minutes
+nohup $P/venv-sdk/bin/python framework/tools/compile.py models/deepseek_v2_lite > compile.log 2>&1 &      # about 14 minutes
 tail -1 compile.log                                                                                      # "ARTIFACT .../artifacts/deepseek_v2_lite/cs_<hash>.tar.gz"
 ```
 
@@ -137,33 +138,34 @@ R=$P/CSL-LLM-SDK; A=$(ls $R/artifacts/deepseek_v2_lite/cs_*.tar.gz); E=$R/models
 mkdir -p $P/runs/tokens && cd $P/runs/tokens
 ```
 
-**The recorded tokens** (`evidence/walk-5d19299`, made from this repository exactly as described here). The same ten prompts, read and decoded plainly and with guesses (about 15 minutes after the queue, the load included):
+**The recorded tokens** (`evidence/wafer-hw-006`, the program of `program.json`). The same ten prompts, read and decoded plainly and with guesses (about 15 minutes after the queue, the load included):
 
 ```sh
 $P/venv-sdk/bin/python $R/models/deepseek_v2_lite/tests/run_wafer.py --dir $R/hw/deepseek_v2_lite --packed $P/deepseek-packed \
-    --prompts $E/walk-5d19299/tokens.json --new 700 --out tokens.json --mode hw --artifact $A > run.log 2>&1
+    --prompts $E/wafer-hw-006/tokens.json --new 700 --out tokens.json --mode hw --artifact $A > run.log 2>&1
 python3 -c 'import json, sys; a, b = (json.load(open(f)) for f in sys.argv[1:]); print([k for k in b if (a[k]["plain"]["generated"], a[k]["guesses"]["generated"]) != (b[k]["plain"]["generated"], b[k]["guesses"]["generated"])] or "all tokens equal")' \
-    tokens.json $E/walk-5d19299/tokens.json
+    tokens.json $E/wafer-hw-006/tokens.json
 (cd $R && python3 -m framework.accept.check $P/runs/tokens/tokens.json --tokenizer $P/DeepSeek-V2-Lite-Chat/tokenizer.json --context 130000)
 ```
 
 The wafer is deterministic: the tokens must be those of the record. The speeds vary by a few tokens per second.
 
-**The service acceptance** of `service-hw-001` (about 15 minutes after the queue):
+**The service acceptance** of `service-hw-002` (about 15 minutes after the queue):
 
 ```sh
 mkdir -p $P/runs/service && cd $P/runs/service
-python3 $R/models/deepseek_v2_lite/tests/user_text.py --model $P/DeepSeek-V2-Lite-Chat --tokens $E/walk-5d19299/tokens.json > user_32000.txt
+python3 $R/models/deepseek_v2_lite/tests/user_text.py --model $P/DeepSeek-V2-Lite-Chat --tokens $E/wafer-hw-006/tokens.json > user_32000.txt
 $P/venv-sdk/bin/python $R/models/deepseek_v2_lite/tests/accept_on_cs3.py --model $P/DeepSeek-V2-Lite-Chat --packed $P/deepseek-packed --text user_32000.txt \
     --artifact $A --out accept > accept.log 2>&1                      # ends with "26 checks, 0 wrong"; the server is stopped whatever happens
 ```
 
-**The gate**, on a machine with torch, the checkpoint and preferably a GPU (the recorded verdicts were taken with `--dev mps` on an Apple M4, 73 minutes for the
-130,000-token prompt and up to 8.2 GB of memory; `--dev cuda` takes the same code but has not been tried; without `--dev` the CPU takes hours for the longest prompt):
+**The gate**, on a machine with torch, the checkpoint and preferably a GPU (`--dev mps` on an Apple M4 took 73 minutes for the 130,000-token prompt and up to 8.2 GB of memory;
+without `--dev` the CPU takes hours for the longest prompt). The recorded verdicts were taken on an NVIDIA A100 with the same reader (`ref/reader.py`, `--dev cuda`), through
+`experiments/E1-numerics/topk.py` (one chain per weight format and token file), `judge.py` and `gate_file.py`:
 
 ```sh
 python models/deepseek_v2_lite/tests/gate.py --model DeepSeek-V2-Lite-Chat --tokens tokens.json --dev mps --out gate.json                    # the checkpoint's weights
-python models/deepseek_v2_lite/tests/gate.py --model DeepSeek-V2-Lite-Chat --tokens tokens.json --dev mps --quant int8c --out gate-int8.json  # the wafer's 8-bit weights
+python models/deepseek_v2_lite/tests/gate.py --model DeepSeek-V2-Lite-Chat --tokens tokens.json --dev mps --quant int8cb --out gate-int8.json  # the wafer's 8-bit weights
 python models/deepseek_v2_lite/tests/gate.py --model DeepSeek-V2-Lite-Chat --tokens accept/record.jsonl --dev mps --out gate-service.json
 ```
 

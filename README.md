@@ -14,7 +14,7 @@ A second part, [disaggregated decoding](#disaggregated-decoding), measures what 
 | [Muse Glimmer 30B](models/muse/README.md) | dense, window and full attention, with Meta's DFlash drafter on the same wafer | Meta's 4-bit GGUF (Q4_K, Q5_K, Q6_K), unchanged, 19.7 + 1.6 GB | 131,072 | 1,412–2,406, mean 1,909 (872 plain) | 1,517 (543 plain) | not offered | verified |
 | [Gemma 4 26B-A4B](models/gemma4/README.md) | mixture of experts (128, 8 per token) and a dense MLP, window and full attention, with Google's drafter on the same wafer | Google's 4-bit QAT checkpoint and its drafter, exact as 4-bit codes and steps, 15 + 0.3 GB | 131,508 | 2,906–6,253 (1,390 plain) | 2,116 (828 plain) | not offered | verified, 1 failed token |
 | [GPT-OSS-20B](models/gptoss20b/README.md) | mixture of experts (32, 4 per token), window and full attention | MXFP4 and BF16, unchanged, 14 GB | 131,072 | 2,199–3,192 (2,053–2,077 plain) | 1,632 | dedicated only, no speed published | verified |
-| [DeepSeek-V2-Lite-Chat](models/deepseek_v2_lite/README.md) | mixture of experts (64 + 2, 6 per token), multi-head latent attention | experts int8 with a scale per channel, the rest f16, from the BF16 checkpoint | 163,840 | 1,897–2,435 (1,768–1,800 plain) | 811 (728 plain) | not offered | verified, open point |
+| [DeepSeek-V2-Lite-Chat](models/deepseek_v2_lite/README.md) | mixture of experts (64 + 2, 6 per token), multi-head latent attention | experts int8 with a scale per channel and a power of two per cell, the rest f16, from the BF16 checkpoint, 21 GB | 163,840 | 1,859–2,446 (1,757–1,789 plain) | 802 (726 plain) | not offered | verified, 9 failed tokens |
 
 Newest model first, by the release of its weights. Tokens per second, greedy decoding, one conversation, measured on CS-3 systems of the Argonne Leadership Computing Facility (ALCF); each model's README names the run.
 The first number uses the model's speculative decoding (guesses looked up in the conversation, or a drafter); its output is the same as plain decoding, token for
@@ -26,8 +26,8 @@ the checkpoint's weights). At every step the wafer's token must be the reference
 * **Gemma 4:** one failed token in 5,512, 0.532 logits below the reference's choice; it comes from the rounding the wafer was designed with. The drafter
   does not change a token. The answer after a 130,000-token
   prompt exchanges two room names, and so does the reference.
-* **DeepSeek-V2-Lite:** 20 of 5,721 tokens fail the gate. The cause is the 8-bit weights, not the engine: against the reference with the same 8-bit weights, none of 2,996 fails.
-  Whether to accept them or to build weights with a scale per cell is open.
+* **DeepSeek-V2-Lite:** 9 of 6,188 tokens fail the gate, at most 1.02 logits below the reference's choice (with one scale per channel and no power of two per cell, the
+  weights of the release before, 20 of 5,721). Against the reference with the same 8-bit weights 7 fail; the two largest come from the rounding the wafer was designed with.
 * **Inkling 2 Mini:** 9 of 14,092 tokens fail the gate, in texts of up to 200,000 tokens: eight are 0.52 to 0.78 logits below the reference's choice, one is 6.2 below, at a place where the
   reference itself changes its choice when a few tokens are put in front of the text.
 * **Qwen4-35B-A3B** is not verified in this sense: its weights are rounded (experts 4-bit, the n-gram table 2-bit; KL 0.135 against the exact model, Qwen's FP8

@@ -84,7 +84,8 @@ def mlp(l, L, x, ids, p, quant):
 
     def matrix(which, e):
         w = getattr(L, which)[e].to(dev)
-        return (fq(w, hidden_axis=0 if which == "down" else 1, layer=l, which=which) if fq else w).float()
+        always = L.router is None or e >= C.experts                       # slices every token uses: the shared experts, the dense layer 0
+        return (fq(w, hidden_axis=0 if which == "down" else 1, layer=l, which=which, always=always) if fq else w).float()
 
     out = torch.zeros_like(x)
     queued = 0

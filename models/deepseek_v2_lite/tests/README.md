@@ -12,6 +12,7 @@ All from the repository root. Simulator: SDK 2.10.1 on PATH (`cslc`, `cs_python`
 | `test_wafer.py` | simulator | four regions in a ring: plain, parts of a prompt, going back, right and wrong guesses, guesses switched off (`--cases`) | pages with more than 2 slots |
 | `check_wafer.py`, `framework/tools/mini_link.py` | no simulator | every hand-off path; memory of all program classes at production size | behaviour |
 | `check_engine.py`, `gate.py` | torch | emulator and the wafer's tokens against the exact model | |
+| `check_pack.py` | torch, the checkpoint | the packer's int8cb codes, scales and factors against `ref/formats.int8cb`, and the cells' words decoded as `csl/cell.csl` decodes them (69 matrices of layers 0, 1, 13, 26) | |
 | `gate.py --dev mps` (or `cuda`) | torch, a GPU | the same, all texts together, one layer after the other (`ref/reader.py`): 31 texts up to 64,000 tokens in 50 minutes, one of 130,000 in 73 (Apple M4, weights on a network share, up to 8.2 GB of memory) | |
 | `run_wafer.py` | CS-3 | the whole model: tokens, speed, plain against guesses from one checkpoint | |
 | `check_service.py` | no hardware (`--stub`), or a running service | the API, turns that find the earlier ones on the chip, a client that leaves, refused requests, the launcher | the wafer |

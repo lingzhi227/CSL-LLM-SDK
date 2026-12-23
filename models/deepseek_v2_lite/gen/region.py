@@ -33,11 +33,12 @@ from framework.gen.collectives import (CS3, SIM, ColorRegistry, PEResources, Reg
 from framework.gen.collectives import Route, csl_route                  # noqa: E402
 from framework.gen.emit import HERE, Placed, check_routes, runs          # noqa: E402
 from models.deepseek_v2_lite.config import DSV2LITE as CFG               # noqa: E402
-from models.deepseek_v2_lite.gen.shape import A_OUT, B_IN, GU, PROD, Shape   # noqa: E402
+from models.deepseek_v2_lite.gen.shape import A_OUT, A_SLICE, B_IN, B_SLICE, GU, PROD, Shape   # noqa: E402
 
 PMAX, LMAX = 4096, 2048               # prompt buffer and token log of the loop driver, in tokens
 X, C = 5, 4                           # hidden values per stream PE, channels per mid PE and slice
 A_N, B_N = CFG.active * 2 * C, X      # f32 per reduce: gate and up of 8 slices; hidden outputs
+SLICE_WORDS = A_SLICE + B_SLICE       # u16 words of a slice in a cell (csl/cell.csl)
 X_WORDS, IDS_WORDS = (X + 1) // 2, 2
 B_WORDS = CFG.active * C // 2         # 32 activations f16; also the 32 values of an attention block
 NORM_N = 1 + CFG.experts
@@ -123,7 +124,8 @@ class RegionPlan:
     @property
     def cell_words(self):
         """u16 words of weights per cell."""
-        n = self.LM * CFG.slices * 30 + self.NL * X * (A_OUT + B_IN) - (30 * (CFG.slices - CFG.active) if self.dense else 0)
+        sl = SLICE_WORDS
+        n = self.LM * CFG.slices * sl + self.NL * X * (A_OUT + B_IN) - (sl * (CFG.slices - CFG.active) if self.dense else 0)
         return n + (self.emb + self.head) * X * self.vc
 
     def _resources(self) -> Dict[str, Dict[str, dict]]:

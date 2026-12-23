@@ -5,7 +5,7 @@
   "flags": "--arch=wse3 --fabric-dims=762,1172 --fabric-offsets=4,1 --memcpy --channels=16",
   "compile_mem_gb": 64,
   "compile_hours": 0.4,
-  "key": "782712cc9cf056aec9da46952efb3668",
-  "content": "058b3c003b6be09591baee8f93e63e931e4a4a977aa6b1199ae53ed2982ece22",
-  "measured": "wafer-hw-004 (compile), wafer-hw-005, service-hw-001"
+  "key": "11e5fee27a141c113cc50d1802cf0ce0",
+  "content": "42d42b22dc2b620ee928e9042d23d6ba89b8911deb2e1d36ce7a97c934ad11f9",
+  "measured": "wafer-hw-006 (compile), service-hw-002"
 }

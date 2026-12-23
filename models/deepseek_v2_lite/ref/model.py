@@ -94,7 +94,7 @@ class Weights:
                 else:
                     s = [_param(ck, m + f"experts.{e}.{which}_proj.weight") for e in range(C.experts)]
                     s += _slices(_param(ck, m + f"shared_experts.{which}_proj.weight"), axis, C.shared)
-                mats[which] = [fq(w, hidden_axis=1 - axis, layer=l, which=which) for w in s] if fq else s
+                mats[which] = [fq(w, hidden_axis=1 - axis, layer=l, which=which, always=l < C.first_moe or e >= C.experts) for e, w in enumerate(s)] if fq else s
             self.layers[l] = Layer(
                 norm1=_param(ck, p + "input_layernorm.weight").float(), q=_param(ck, a + "q_proj.weight"),
                 kva=_param(ck, a + "kv_a_proj_with_mqa.weight"), c_norm=_param(ck, a + "kv_a_layernorm.weight").float(),

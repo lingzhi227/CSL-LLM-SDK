@@ -1,7 +1,7 @@
 """Weights and constants of a region's blocks in the formats of csl/*.csl (docs/design.md sections 3 - 5). numpy.
 
 `MoeLayer`, `AttnLayer`, `Embedding` and `Head` hold a block in the checkpoint's own terms (the experts' matrices as int8 codes with one scale per
-channel). Any number of rows H (5 hidden values each) and columns W (4 channels each) works, so tests use corners of the real tensors. The functions
+channel and a power of two per channel and cell: int8cb, docs/design.md section 3). Any number of rows H (5 hidden values each) and columns W (4 channels each) works, so tests use corners of the real tensors. The functions
 below take a region's list of blocks in order.
 """
 from dataclasses import dataclass
@@ -9,12 +9,12 @@ from dataclasses import dataclass
 import numpy as np
 
 from models.deepseek_v2_lite.config import DSV2LITE as CFG
-from models.deepseek_v2_lite.gen.shape import A_OUT, B_IN, D, GU, NH, PROD, QU
+from models.deepseek_v2_lite.gen.shape import A_CODES, A_OUT, A_SLICE, B_CODES, B_IN, B_SLICE, D, GU, NH, PROD, QU
 
 X, C = 5, 4                                          # hidden values per stream PE, channels per mid PE
 EXPERTS, TOP_K, SHARED = CFG.experts, CFG.top_k, CFG.shared
 KA, NSL = CFG.active, CFG.slices                     # slices that take part; slices of a layer: 0, 1 shared, 2 + e expert e
-A_SLICE, B_SLICE = X * C, X * C // 2                 # u16 words
+assert (A_CODES, B_CODES, A_SLICE, B_SLICE) == (X * C, X * C // 2, X * C + C, X * C // 2 + C // 2)
 ATTN_WORDS = X * A_OUT + B_IN * X
 F32, F16 = np.float32, np.float16
 
@@ -46,12 +46,28 @@ def to_f16(w, k) -> np.ndarray:
 # MLP blocks: mixture of experts, or the dense MLP of layer 0
 # ----------------------------------------------------------------------------
 
-def int8c(w):
-    """(codes int8 [channels, hidden], scale f32 [channels]) of w [channels, hidden] f32: code = round(w / s), s = largest magnitude / 127."""
-    s = np.abs(w).max(1) / F32(127.0)
-    q = np.rint(w / np.maximum(s, F32(1e-30))[:, None])
+EXP_SPAN = 15                                        # k = 0 .. 15: 4 bits of a byte
+
+
+def int8cb(w):
+    """(codes int8 [channels, hidden], scale f32 [channels], k u8 [channels, hidden / 5]) of w [channels, hidden] f32, hidden a multiple of 5:
+    w ~ code s 2^-k with int8c's scale s = largest magnitude of the channel / 127 and, per channel and block of 5 hidden dims (one cell's), the
+    largest k <= 15 that keeps the block's codes within 127. k = 0 gives int8c's codes. ref/formats.int8cb is the same in torch."""
+    ch, hid = w.shape
+    s = (np.abs(w).max(1) / F32(127.0)).astype(F32)
+    y = (w / np.maximum(s, F32(1e-30))[:, None]).astype(F32).reshape(ch, hid // X, X)
+    m = np.abs(y).max(-1)
+    k = sum((np.rint(m * two(j)) <= 127).astype(np.int32) for j in range(1, EXP_SPAN + 1))
+    q = np.rint(y * np.ldexp(F32(1), k)[..., None])                                 # an exact scaling
     assert np.abs(q).max() <= 127
-    return q.astype(np.int8), s.astype(F32)
+    return q.reshape(ch, hid).astype(np.int8), s, k.astype(np.uint8)
+
+
+def factor_byte(k) -> np.ndarray:
+    """High byte of the f16 bits of 2^-k (k = 0 .. 15, 2^-15 is subnormal); the low byte is zero. A cell decodes it as a code's byte (byte << 8)."""
+    b = np.ldexp(np.ones(np.shape(k), F32), -np.asarray(k, np.int32)).astype(F16).view(np.uint16)
+    assert not (b & 0xFF).any()
+    return (b >> 8).astype(np.uint16)
 
 
 @dataclass
@@ -65,6 +81,13 @@ class MoeLayer:
     gate_s: np.ndarray          # [slices, channels] f32
     up_s: np.ndarray
     down_s: np.ndarray
+    gate_e: np.ndarray          # [slices, channels, hidden / 5] u8: k of the factor 2^-k of a channel's 5 hidden dims in a cell
+    up_e: np.ndarray
+    down_e: np.ndarray
+
+    def factor(self, which, s) -> np.ndarray:
+        """2^-k [channels, H, 1] f32 of a slice (which: gate, up, down)."""
+        return np.ldexp(np.ones(1, F32), -getattr(self, which + "_e")[s].astype(np.int32))[..., None]
 
     @property
     def H(self): return self.norm.size // X           # stream PEs
@@ -116,13 +139,14 @@ def load_moe(ck, layer, W=352, H=410, d=None) -> MoeLayer:
     names = mlp_names(layer)
     m = {k: np.empty((len(names), inter, hid), np.int8) for k in ("gate", "up", "down")}
     m.update({k + "_s": np.empty((len(names), inter), F32) for k in ("gate", "up", "down")})
+    m.update({k + "_e": np.empty((len(names), inter, H), np.uint8) for k in ("gate", "up", "down")})
     for i, (p, rows) in enumerate(names):
         rows = slice(rows.start, rows.start + min(inter, CFG.intermediate))
         for k in ("gate", "up", "down"):
             name = p + f"{k}_proj.weight"
             w = ck.f32(name, slice(0, hid), rows).T if k == "down" else ck.f32(name, rows, slice(0, hid))
             w = pad_to(w, (inter, hid))
-            m[k][i], m[k + "_s"][i] = int8c(w if k == "down" else w * d8)
+            m[k][i], m[k + "_s"][i], m[k + "_e"][i] = int8cb(w if k == "down" else w * d8)
     q = f"model.layers.{layer}."
     dense = layer < CFG.first_moe
     router = np.zeros((EXPERTS, hid), F32) if dense else pad_to(ck.f32(q + "mlp.gate.weight", slice(None), slice(0, hid)), (EXPERTS, hid))
@@ -131,16 +155,22 @@ def load_moe(ck, layer, W=352, H=410, d=None) -> MoeLayer:
 
 
 def moe_cell_words(L: MoeLayer) -> np.ndarray:
-    """[H, W, 30 slices] u16: the A slices, then the B slices."""
+    """[H, W, 36 slices] u16: the A slices, then the B slices. A slice: its codes, then its factors' bytes (factor_byte) in the same two halves:
+    A word 20 + q: gate[q] | up[q]; B word 10 + p: channel 2 p | channel 2 p + 1."""
     H, W, n = L.H, L.W, L.nsl
     out = np.empty((H, W, n * (A_SLICE + B_SLICE)), np.uint16)
     byte = lambda a: a.view(np.uint8).astype(np.uint16)
     for s in range(n):
         g, u = (byte(a[s]).reshape(W, C, H, X).transpose(2, 0, 3, 1) for a in (L.gate, L.up))          # [H, W, c, q]
-        out[:, :, A_SLICE * s:A_SLICE * (s + 1)] = ((g << 8) | u).reshape(H, W, A_SLICE)
+        fg, fu = (factor_byte(a[s]).reshape(W, C, H).transpose(2, 0, 1) for a in (L.gate_e, L.up_e))    # [H, W, q]
+        at = A_SLICE * s
+        out[:, :, at:at + A_CODES] = ((g << 8) | u).reshape(H, W, A_CODES)
+        out[:, :, at + A_CODES:at + A_SLICE] = (fg << 8) | fu
         d = byte(L.down[s]).reshape(W, C // 2, 2, H, X).transpose(3, 0, 1, 4, 2)                         # [H, W, p, o, n]
+        fd = factor_byte(L.down_e[s]).reshape(W, C // 2, 2, H).transpose(3, 0, 1, 2)                     # [H, W, p, n]
         at = n * A_SLICE + B_SLICE * s
-        out[:, :, at:at + B_SLICE] = ((d[..., 0] << 8) | d[..., 1]).reshape(H, W, B_SLICE)
+        out[:, :, at:at + B_CODES] = ((d[..., 0] << 8) | d[..., 1]).reshape(H, W, B_CODES)
+        out[:, :, at + B_CODES:at + B_SLICE] = (fd[..., 0] << 8) | fd[..., 1]
     return out
 
 

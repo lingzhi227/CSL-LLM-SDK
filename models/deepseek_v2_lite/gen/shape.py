@@ -10,6 +10,8 @@ NH = 16                    # heads
 GU = 8                     # mid / band PEs per group: 7 with queries, 1 with the latent / the key
 QU = 7
 A_OUT, B_IN = 32, 32       # sums and B inputs of a mid PE in an attention block
+A_CODES, B_CODES = 20, 10  # u16 words of codes of an MLP slice in a cell: A (gate, up: 5 hidden x 4 channels x 2 bytes), B (down)
+A_SLICE, B_SLICE = 24, 12  # with the words of the factors 2^-k (one byte per channel), csl/cell.csl
 PKT = QU * 16 + 7 + 2      # words of a group's packet: 7 x 32 f16, 14 f16, the sum of their squares, back
 
 

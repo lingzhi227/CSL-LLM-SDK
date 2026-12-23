@@ -12,7 +12,7 @@ The gate passes if no step fails. Strict equality is reported as well, with the 
 tokens.json: {name: {"prompt": [...], "generated": [...]}} (tests/run_wafer.py), or the service's record (.jsonl, serve/main.py --record), or a
 directory of transcripts (experiments/E1-numerics) to see where another chain stands against the same yardstick.
 --dev mps (or cuda) does the same on a GPU in minutes instead of hours; same formulas, checked against the CPU while it runs.
---quant int8c judges against the exact model with the wafer's 8-bit weights: that separates the wafer's arithmetic from the weights' rounding.
+--quant int8cb judges against the exact model with the wafer's 8-bit weights (int8c: those up to 22 December 2026): that separates the wafer's arithmetic from the weights' rounding.
 """
 import argparse
 import hashlib

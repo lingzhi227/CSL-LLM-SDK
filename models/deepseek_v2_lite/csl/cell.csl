@@ -14,12 +14,16 @@
 // Head: only the A phase, with VC outputs (the logits of this column's tokens).
 //
 // Weights (host symbol w, u16), layer after layer of each kind; MLP layers first:
-//   MLP layer: its slices' A words (20 each), then its slices' B words (10 each); 66 slices, DENSE: the first layer 8
+//   MLP layer: its slices' A words (24 each), then its slices' B words (12 each); 66 slices, DENSE: the first layer 8
 //     A, word 4 c + q: input c (5), channel q (4); high byte = code of gate[q][c], low byte = code of up[q][c]
+//        word 20 + q: the factors of channel q in the same halves (gate | up)
 //     B, word 5 p + o: output o (5); high byte = code of down[o][channel 2 p], low byte = down[o][channel 2 p + 1]
+//        word 10 + p: the factors of channels 2 p | 2 p + 1
+//     A factor 2^-k (k = 0 .. 15) is kept as the high byte of its f16 bits (the low byte is zero): decoded like a code, without the conversion
 //   attention layer (320 words): A tile 5 columns x 32 rows, then B tile 32 columns x 5 rows, f16 bits
 //   EMB: embedding table [VC tokens][5], f16 2^k.  HEAD: head weights [input 5][VC tokens], f16 2^k
-// A decoded code is the f16 value code * 2^8 (exact); this factor and the channels' scales are applied by the mid and stream PEs.
+// A decoded code is the f16 value code * 2^8 (exact), times its factor 2^-k (exact: at least 2^-7 for a code that is not zero); 2^8 and the
+// channels' scales are applied by the mid and stream PEs.
 // Orders on the fabric (the decoded tiles are contiguous in them):
 //   the 64 sums of an MLP block's A phase: [e][n][q], e = slice in the order above, n = 0 gate, 1 up, channel q
 //   the 32 activations of its B packet: [n][p][e], channel 2 p + n
@@ -58,7 +62,8 @@ const K: u16 = 6;                                    // selected slices
 const E: u16 = S + K;
 const OA: u16 = 8;                                   // A outputs per slice: gate 4, up 4
 const NSL: u16 = 66;                                 // slices of a layer
-const AS: u16 = 20; const BS: u16 = 10;              // words of an A / B slice
+const AC: u16 = X * 4; const BC: u16 = X * 2;        // code words of an A / B slice
+const AS: u16 = AC + 4; const BS: u16 = BC + 2;      // words of an A / B slice: codes, factors
 const MW: u16 = NSL * (AS + BS);
 const DW: u16 = E * (AS + BS);                       // the dense layer
 const AO: u16 = 32; const BI: u16 = 32;              // attention: A outputs, B inputs; also the length of every B packet
@@ -82,7 +87,8 @@ var sel = @zeros([K]u16);                            // word offsets of the sele
 var acc_a: [AN]f32 align(16) = @zeros([AN]f32);
 var acc_b: [X + 1]f32 align(16) = @zeros([X + 1]f32);
 var buf: [K * AS]u16 align(16) = @zeros([K * AS]u16);             // the selected slices' words, contiguous
-var tile: [K * X * OA]u16 align(16) = @zeros([K * X * OA]u16);    // the decoded A tile (slices 0, 1, then the selected ones), then the B tile
+var tile: [K * (X + 1) * OA]u16 align(16) = @zeros([K * (X + 1) * OA]u16);   // the decoded A tile (slices 0, 1, then the selected ones) and its
+                                                                                // factors, then the B tile and its factors
 const zero32 = [1]f32 { 0.0 };
 
 var b: u16 = 0;                                      // block
@@ -125,7 +131,7 @@ const d_dst = @get_dsr(dsr_dest, 6);  const d_src = @get_dsr(dsr_src0, 6);
 const d_dx = @get_xdsr(11); const d_sx = @get_xdsr(10);
 const d_ds = @get_sr(15); const d_ss = @get_sr(14);
 const c_dst = @get_dsr(dsr_dest, 8);  const c_src = @get_dsr(dsr_src1, 8);
-const AS_I: i16 = @as(i16, AS); const BS_I: i16 = @as(i16, BS); const OA_I: i16 = @as(i16, OA); const X_I: i16 = @as(i16, X);
+const AS_I: i16 = @as(i16, AS); const BS_I: i16 = @as(i16, BS); const BC_I: i16 = @as(i16, BC); const OA_I: i16 = @as(i16, OA); const X_I: i16 = @as(i16, X);
 fn to_f16(comptime n: u16) void {
   const t = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{n} -> tile[i] });
   @load_to_dsr(c_dst, t, .{ .save_address = false });
@@ -133,30 +139,50 @@ fn to_f16(comptime n: u16) void {
   @xp162fh(c_dst, c_src);
 }
 
-fn a_shared() void {                                 // tile[c][e][n][q]: 5 columns of 16
-  @load_to_dsr_xdsr_sr(d_src, d_sx, .{d_ss}, @get_dsd(mem4d_dsd, .{ .tensor_access = |c, e, q|{X, S, 4} -> w[AS_I * e + 4 * c + q] }), .{ .save_address = false });
+// The factors: products of codes and factors, in place (f16 x f16, exact).
+const f_dst = @get_dsr(dsr_dest, 9);  const f_src = @get_dsr(dsr_src0, 9);  const f_fac = @get_dsr(dsr_src1, 9);
+const f_fx = @get_xdsr(9); const f_fs = @get_sr(13);
+fn scale_a(comptime ne: u16) void {                  // tile[c][i] *= tile[X][i], i < ne * OA: the factor of a channel is the same in the 5 columns
+  const t = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{X * ne * OA} -> tile[i] });
+  @load_to_dsr(f_dst, t, .{ .save_address = false });
+  @load_to_dsr(f_src, t, .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(f_fac, f_fx, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |c, i|{X, ne * OA} -> tile[@as(i16, X * ne * OA) + i] }), .{ .save_address = false });
+  @fmulh(f_dst, f_src, f_fac);
+}
+fn scale_b() void {                                  // tile[j][o] *= tile[4 E X + j], j < 4 E: the factor of a channel is the same in its 5 rows
+  const t = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4 * E * X} -> tile[i] });
+  @load_to_dsr(f_dst, t, .{ .save_address = false });
+  @load_to_dsr(f_src, t, .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(f_fac, f_fx, .{f_fs}, @get_dsd(mem4d_dsd, .{ .tensor_access = |j, o|{4 * E, X} -> tile[@as(i16, 4 * E * X) + j] }), .{ .save_address = false });
+  @fmulh(f_dst, f_src, f_fac);
+}
+
+fn a_shared() void {                                 // tile[c][e][n][q]: 5 columns of 16, then their 16 factors (column 5)
+  @load_to_dsr_xdsr_sr(d_src, d_sx, .{d_ss}, @get_dsd(mem4d_dsd, .{ .tensor_access = |c, e, q|{X + 1, S, 4} -> w[AS_I * e + 4 * c + q] }), .{ .save_address = false });
   @set_dsr_base_addr(d_src, @ptrcast([*]u16, &w[at_m]));
-  @load_to_dsr_xdsr_sr(d_dst, d_dx, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |c, q|{X * S, 4} -> tile[OA_I * c + q] }), .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(d_dst, d_dx, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |c, q|{(X + 1) * S, 4} -> tile[OA_I * c + q] }), .{ .save_address = false });
   @and16(d_dst, d_src, @as(u16, 0xFF00));
   @set_dsr_base_addr(d_dst, @ptrcast([*]u16, &tile[4]));
   @sll16(d_dst, d_src, @as(u16, 8));
   to_f16(X * S * OA);
+  scale_a(S);
 }
 
 const s_dst = @get_dsr(dsr_dest, 3);  const s_src = @get_dsr(dsr_src1, 3);       // copies slices into buf, the destination walking
-fn a_selected() void {                               // tile[c][e][n][q]: 5 columns of 48
+fn a_selected() void {                               // tile[c][e][n][q]: 5 columns of 48, then their 48 factors
   @load_to_dsr(s_dst, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{AS} -> buf[i] }), .{ .save_address = true });
   @load_to_dsr(s_src, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{AS} -> w[i] }), .{ .save_address = false });
   for (@range(u16, K)) |e| { @set_dsr_base_addr(s_src, @ptrcast([*]u16, &w[at_m + sel[e]])); @mov16(s_dst, s_src); }
-  @load_to_dsr_xdsr_sr(d_src, d_sx, .{d_ss}, @get_dsd(mem4d_dsd, .{ .tensor_access = |c, e, q|{X, K, 4} -> buf[AS_I * e + 4 * c + q] }), .{ .save_address = false });
-  @load_to_dsr_xdsr_sr(d_dst, d_dx, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |c, q|{X * K, 4} -> tile[OA_I * c + q] }), .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(d_src, d_sx, .{d_ss}, @get_dsd(mem4d_dsd, .{ .tensor_access = |c, e, q|{X + 1, K, 4} -> buf[AS_I * e + 4 * c + q] }), .{ .save_address = false });
+  @load_to_dsr_xdsr_sr(d_dst, d_dx, .{}, @get_dsd(mem4d_dsd, .{ .tensor_access = |c, q|{(X + 1) * K, 4} -> tile[OA_I * c + q] }), .{ .save_address = false });
   @and16(d_dst, d_src, @as(u16, 0xFF00));
   @set_dsr_base_addr(d_dst, @ptrcast([*]u16, &tile[4]));
   @sll16(d_dst, d_src, @as(u16, 8));
   to_f16(X * K * OA);
+  scale_a(K);
 }
 
-fn b_tile() void {                                   // tile[n][p][e][o]: 32 columns of 5. Runs while the A reduce is under way
+fn b_tile() void {                                   // tile[n][p][e][o]: 32 columns of 5, then their factors [n][p][e]. Runs while the A reduce is under way
   const at = at_m + nsl() * AS;
   @load_to_dsr(s_dst, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{BS} -> buf[i] }), .{ .save_address = true });
   @load_to_dsr(s_src, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{BS} -> w[i] }), .{ .save_address = true });
@@ -168,6 +194,11 @@ fn b_tile() void {                                   // tile[n][p][e][o]: 32 col
   @and16(d_dst, d_src, @as(u16, 0xFF00));
   @sll16(d_dst, d_src, @as(u16, 8));
   to_f16(4 * E * X);
+  @load_to_dsr_xdsr_sr(d_src, d_sx, .{d_ss}, @get_dsd(mem4d_dsd, .{ .tensor_access = |p, e|{2, E} -> buf[BS_I * e + BC_I + p] }), .{ .save_address = false });
+  @load_to_dsr(d_dst, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * E} -> tile[@as(i16, 4 * E * X) + i] }), .{ .save_address = true });
+  @and16(d_dst, d_src, @as(u16, 0xFF00));
+  @sll16(d_dst, d_src, @as(u16, 8));
+  scale_b();
 }
 
 // ---------------------------------------------------------------- the block
