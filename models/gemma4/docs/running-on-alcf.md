@@ -12,7 +12,7 @@ download and the conversion.
 
 ```sh
 P=/projects/<your-project>/csl-llm          # a directory of yours
-export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.anl.gov:3128     # the user node reaches GitHub and PyPI only through this proxy
+export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.anl.gov:3128     # the user node reaches GitHub and PyPI only through this proxy. For downloads only: step e unsets it
 mkdir -p $P && cd $P && git clone https://github.com/lingzhi227/CSL-LLM-SDK && cd CSL-LLM-SDK
 ```
 
@@ -75,6 +75,7 @@ the drafter's PEs (0.3 GB).
 **e. Compile**, on the cluster, no CS-3:
 
 ```sh
+unset HTTPS_PROXY https_proxy                                                 # the downloads are done: a program that opens the CS-3 must not go through the web proxy
 nohup $PY framework/tools/compile.py models/gemma4 > compile.log 2>&1 &       # 17 to 26 minutes, 64 GB requested
 tail -1 compile.log                                                           # "ARTIFACT .../artifacts/gemma4/cs_<hash>.tar.gz"
 ```
@@ -100,6 +101,9 @@ bin/csl-llm gemma4 stop       # releases the CS-3 and waits until the job has en
 
 (`bin/csl-llm gemma4` runs `models/gemma4/serve/bin/gemma4`.) After the queue, loading takes about half an hour: the program (24 to 28 minutes, [why](design.md#7-hand-offs)), then the weights
 (3 to 5 minutes). The server releases the CS-3 after 30 minutes without use (`--idle-release SECONDS`), at `--max-hold SECONDS` if you set it, on `stop` and on an error.
+
+**A load that stands still.** Look whether `https_proxy` is set in the shell that started the server: a load through the web proxy can hang (one did, 47 minutes without a line). `stop` it; if the program does not end
+by itself, `csctl cancel job ID` with the job that `status` shows frees the CS-3, and `kill -9 PID` ends the program. Then `unset HTTPS_PROXY https_proxy` and `start` again.
 
 To try the clients and the API without a CS-3: `bin/csl-llm gemma4 start --stub $PWD/models/gemma4/experiments/E1-numerics/results/transcripts` (recorded replies; only
 `GEMMA4_MODEL` and `GEMMA4_PYTHON` are needed).

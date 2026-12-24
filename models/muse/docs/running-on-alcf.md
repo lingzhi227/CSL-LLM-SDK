@@ -9,7 +9,7 @@ another project's files. Text only, greedy decoding, 131,072 positions. Commands
 
 ```sh
 P=/projects/<your-project>/csl-llm          # a directory of yours
-export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.anl.gov:3128     # the user node reaches GitHub and PyPI only through this proxy
+export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.anl.gov:3128     # the user node reaches GitHub and PyPI only through this proxy. For downloads only: step e unsets it
 mkdir -p $P && cd $P && git clone https://github.com/lingzhi227/CSL-LLM-SDK && cd CSL-LLM-SDK
 ```
 
@@ -59,6 +59,7 @@ memory was not recorded. 25.1 GB of disk in all.
 **e. Generate and compile the program.**
 
 ```sh
+unset HTTPS_PROXY https_proxy                                                                     # the downloads are done: a program that opens the CS-3 must not go through the web proxy
 sh models/muse/tools/build.sh                                                                     # 2 to 3 minutes; ends with "as recorded" twice
 nohup $P/venv-sdk/bin/python framework/tools/compile.py models/muse > compile.log 2>&1 &          # about 27 minutes on the cluster, no CS-3
 tail -1 compile.log                                                                               # "ARTIFACT .../artifacts/muse/cs_<hash>.tar.gz"
@@ -92,6 +93,9 @@ models/muse/serve/bin/muse stop       # releases the CS-3 and waits until the jo
 After the queue, loading takes 14 to 20 minutes: the program (9.5 minutes in wafer-hw-010), then the weights (4 to 10 minutes, depending on how busy the user node is). The server releases the CS-3 after 30 minutes without
 use (`--idle-release SECONDS`), at `--max-hold SECONDS` if you set it, on `stop` and on an error. If the program has the drafter, the service uses it; `muse start --draft 0:0`
 leaves it aside (guesses from a lookup in the conversation alone). The answers are the same.
+
+**A load that stands still.** Look whether `https_proxy` is set in the shell that started the server: a load through the web proxy can hang (one did, 47 minutes without a line). `stop` it; if the program does not end
+by itself, `csctl cancel job ID` with the job that `status` shows frees the CS-3, and `kill -9 PID` ends the program. Then `unset HTTPS_PROXY https_proxy` and `start` again.
 
 **Without a CS-3:** `muse start --fake` serves invented answers at the wafer's pace (`serve/fake.py`), to try the API and clients. `muse start --fake 10`: ten times faster.
 `CALL [{"name": "f", "arguments": {"a": 1}}]` at the end of a message makes it call a tool, `COUNT 500` gives a long answer.

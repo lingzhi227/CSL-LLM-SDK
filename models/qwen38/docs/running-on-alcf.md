@@ -17,7 +17,7 @@ on ALCF, for example `/projects/<your-project>/qwen38`. Commands that start with
 
 ```sh
 Q=/projects/<your-project>/qwen38
-export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.anl.gov:3128     # the user node reaches GitHub and PyPI only through this proxy
+export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.anl.gov:3128     # the user node reaches GitHub and PyPI only through this proxy. For downloads only: step c unsets it
 mkdir -p $Q && cd $Q && git clone https://github.com/lingzhi227/CSL-LLM-SDK && cd CSL-LLM-SDK
 ```
 
@@ -54,6 +54,7 @@ the environment lacks it; the tokenizer is pure Python.
 **c. Generate and compile the program**, once, in the clone on `cer-usn-01`:
 
 ```sh
+unset HTTPS_PROXY https_proxy            # the downloads are done: a program that opens the CS-3 must not go through the web proxy
 sh models/qwen38/tools/build_rc3.sh      # about 25 minutes, the node's python3; ends with "rc3 program: ... identical"
 nohup $Q/venv-sdk/bin/python framework/tools/compile.py models/qwen38 > compile.log 2>&1 &     # 1.5 to 2.5 hours on the cluster, no CS-3
 tail -1 compile.log                      # "ARTIFACT .../artifacts/qwen38/cs_<hash>.tar.gz" when it is done
@@ -300,6 +301,10 @@ positions on one load, the turn after it was refused, and a new conversation sta
 
 * `status` shows `loading` for a long time: the job may be waiting in the cluster queue (`csctl get jobs`), or the
   program load is slow on that system; the log shows each step.
+* The load stands still: look whether `https_proxy` is set in the shell that started the server. A load through the web
+  proxy can hang (one did, 47 minutes without a line). `stop` it; if the program does not end by itself,
+  `csctl cancel job ID` with the job from `csctl get jobs` frees the CS-3, and `kill -9 PID` ends the program. Then
+  `unset HTTPS_PROXY https_proxy` and `start` again.
 * `port ... is in use`: set `QWEN38_PORT`.
 * The artifact does not load (for instance after a cluster software upgrade): compile it again (section 1, step
   c) and rebuild the release.

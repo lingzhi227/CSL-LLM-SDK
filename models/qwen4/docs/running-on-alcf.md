@@ -12,7 +12,7 @@ Disk: about 160 GB in all (checkpoint 114 GB, the experts' 4-bit codes 18 GB, pa
 
 ```sh
 P=/projects/<your-project>/csl-llm          # a directory of yours
-export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.anl.gov:3128     # the user node reaches GitHub and PyPI only through this proxy
+export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.anl.gov:3128     # the user node reaches GitHub and PyPI only through this proxy. For downloads only: step e unsets it
 mkdir -p $P && cd $P && git clone https://github.com/lingzhi227/CSL-LLM-SDK && cd CSL-LLM-SDK
 ```
 
@@ -70,6 +70,7 @@ with the one in `models/qwen4/program.json`.
 **e. Compile**, on the cluster, no CS-3:
 
 ```sh
+unset HTTPS_PROXY https_proxy                                                # the downloads are done: a program that opens the CS-3 must not go through the web proxy
 nohup $PY framework/tools/compile.py models/qwen4 > compile.log 2>&1 &       # 15 minutes, 96 GB requested
 tail -1 compile.log                                                          # "ARTIFACT .../artifacts/qwen4/cs_<hash>.tar.gz"
 ```
@@ -100,6 +101,9 @@ bin/csl-llm qwen4 stop       # releases the CS-3 and waits until the job has end
 (26.1 GiB, 3.5 minutes), then every part is read back before the first launch. The server releases the CS-3 after 30 minutes without use (`--idle-release SECONDS`), at
 `--max-hold SECONDS` if you set it, on `stop` and on an error. More server options: `--effort` (the default reasoning effort, `high`), `--drafts N` (up to 7, 0: none), `--record FILE`
 (every request's token ids, for the gate).
+
+**A load that stands still.** Look whether `https_proxy` is set in the shell that started the server: a load through the web proxy can hang (one did, 47 minutes without a line). `stop` it; if the program does not end
+by itself, `csctl cancel job ID` with the job that `status` shows frees the CS-3, and `kill -9 PID` ends the program. Then `unset HTTPS_PROXY https_proxy` and `start` again.
 
 To try the clients and the API without a CS-3: `bin/csl-llm qwen4 start --stub $PWD/models/qwen4/evidence/wafer-hw-019` (recorded replies, answered in turn whatever the question;
 only `QWEN4_MODEL` and `QWEN4_PYTHON` are needed).

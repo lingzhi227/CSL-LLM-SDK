@@ -9,7 +9,7 @@ another project's files. Commands run on the user node `cer-usn-01`, from the re
 
 ```sh
 P=/projects/<your-project>/csl-llm          # a directory of yours
-export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.anl.gov:3128     # the user node reaches GitHub and PyPI only through this proxy
+export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.anl.gov:3128     # the user node reaches GitHub and PyPI only through this proxy. For downloads only: step e unsets it
 mkdir -p $P && cd $P && git clone https://github.com/lingzhi227/CSL-LLM-SDK && cd CSL-LLM-SDK
 ```
 
@@ -68,6 +68,7 @@ and router are stored in f16. The result is 21 GB in four regions. One region to
 **e. Compile** on the cluster (no CS-3):
 
 ```sh
+unset HTTPS_PROXY https_proxy                                                                            # the downloads are done: a program that opens the CS-3 must not go through the web proxy
 nohup $P/venv-sdk/bin/python framework/tools/compile.py models/deepseek_v2_lite > compile.log 2>&1 &      # about 14 minutes
 tail -1 compile.log                                                                                      # "ARTIFACT .../artifacts/deepseek_v2_lite/cs_<hash>.tar.gz"
 ```
@@ -95,6 +96,9 @@ bin/csl-llm deepseek_v2_lite stop       # releases the CS-3 and waits until the 
 `bin/csl-llm deepseek_v2_lite` runs the model's launcher, `models/deepseek_v2_lite/serve/bin/deepseek`, which takes the same commands. After the queue, loading takes about
 12 minutes: the program (about 8), then the weights (about 4). The server releases the CS-3 after 30 minutes without use (`--idle-release SECONDS`), at `--max-hold SECONDS`
 if you set it, on `stop` and on an error.
+
+**A load that stands still.** Look whether `https_proxy` is set in the shell that started the server: a load through the web proxy can hang (one did, 47 minutes without a line). `stop` it; if the program does not end
+by itself, `csctl cancel job ID` with the job that `status` shows frees the CS-3, and `kill -9 PID` ends the program. Then `unset HTTPS_PROXY https_proxy` and `start` again.
 
 To try the clients and the API without a CS-3: `start --stub DIR`, where DIR holds `*.json` files with a list `generated` of token ids (recorded replies, for example the
 transcripts of `experiments/E1-numerics/make_transcripts.py`).
