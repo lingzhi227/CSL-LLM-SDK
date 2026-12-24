@@ -17,7 +17,8 @@
 #   INKLING_ARTIFACT   the compiled program (cs_*.tar.gz)
 #   INKLING_WAFER      the directory with its plan.json [hw/inkling2_mini]
 #   INKLING_POSITIONS  tokens of a conversation: what the program's pools hold
-#   INKLING_PYTHON     Python with the Cerebras SDK client and numpy
+#   INKLING_ENCODER    command of the image encoder's process, e.g. "PYTHON_WITH_TORCH ROOT/models/inkling2_mini/serve/encoder.py MODEL"; without it: text only
+#   INKLING_PYTHON     Python with the Cerebras SDK client, numpy and Pillow (for pictures)
 #   INKLING_STATE      log, key, pid [~/.inkling]
 #   INKLING_PORT       [50000 + user id % 9000]
 set -eu
@@ -41,6 +42,7 @@ case $cmd in
       *) w=${INKLING_WAFER:-hw/inkling2_mini}; case $w in /*) ;; *) w=$root/$w ;; esac
          set -- --wafer "$w" --packed "${INKLING_PACKED:?}" --artifact "${INKLING_ARTIFACT:?}" "$@" ;;
     esac
+    [ -n "${INKLING_ENCODER:-}" ] && set -- --encoder "$INKLING_ENCODER" "$@"
     rm -f "$S"/run/wsjob-* "$S"/run/run_meta.json          # (the jobs of earlier servers)
     cd "$S/run"                                        # the SDK writes its job files here
     nohup setsid "${INKLING_PYTHON:?}" -u "$root/models/inkling2_mini/serve/main.py" --model "${INKLING_MODEL:?}" --positions "${INKLING_POSITIONS:?}" --port "$port" --key-file "$keyf" "$@" \

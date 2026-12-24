@@ -20,10 +20,11 @@ class Strip:
 
     def __init__(self, v, emb, head, wn, scale, count):
         self.v, self.emb, self.head, self.wn, self.scale, self.count = v, emb.astype(F16), head.astype(F16), wn.astype(F32), F32(scale), count
+        self.slots = np.zeros((v.slots, v.hidden), F16)                                # vectors of images, by id less v.tokens
 
     def embedding(self, token):
         """[hidden] f32 as the first region gets it (the zeros of the other rows turn -0 into 0)"""
-        return (self.emb[token].astype(F32) + F32(0)) * self.scale
+        return ((self.emb[token] if token < self.v.tokens else self.slots[token - self.v.tokens]).astype(F32) + F32(0)) * self.scale
 
     def bundles(self, token, t):
         """[H + 1][97] words of the entry line"""

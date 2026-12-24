@@ -2,6 +2,8 @@
 import numpy as np
 
 from models.inkling2_mini.host.device import Device, log
+from models.inkling2_mini.vit.host import OnDevice
+from ..encoder import PREFIX, weights
 from ..gen import real
 from ..gen.wafer import CAP, WaferPlan
 from ..tools import convert
@@ -15,6 +17,8 @@ class WaferOnDevice:
         self.dev, self.plan = dev, plan
         self.regions = [RegionOnDevice(dev, p, at) for p, at in zip(plan.plans, plan.lays)]
         self.src, self.snk = self._line(plan.entry), self._line(plan.exit)         # (without the vocabulary strip)
+        e = plan.encoder
+        self.encoder = OnDevice(dev, e.s, e.x0, e.y0) if e else None
         self.done = 0                                                             # bundles that the sink has counted
 
     @staticmethod
@@ -30,6 +34,7 @@ class WaferOnDevice:
             rg.load_packed(d, ctl)
             if rg.plan.pool: rg.load_pool([(real.pool_record(ck, l), 1 / real.scales(l).att) for l in real.LAYERS[r]])
             log(f"region {r} loaded")
+        if self.encoder: self.encoder.load(weights(ck.part(PREFIX))); log("image encoder loaded")
 
     def start(self): self.dev.launch("f_init", 0)
 

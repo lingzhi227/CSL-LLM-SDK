@@ -51,6 +51,7 @@ first layer. The host does what happens once per request.
 | `tests/` | `test_*.py` run anywhere (`python3 framework/tests/run_all.py`); `check_bpe.py` needs `tokenizers`, `probe_channels.py` the SDK, `smoke/` a CS-3 for a minute | |
 | `serve/bpe.py` | a checkpoint's `tokenizer.json` (byte-level BPE) in plain Python, with the characters of Unicode 16 whatever the interpreter knows (the cluster's user node has Python 3.11 and no `tokenizers`) | GPT-OSS, DeepSeek, Muse, Inkling, Qwen4; its `Stream` also Gemma |
 | `serve/session.py`, `server.py`, `client.py` | the resident conversation, the OpenAI-compatible server, the terminal client | all but Qwen3.8; Muse extends them |
+| `serve/images.py` | images in a service: files out of requests, ids of their tokens, the store with their vectors, an encoder as a process | Inkling |
 | `serve/cs3-tunnel` | the SSH port forward from a laptop | all seven |
 
 Qwen3.8 has its own service in `models/qwen38/serve`, written and accepted before the framework's; Gemma keeps its own tokenizer (not byte-level BPE), and Muse's

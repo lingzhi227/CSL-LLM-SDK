@@ -1,0 +1,258 @@
+// turn.csl: a PE of the "turn" rows below a column of cells (docs/encoder.md). Every row takes one batch in R of what the wide products make:
+//   k and v   bias, k turned by the patch's rotary angles; the head's three columns exchange their thirds; the column that the batch lives in sends it north
+//   q         bias, turned, times log2(e) / sqrt(HD); exchanged; all three columns send the batch north, [dim][patch]
+//   up        bias, activation function, north on the other color, [channel][patch];  the merge's: the same without bias
+// All rows hear every batch. What belongs to other rows is taken off the line while this row works on its own: a row that made the line wait for its arithmetic would make all rows work one after the other.
+// For the same reason own work goes in slices of one patch, and what comes from the rows below passes in one transfer per round, started before the next own work: nobody waits for a row that computes.
+// The rows string their batches together on the way north, in order. The second line north carries the patches of csl/pixels.csl as well.
+//
+// Host symbols: bias (BF16): per layer [k hd | v hd | q hd | up ff];  trig (f32): cos and sin of 16 a, then of a, a = 0 .. 15: [4][16][hd / 2], the angles of this third's pairs;
+//   pic, place (counts.csl): place = own row
+param memcpy_params;
+param HD: u16; param FF: u16; param PIX: u16; param B: u16; param LAYERS: u16; param H: u16; param R: u16;
+param PAIRS: u16;                    // of a head: the first half of them turns with the patch's column, the others with its row
+param SCALE: f32;                    // of the queries
+param T: u16;                        // third of the head
+param LAST: bool;                    // nothing comes from the next row on the first line
+param c;                             // colors: .d1 .u1_in .u1_out .u2_in .u2_out .t_out .t_a .t_b (the other two thirds, in order)
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const act = @import_module("gelu.csl", .{ .N = FF });
+const NB: u16 = 3 * HD + FF;
+const HP: u16 = HD / 2;
+var bias = @zeros([LAYERS * NB]u16);
+var trig = @zeros([4 * 16 * HP]f32);
+var bias_ptr: [*]u16 = &bias; var trig_ptr: [*]f32 = &trig;
+const pc = @import_module("counts.csl", .{ .B = B });
+fn f32s(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+fn words(p: [*]f16, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, p), .extent = n }); }
+
+const D1 = @get_input_queue(2); const TA = @get_input_queue(3); const TB = @get_input_queue(4); const V1 = @get_input_queue(5); const V2 = @get_input_queue(6);
+const T_OUT = @get_output_queue(2); const U1 = @get_output_queue(3); const U2 = @get_output_queue(4);
+const UT_D = @get_ut_id(2); const UT_T = @get_ut_id(3); const UT_A = @get_ut_id(4); const UT_B = @get_ut_id(5); const UT_1 = @get_ut_id(6); const UT_2 = @get_ut_id(7);
+const t_in = @get_local_task_id(8); const t_t = @get_local_task_id(9); const t_a = @get_local_task_id(10); const t_b = @get_local_task_id(11); const t_1 = @get_local_task_id(12); const t_2 = @get_local_task_id(13); const t_slice = @get_local_task_id(14);
+
+// ---- what comes from the cells ----
+const MOST: u16 = if (2 * HD > FF) 2 * HD else FF;
+var d: [B * MOST]f32 align(8) = @zeros([B * MOST]f32);
+var own: [B * 2 * HD]f16 align(8) = @zeros([B * 2 * HD]f16);          // k and v: [patch][k hd | v hd];  q: [dim][patch]
+var pa: [B * 2 * HD]f16 align(8) = @zeros([B * 2 * HD]f16);           // the others' thirds
+var pb: [B * 2 * HD]f16 align(8) = @zeros([B * 2 * HD]f16);
+var out1: [B * 6 * HD]f16 align(8) = @zeros([B * 6 * HD]f16);
+var out2: [B * FF]f16 align(8) = @zeros([B * FF]f16);
+var full1: bool = false; var full2: bool = false;
+var b32 = @zeros([MOST]f32);
+var junk = @zeros([1]f32);
+// Two activities share the line's batches. `intake` takes them off the line in their order, the own ones into d, the others into nothing; `work` turns or activates what is in d. (Tasks are started by transfers' ends only,
+// everything else is a call: activations do not count, and one too many looks like an end.)
+const At = struct { phase: u16, layer: u16, g: u16 };                  // a batch: phase 0 k and v, 1 q, 2 up, 3 merge, 4 over
+var nx: At = .{ .phase = 0, .layer = 0, .g = 0 }; var skip: u16 = 0;   // the next batch on the line; how many of the others' are on their way into nothing, 0: an own one is on its way into d
+var d_full: bool = false; var in_run: bool = false;
+var phase: u16 = 0; var layer: u16 = 0; var g: u16 = 0;                // the batch in d or in work
+var parts: u16 = 0;                                                    // transfers of the exchange of thirds that still run
+var busy: bool = false; var patch: u16 = 0;                            // the next patch of the batch in work
+fn width(f: u16) u16 { return if (f == 0) 2 * HD else (if (f == 1) HD else FF); }
+fn home(k: u16) u16 { return (k * B / H) % 3; }
+fn biases() void {
+  const at: u16 = if (phase == 0) 0 else (if (phase == 1) 2 * HD else 3 * HD);
+  const n = width(phase);
+  if (phase == 3) { @fmovs(f32s(&b32, n), 0.0); return; }
+  const to = @ptrcast([*]u16, &b32);
+  @mov16(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &to[1]), .extent = n, .stride = 2 }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &bias[layer * NB + at]), .extent = n }));
+}
+noinline fn intake() void {
+  if (in_run or nx.phase == 4) { return; }
+  const r = pc.low(); const m = nx.g % R;
+  const left = (if (nx.phase == 3) pc.nt else pc.nb) - nx.g;
+  skip = if (m <= r) r - m else R + r - m;
+  if (skip > left) { skip = left; }
+  const n = B * width(nx.phase);
+  if (skip != 0) {
+    @fmovs(@set_dsd_length(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> junk[0] }), skip * n), @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = D1 }), skip * n), .{ .async = true, .ut_id = UT_D, .activate = t_in });
+  } else {
+    if (d_full) { return; }
+    @fmovs(f32s(&d, n), @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = D1 }), n), .{ .async = true, .ut_id = UT_D, .activate = t_in });
+  }
+  in_run = true;
+}
+task came() void {
+  in_run = false;
+  if (skip == 0) { d_full = true; phase = nx.phase; layer = nx.layer; g = nx.g; }
+  nx.g += if (skip == 0) 1 else skip;
+  if (nx.g == (if (nx.phase == 3) pc.nt else pc.nb)) {           // the next phase
+    nx.g = 0;
+    if (nx.phase == 2) { nx.layer += 1; }
+    nx.phase = if (nx.phase == 2) (if (nx.layer < LAYERS) 0 else 3) else nx.phase + 1;
+  }
+  intake();
+  work();
+}
+noinline fn work() void {
+  if (!d_full or busy or parts != 0 or (if (phase >= 2) full2 else full1)) { return; }
+  busy = true; patch = 0;
+  biases();
+  @activate(t_slice);
+}
+task slice() void {
+  if (phase >= 2) { activate(patch); } else { turn(patch); }
+  patch += 1;
+  if (patch != B) { @activate(t_slice); return; }
+  busy = false; d_full = false;
+  if (phase >= 2) { full2 = true; line2(); }
+  else {
+    parts = 3; w_phase = phase; w_g = g;
+    const n = B * width(phase) / 2;
+    @mov32(@set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = T_OUT }), n), words(&own, n), .{ .async = true, .ut_id = UT_T, .activate = t_t });
+    @mov32(words(&pa, n), @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = TA }), n), .{ .async = true, .ut_id = UT_A, .activate = t_a });
+    @mov32(words(&pb, n), @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = TB }), n), .{ .async = true, .ut_id = UT_B, .activate = t_b });
+  }
+  intake();
+}
+var w_phase: u16 = 0; var w_g: u16 = 0;              // the batch whose thirds are exchanged: d may hold the next one already
+fn part() void {
+  parts -= 1;
+  if (parts != 0) { return; }
+  if (w_phase == 1 or home(w_g) == T) { together(); full1 = true; line1(); }
+  work();
+}
+task part_t() void { part(); }
+task part_a() void { part(); }
+task part_b() void { part(); }
+noinline fn activate(b: u16) void {
+  const x = @ptrcast([*]f32, &d[b * FF]);
+  @fadds(f32s(x, FF), f32s(x, FF), f32s(&b32, FF));
+  act.run(x);
+  @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &out2[b]), .extent = FF, .stride = B }), f32s(x, FF));
+}
+
+// ---- rotary positions ----
+const FIRST_PAIR: u16 = T * HP;
+const BY_COLUMN: u16 = if (FIRST_PAIR >= PAIRS / 2) 0 else (if (PAIRS / 2 - FIRST_PAIR > HP) HP else PAIRS / 2 - FIRST_PAIR);
+var ta = @zeros([HP]f32); var tb = @zeros([HP]f32);
+fn rotate(x: [*]f32, first: u16, n: u16, table: u16, a: u16) void {        // the pairs first .. first + n - 1 of a third by the angles a of a table
+  const xa = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &x[2 * first]), .extent = n, .stride = 2 });
+  const xb = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &x[2 * first + 1]), .extent = n, .stride = 2 });
+  const co = f32s(@ptrcast([*]f32, &trig[(table * 16 + a) * HP + first]), n);
+  const si = f32s(@ptrcast([*]f32, &trig[((table + 1) * 16 + a) * HP + first]), n);
+  const u = f32s(&ta, n); const v = f32s(&tb, n);
+  @fmuls(u, xb, si);                                 // b sin
+  @fmuls(v, xa, si);                                 // a sin
+  @fmuls(xa, xa, co); @fsubs(xa, xa, u);
+  @fmuls(xb, xb, co); @fadds(xb, xb, v);
+}
+noinline fn place(x: [*]f32, first: u16, n: u16, a: u16) void { rotate(x, first, n, 0, a / 16); rotate(x, first, n, 2, a % 16); }
+noinline fn turn(b: u16) void {
+  const n = width(phase); const columns = @as(u16, pc.pic[1]);
+  const x = @ptrcast([*]f32, &d[b * n]);
+  @fadds(f32s(x, n), f32s(x, n), f32s(&b32, n));
+  const p = g * B + b;
+  if (p != 0) {                                      // the class token does not turn; patches count from 1
+    const t = (p - 1) / 4; const s = (p - 1) % 4;
+    const tr = t / columns;
+    if (BY_COLUMN > 0) { place(x, 0, BY_COLUMN, 2 * (t - tr * columns) + s % 2 + 1); }
+    if (BY_COLUMN < HP) { place(x, BY_COLUMN, HP - BY_COLUMN, 2 * tr + s / 2 + 1); }
+  }
+  if (phase == 0) { @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &own[b * 2 * HD]), .extent = 2 * HD }), f32s(x, 2 * HD)); }
+  else { @fmuls(f32s(x, HD), f32s(x, HD), SCALE); @fs2h(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &own[b]), .extent = HD, .stride = B }), f32s(x, HD)); }
+}
+fn third(k: u16) [*]f16 { return if (k == T) &own else (if ((k == 0) or (k == 1 and T == 0)) &pa else &pb); }
+noinline fn together() void {
+  for (@range(u16, 3)) |k| {
+    const from = third(k);
+    if (w_phase == 1) { @mov32(words(@ptrcast([*]f16, &out1[k * HD * B]), HD * B / 2), words(from, HD * B / 2)); }
+    else {                                           // [patch][k of the head | v of the head]
+      for (@range(u16, 2)) |i| {
+        var b: u16 = 0;
+        while (b < B) : (b += 1) {
+          @mov16(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &out1[(6 * b + 3 * i + k) * HD]), .extent = HD }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &from[(2 * b + i) * HD]), .extent = HD }));
+        }
+      }
+    }
+  }
+}
+
+// ---- the first line north: k and v of the batches that live in this column, q of all ----
+var l1_layer: u16 = 0; var l1_q: bool = false; var l1_g: u16 = 0; var l1_own: bool = false; var l1_run: bool = false;
+task gone1() void {
+  l1_run = false;
+  const own_one = l1_own;
+  if (own_one) { full1 = false; l1_g += 1; }
+  line1();
+  if (own_one) { work(); }
+}
+noinline fn line1() void {
+  if (l1_run) { return; }
+  while (l1_layer < LAYERS) {
+    if (l1_g == pc.nb) { l1_g = 0; if (l1_q) { l1_layer += 1; } l1_q = !l1_q; continue; }
+    const who = l1_g % R; const r = pc.low();
+    if ((!l1_q and home(l1_g) != T) or who < r) { l1_g += 1; continue; }
+    var n = if (l1_q) B * 3 * HD / 2 else B * 3 * HD;
+    l1_own = who == r;
+    if (l1_own) { if (!full1) { return; } }
+    else {                                           // all that comes from the rows below in this round
+      var k: u16 = 0;
+      while (l1_g < pc.nb and l1_g % R > r) : (l1_g += 1) { if (l1_q or home(l1_g) == T) { k += 1; } }
+      n *= k;
+    }
+    const out = @set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = U1 }), n);
+    if (l1_own) {
+      @mov32(out, words(&out1, n), .{ .async = true, .ut_id = UT_1, .activate = t_1 });
+    } else if (!LAST) { @mov32(out, @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = V1 }), n), .{ .async = true, .ut_id = UT_1, .activate = t_1 }); }
+    l1_run = true;
+    return;
+  }
+}
+
+// ---- the second line north: the patches, the activations of every layer, the merge's ----
+var l2_part: u16 = 0; var l2_g: u16 = 0; var l2_own: bool = false; var l2_run: bool = false;        // part 0: patches, 1 .. LAYERS, LAYERS + 1: merge
+const PASS: u16 = 32767 / (PIX * B / 2);              // batches of patches in one transfer, at most
+task gone2() void {
+  l2_run = false;
+  const own_one = l2_own;
+  if (own_one) { full2 = false; l2_g += 1; }
+  line2();
+  if (own_one) { work(); }
+}
+noinline fn line2() void {
+  if (l2_run) { return; }
+  while (l2_part <= LAYERS + 1) {
+    const all = if (l2_part == 0) pc.np else (if (l2_part <= LAYERS) pc.nb else pc.nt);
+    if (l2_g == all) { l2_g = 0; l2_part += 1; continue; }
+    const who = l2_g % R; const r = pc.low();
+    if (l2_part != 0 and who < r) { l2_g += 1; continue; }
+    var n = if (l2_part == 0) PIX * B / 2 else FF * B / 2;
+    l2_own = l2_part != 0 and who == r;
+    if (l2_own) { if (!full2) { return; } }
+    else {                                           // the patches; or all that comes from the rows below in this round
+      var k = if (l2_part == 0) PASS else R - who;
+      if (k > all - l2_g) { k = all - l2_g; }
+      l2_g += k; n *= k;
+    }
+    const out = @set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = U2 }), n);
+    if (l2_own) {
+      @mov32(out, words(&out2, n), .{ .async = true, .ut_id = UT_2, .activate = t_2 });
+    } else { @mov32(out, @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = V2 }), n), .{ .async = true, .ut_id = UT_2, .activate = t_2 }); }
+    l2_run = true;
+    return;
+  }
+}
+
+// ---- start ----
+fn f_init(op: i16) void { sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  if (pc.new()) {
+    nx = .{ .phase = 0, .layer = 0, .g = 0 }; d_full = false;
+    l1_layer = 0; l1_q = false; l1_g = 0; l2_part = 0; l2_g = 0;
+    full1 = false; full2 = false; busy = false;
+    intake(); line1(); line2();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @bind_local_task(came, t_in); @bind_local_task(part_t, t_t); @bind_local_task(part_a, t_a); @bind_local_task(part_b, t_b); @bind_local_task(gone1, t_1); @bind_local_task(gone2, t_2); @bind_local_task(slice, t_slice);
+  @initialize_queue(D1, .{ .color = @get_color(c.d1) }); @initialize_queue(TA, .{ .color = @get_color(c.t_a) }); @initialize_queue(TB, .{ .color = @get_color(c.t_b) });
+  if (!LAST) { @initialize_queue(V1, .{ .color = @get_color(c.u1_in) }); }
+  @initialize_queue(V2, .{ .color = @get_color(c.u2_in) });
+  @initialize_queue(T_OUT, .{ .color = @get_color(c.t_out) }); @initialize_queue(U1, .{ .color = @get_color(c.u1_out) }); @initialize_queue(U2, .{ .color = @get_color(c.u2_out) });
+  @export_symbol(bias_ptr, "bias"); @export_symbol(trig_ptr, "trig"); @export_symbol(pc.pic_ptr, "pic"); @export_symbol(pc.place_ptr, "place"); @export_symbol(f_init); @export_symbol(f_run);
+}

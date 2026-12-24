@@ -29,13 +29,15 @@ directory has the licence text and a note of the origin.
 | Directory | What | Origin |
 |---|---|---|
 | `models/qwen38/reference/sources/` | `modeling_qwen3_5.py`, `cache_utils.py`, `activations.py` | Transformers at commit 27166ea0 (URLs and sha256 in `SOURCE.json`) |
-| `models/inkling2_mini/ref/official/` | `modeling_inkling2_loop.py` | Transformers main of 2026-12-03 (sha256 in its README) |
+| `models/inkling2_mini/ref/official/` | `modeling_inkling2_loop.py` | Transformers main of 2026-12-03 (sha256 in its README). The image encoder came later: `tests/check_vision.py` compares with an installed Transformers of commit `96b513c3e7079de111768b5b3bfec7c424114d5d` (2026-12-18), which is not in this repository |
 | `models/muse/ref/official/` | the model's and the drafter's configuration, modelling and modular files; two excerpts of the DFlash candidate generator and cache; `config.json`, `generation_config.json`, `assistant_config.json` | Transformers 5.15.0.dev0 and the model repositories (`NOTICE.md`) |
 
 ## Data in the records
 
 * The long test prompts in the models' `evidence/` are built from Python's documentation and standard-library sources (PSF License), stored as token ids; some records
   quote short passages of them. Inkling 2 Mini's long prompts (`models/inkling2_mini/tests/long`) are source files of this project's own engines.
+* `models/inkling2_mini/evidence/images/` holds the wafer's own answers to 200 questions of [MMStar](https://huggingface.co/datasets/Lin-Chen/MMStar) (arXiv 2403.20330) as token ids, with the questions' index in that dataset, not the questions, their solutions or the images; `tests/bench_images.py` builds
+  the questions from the dataset itself. The images of the service's tests are drawn by the tests.
 * `disaggregation/sim/loads*/` are sampled from public agent traces: TraceLab and GitHub Copilot (CC BY 4.0) and Mooncake's ToolAgent trace (Apache 2.0); the
   attribution is in [disaggregation/docs/sizing.md](disaggregation/docs/sizing.md). The traces themselves are fetched by `disaggregation/data/get_traces.sh`.
 * `disaggregation/data/gpu/b1-answers-001.json.gz` holds GPT-OSS-120B's answers to SPEED-Bench questions, with the questions' ids, categories and source URLs, not their text.

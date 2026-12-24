@@ -1,0 +1,30 @@
+// norm.csl: the end of the stream column: from the sums of x and x x of a batch's patches to their means and 1 / sqrt(variance + eps), back up the column (docs/encoder.md). It knows nothing of images: a batch in, a batch out.
+param memcpy_params;
+param B: u16; param INV: f32; param EPS: f32;        // INV: 1 / hidden size
+param c;                             // colors: .n_in .nu
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const fm = @import_module("../../csl/lib/fmath.csl");
+var s: [2 * B]f32 align(8) = @zeros([2 * B]f32);
+const all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{2 * B} -> s[i] });
+const t_in = @get_local_task_id(8); const t_out = @get_local_task_id(9);
+fn next() void { @fmovs(all, @get_dsd(fabin_dsd, .{ .extent = 2 * B, .input_queue = @get_input_queue(2) }), .{ .async = true, .ut_id = @get_ut_id(2), .activate = t_in }); }
+task got() void {
+  for (@range(u16, B)) |b| {
+    const m = s[b] * INV;
+    const q = s[B + b] * INV;
+    const mm = m * m;
+    const v = q - mm;
+    s[b] = m;
+    s[B + b] = fm.rsqrt(v + EPS);
+  }
+  @fmovs(@get_dsd(fabout_dsd, .{ .extent = 2 * B, .output_queue = @get_output_queue(2) }), all, .{ .async = true, .ut_id = @get_ut_id(2), .activate = t_out });
+}
+task gone() void { next(); }
+var armed: bool = false;
+fn f_init(op: i16) void { if (!armed) { armed = true; next(); } sys_mod.unblock_cmd_stream(); }
+fn f_run() void { sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(got, t_in); @bind_local_task(gone, t_out);
+  @initialize_queue(@get_input_queue(2), .{ .color = @get_color(c.n_in) }); @initialize_queue(@get_output_queue(2), .{ .color = @get_color(c.nu) });
+  @export_symbol(f_init); @export_symbol(f_run);
+}

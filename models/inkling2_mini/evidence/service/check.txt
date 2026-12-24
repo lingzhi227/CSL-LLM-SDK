@@ -20,7 +20,6 @@ ok    reasoning_effort 0
 ok    reasoning_effort 0.35
 ok    special tokens in a message are plain text
 ok    tools, a call and its result reach the prompt
-ok    refused: an image: 400 cannot render the messages: this service takes text only, not 'image_url'
 ok    refused: no messages: 400 messages must be a non-empty list of objects
 ok    refused: an unknown role: 400 cannot render the messages: unknown role 'narrator'
 ok    refused: a message without a role: 400 cannot render the messages: 'role' is missing
@@ -28,4 +27,18 @@ ok    refused: an unknown effort: 400 cannot render the messages: unknown reason
 ok    refused: a prompt that is too long: 400 the prompt has 217026 tokens, the wafer holds 217000
 ok    wrong key
 ok    reset
-30 checks, 0 wrong
+ok    an image: a token per tile of 40 x 40 pixels, and its message: {'prompt_tokens': 102, 'completion_tokens': 50, 'total_tokens': 152, 'prompt_tokens_details': {'cached_tokens': 0}} {'prompt_tokens': 102, 'cached_tokens': 0, 'prefill_s': 0.01537, 'decode_s': 0.06028, 'decode_tok_s': 812.9, 'total_s': 0.1394, 'images': 1, 'image_tokens': 80, 'encoder_s': 0.0361, 'first_token_s': 0.0755}
+ok    a second image: the first is on the chip: {'prompt_tokens': 164, 'cached_tokens': 151, 'prefill_s': 0.00133, 'decode_s': 0.05664, 'decode_tok_s': 865.2, 'total_s': 0.0962, 'images': 2, 'image_tokens': 81, 'encoder_s': 0.0165, 'first_token_s': 0.0397}
+ok    ids of image tokens: per picture, in reading order
+ok    the pictures of the record
+ok    a picture that is known already is not encoded again: {'prompt_tokens': 186, 'cached_tokens': 0, 'prefill_s': 0.02895, 'decode_s': 0.02359, 'decode_tok_s': 805.5, 'total_s': 0.0761, 'images': 2, 'image_tokens': 160, 'encoder_s': 0.0, 'first_token_s': 0.0515}
+ok    an image from a tool
+ok    refused: a file that is no picture: 400 {'error': {'message': 'cannot render the messages: cannot read the image: cannot identify image file <_io.BytesIO object at 0x7f1d69dcf470>', 'type': 'invalid_request_error', 'code': 'invalid_request'}}
+ok    refused: an address: 400 {'error': {'message': 'cannot render the messages: this service does not fetch images from the network: send the image itself, as a data: URL', 'type': 'invalid_request_error', 'code': 'invalid_request'}}
+ok    refused: not base64: 400 {'error': {'message': "cannot render the messages: an image's data: URL is not base64: Only base64 data is allowed", 'type': 'invalid_request_error', 'code': 'invalid_request'}}
+ok    refused: no url: 400 {'error': {'message': 'cannot render the messages: an image part needs image_url with a url', 'type': 'invalid_request_error', 'code': 'invalid_request'}}
+ok    refused: too many pixels: 400 {'error': {'message': 'cannot render the messages: the image has 4097 x 20 pixels, more than 4096 on a side: send it smaller', 'type': 'invalid_request_error', 'code': 'invalid_request'}}
+ok    refused: an image from the model: 400 {'error': {'message': 'cannot render the messages: images are taken in user and tool messages only', 'type': 'invalid_request_error', 'code': 'invalid_request'}}
+ok    refused: sound: 400 {'error': {'message': "cannot render the messages: this service takes text and images, not 'input_audio'", 'type': 'invalid_request_error', 'code': 'invalid_request'}}
+ok    the service goes on
+43 checks, 0 wrong

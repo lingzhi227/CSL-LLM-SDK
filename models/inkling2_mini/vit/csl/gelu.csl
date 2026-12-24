@@ -1,0 +1,28 @@
+// gelu.csl: x[i] = x[i] Phi(x[i]) for N f32, Phi the normal distribution: 1 / (1 + 2^-L(x)), L an odd polynomial (3e-6 absolute, vit/twin.py gelu). No fabric, no tasks.
+param N: u16;
+const e = @import_module("../../csl/lib/vexp2.csl", .{ .N = N });
+var c: [N]f32 align(16) = @zeros([N]f32);            // x cut at -6 and 6
+var z: [2 + N]f32 align(16) = @zeros([2 + N]f32);
+const cv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> c[i] });
+const zv = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{N} -> z[2 + i] });
+noinline fn run(x: [*]f32) void {
+  const xv = @get_dsd(mem1d_dsd, .{ .base_address = x, .extent = N });
+  const p = e.xv;
+  @fmaxs(cv, xv, -6.0);
+  @fsubs(cv, 0.0, cv); @fmaxs(cv, cv, -6.0);           // now minus x: 2^-L is wanted
+  @fmuls(zv, cv, cv);
+  @fmuls(p, zv, 3.210387969784819e-06);
+  @fadds(p, p, -8.790994164196613e-05); @fmuls(p, p, zv);
+  @fadds(p, p, -0.00036204689317242); @fmuls(p, p, zv);
+  @fadds(p, p, 0.10522997530040447); @fmuls(p, p, zv);
+  @fadds(p, p, 2.3020437767471154); @fmuls(p, p, cv);
+  e.exp2();
+  // 1 / (1 + 2^-L): a first guess from the high half of the bits, three Newton steps
+  @fadds(e.yv, e.yv, 1.0);
+  @fmovs(e.rv, 0.0);
+  const h = e.high(@ptrcast([*]f32, &e.r[2]));
+  @xor16(h, e.high(&e.y), @as(u16, 0xFFFF));
+  @add16(h, h, @as(u16, 0x7EF4));
+  e.newton(); e.newton(); e.newton();
+  @fmuls(xv, xv, e.rv);
+}

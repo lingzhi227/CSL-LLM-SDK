@@ -12,6 +12,8 @@ from ..host.engine import BACK, CLOCK, DONE, END, NEW, NEXT, NONE, SNAPSHOT, STA
 
 SPARE = 12                                                             # positions the text may be cut by without a snapshot (docs/pool.md, the way back)
 
+SLOT = 201068                                                          # the lowest id of an image vector's slot
+
 
 class StubStrip:
     class p: tokens_known = 1 << 18                                    # (the part of gen/vocab.py Vocab that Engine looks at)
@@ -22,6 +24,7 @@ class StubStrip:
         self.any = [r for r in records if not r.get("only")]
         self.whole = True                                              # the turn gives no output
         self.kept = None                                               # the text before the snapshot's position
+        self.slots = 0                                                 # image vectors that came
 
     def start_turn(self, prompt, max_new, position, before=(NONE, NONE), stops=(), wave=6, guesses=0, flags=0):
         assert self.counters()[DONE], "a turn is under way"
@@ -39,11 +42,16 @@ class StubStrip:
         ends = [i for i, t in enumerate(self.out) if t in stops]
         if ends: del self.out[ends[0] + 1:]
 
+    def put_vectors(self, x):
+        """as engine.Strip's: ids above the vocabulary"""
+        first = SLOT + self.slots; self.slots += len(x)
+        return first
+
     def tsc(self, k): return int((self.t0 + (k + 1) / self.speed) * CLOCK) & 0xFFFFFFFF             # of token k
 
     def counters(self):
         n = min(len(self.out), int((time.monotonic() - self.t0) * self.speed))
-        if self.halted: del self.out[n + 1:]; n = len(self.out); self.halted = False                # (the next token is the last one)
+        if self.halted: del self.out[n + 1:]; self.halted = False      # (the next token is the last one, at its own time: the counter never goes back)
         done = n == len(self.out)
         c = np.zeros(9, np.uint32)
         c[[NEW, DONE, START, NEXT, END]] = n, done, int(self.t0 * CLOCK) & 0xFFFFFFFF, len(self.text) + max(n - 1, 0), self.tsc(n - 1)

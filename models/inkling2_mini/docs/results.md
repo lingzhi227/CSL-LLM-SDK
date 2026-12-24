@@ -3,8 +3,8 @@
 Measured on ALCF's CS-3 systems, one WSE-3 each, clock 749 MHz. Speeds are the wafer's own: the driver PE stamps every token with its cycle counter. Decode is the rate
 from the first to the last generated token. Greedy decoding. The records are in [`evidence/`](../evidence/README.md).
 
-Everything here was measured with one program: the one that `tools/build.sh` generates and `program.json` records (content `aef8eca5...`). The run of record, `walk-release-r1` (2026-12-23), is
-a fresh clone of this repository, built by [its guide](running-on-alcf.md). The program had run before, during development; those runs have the same tokens and logits, bit for bit.
+Everything here was measured with one program: the one that `tools/build.sh` generates and `program.json` records (content `85010e75...`). The run of record, `walk-images-r1` (2026-12-23), started from a fresh clone of this
+repository, built and compiled by [its guide](running-on-alcf.md). The program had run before, during development; those runs have the same tokens and logits, bit for bit.
 
 ## Speed
 
@@ -13,22 +13,22 @@ five; made by `tests/make_prompts.py`). Each is answered plainly and then with g
 
 | Text | Prompt, tokens | Answer, tokens | Plain, tokens/s | With guesses, tokens/s | Guesses fed, right | Prompt, tokens/s | Hidden words |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `chat_lisbon` | 34 | 413 | 770 | 849 | 220, 43 | 4,356 |  |
-| `chinese_history` | 38 | 276 | 770 | 902 | 142, 44 | 4,714 |  |
-| `code_lru` | 39 | 811 | 770 | 967 | 597, 179 | 4,784 |  |
-| `json_tool` | 43 | 367 | 770 | 1,031 | 271, 100 | 4,631 |  |
-| `math_trains` | 84 | 1,500 | 766 | 1,008 | 1,250, 391 | 5,113 |  |
-| 8,000 tokens | 7,638 | 486 | 752 | 1,113 | 421, 170 | 5,461 | 5 of 5 |
-| 32,000 tokens | 31,738 | 472 | 726 | 1,105 | 430, 175 | 5,281 | 5 of 5 |
-| 64,000 tokens | 63,908 | 360 | 700 | 1,027 | 328, 126 | 5,069 | 5 of 5 |
-| 130,000 tokens | 129,772 | 454 | 650 | 942 | 419, 159 | 4,750 | 5 of 5 |
-| 200,000 tokens | 199,687 | 389 | 605 | 823 | 353, 119 | 4,462 | 5 of 5 |
+| `chat_lisbon` | 34 | 413 | 770 | 849 | 220, 43 | 4,357 |  |
+| `chinese_history` | 38 | 276 | 770 | 902 | 142, 44 | 4,712 |  |
+| `code_lru` | 39 | 811 | 770 | 967 | 597, 179 | 4,783 |  |
+| `json_tool` | 43 | 367 | 770 | 1,031 | 271, 100 | 4,633 |  |
+| `math_trains` | 84 | 1,500 | 766 | 1,008 | 1,250, 391 | 5,114 |  |
+| 8,000 tokens | 7,638 | 486 | 752 | 1,113 | 421, 170 | 5,428 | 5 of 5 |
+| 32,000 tokens | 31,738 | 472 | 726 | 1,105 | 430, 175 | 5,251 | 5 of 5 |
+| 64,000 tokens | 63,908 | 360 | 700 | 1,027 | 328, 126 | 5,025 | 5 of 5 |
+| 130,000 tokens | 129,772 | 454 | 650 | 942 | 419, 159 | 4,707 | 5 of 5 |
+| 200,000 tokens | 199,687 | 389 | 605 | 823 | 353, 119 | 4,418 | 5 of 5 |
 
 The answers with guesses are the plain ones, token for token and logit for logit, in all ten texts (a guess stays only if the model itself chose that token). Plain, a token takes 1.30 ms at the start and
 1.65 ms after 200,000 positions: the old pools of the full-attention layers have more to read. All other work does not depend on the position.
 
-Start-up in this run: the program (19,413 different PE images) was up 21 minutes after the job had its CS-3; the weights of the 14 regions and the vocabulary took 19 minutes more, because
-the chat service was loaded at the same time from the same user node, which was busy with other work. In the development run that loaded alone they took 4 minutes. Compile: 20 minutes on the cluster.
+Start-up in this run: the program (19,455 different PE images) was up 21 minutes after the job had its CS-3; the weights of the 14 regions, the image encoder and the vocabulary took 3 minutes more. When the user node is busy
+with other work the weights take longer (10 to 24 minutes in the development runs). Compile: 21 minutes on the cluster.
 
 ## Going back in a conversation
 
@@ -93,6 +93,53 @@ places. Lead of Hanoi over Quito in the raw logits (`evidence/shifted-text.json`
 The exact model itself changes its choice (at 500, 648 and 720), the wafer does at 0, 500 and 720; they choose the same in 17 of 19 texts, and the wafer's lead is off in both directions. The model is
 undecided at this place, and nothing points to a wrong place of the wafer. The token counts as failed all the same.
 
+## Images
+
+200 questions of MMStar, a benchmark of questions with four options about one image each (a fixed random part of its 1,500, `tests/bench_images.py`), each asked with thinking (`reasoning_effort` low) and without. The images make 8 to 4,266 tokens; 195 went through the
+encoder on the wafer, 5 are larger than its 963 tokens and had the CPU's vectors. The records are in [`evidence/images/`](../evidence/README.md).
+
+**Score.** With thinking the wafer answers **150 of 200** right, and so does the exact model (`tests/answer.py`: f32 on the CPU, with the exact encoder's vectors, its own greedy answers). They give the same letter in 188; both are right in 146, only the wafer in 4, only the exact model in 4.
+Without thinking the wafer has 143; the exact model did not run those.
+
+**Gate**, with the exact encoder's vectors on the reference's side, so the encoder on the wafer is judged as well:
+
+| Answers | Tokens | First choice | Within 0.5 | Failed (how far below the first choice) |
+|---|---:|---:|---:|---|
+| 200 with thinking | 44,156 | 43,657 | 494 | 5 (0.51 to 0.81) |
+| 200 without | 54,677 | 54,085 | 578 | 14 in 9 answers (0.51 to 0.83; one 1.80) |
+| **all** | **98,833** | **97,742** (98.9 %) | **1,072** | **19** |
+| the chat service, 17 short requests, 4 of them with images | 3,406 | 3,381 | 25 | 0 |
+
+Four of the 19 are in one answer (question 788 without thinking), the 1.80 among them.
+
+**The encoder's share.** For the same 13,242 tokens the median distance of the leads is 0.221 with the exact encoder's vectors and 0.245 with those of the encoder on the wafer; one token in a hundred is more than 2.7 and 2.9 away (`tests/encoder_share.py`). The rest is the language model's 16-bit arithmetic, as in the texts above.
+For the image of question 788 too: with thinking its first 31 tokens are 0.92 away with the exact vectors and 0.87 with the wafer's.
+
+**The reference is not one number.** The exact model on a GPU (the gate) and on the CPU (its own answers) agree in 177 of 179 questions. In one of the two others they differ by 3.4 in the logits from token 15 on, and the cause is known: in one application the eighth and the ninth expert of a position are 1.8e-7 apart, the last bit of
+f32, and GPU and CPU round to different sides. With this one choice turned the CPU gives the GPU's leads to three decimals. So a single token that fails by little says nothing about the engine; many tokens would.
+
+### Time to the first token
+
+195 questions about images whose encoder was the wafer's, one after the other in the run of record; medians in ms, as the host's clock saw them:
+
+| Image, tokens | Questions | Prompt, tokens | Preparing | Bytes to the wafer | Encoder | Vectors to the host | Vectors into the table | Prompt, to the first token | **All, ms** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 to 96 | 57 | 144 | 0.5 | 8.1 | 13 | 2.9 | 4.1 | 27 | **56** |
+| 100 to 198 | 115 | 196 | 0.7 | 11 | 25 | 5.4 | 7.0 | 36 | **86** |
+| 209 to 391 | 11 | 387 | 1.0 | 21 | 59 | 11 | 14 | 70 | **175** |
+| 432 to 714 | 9 | 612 | 1.6 | 27 | 112 | 18 | 21 | 110 | **288** |
+| 836 to 864 | 3 | 893 | 3.3 | 36 | 194 | 28 | 38 | 159 | **465** |
+
+The wafer's part is the same in every run (the encoder's cycles for an image differ by 0.03 % in the median and 0.9 % at most); the host's part is not: with the same questions a development run, on a busier user node, had 89, 126, 224, 363 and 534 ms.
+
+**In the chat service it depends on how busy the user node is.** In the acceptance below the first token came after 0.08 s (a new image of 100 tokens), 0.15 s (150) and 0.45 s (625, sent while another answer was being written). In a development run the same questions
+took 0.7 to 1.3 s, the encoder's step 0.5 to 1.0 s of it, with the usual times on the wafer itself. Most likely the host program waited: the user node gives all programs of one user 10 cores together, and they were used up by other work. Thirty polls of 1 ms took 43 ms there
+in the median and 322 at worst, 33 and 45 on a free machine. For a service that people use, keep that node free of other work.
+
+### Text beside the encoder
+
+The program with the encoder gives the same tokens and logits as the one without it, bit for bit, in all ten texts and in the recorded requests of the chat service, and the same speed.
+
 ## Twins
 
 `ref/region_engine.py`, `ref/pool_engine.py` and `ref/vocab_engine.py` repeat the PE programs in numpy, in the device's order of operations. The tests in `tests/` compare
@@ -103,13 +150,14 @@ checked against the reference model (`tests/check_twin.py`, `tests/make_pool.py`
 
 ## The chat service
 
-`serve/bin/inkling start --record ..` from the same clone, with the artifact of the run of record and `INKLING_POSITIONS=217000`. `tests/accept_service.py` (standard library only): **OK**, all 22 checks.
-`tests/check_service.py --url` against the running service: 30 checks, 0 wrong (its other checks need the numpy twin and run without a wafer).
+`serve/bin/inkling start --record ..` from a fresh clone, with the artifact of the run of record and `INKLING_POSITIONS=217000`, a load of its own (2026-12-24). `tests/accept_service.py --pictures` (standard library only): **OK**, all 31 checks.
+`tests/check_service.py --url --pictures` against the running service: 43 checks, 0 wrong (its other checks need the numpy twin and run without a wafer).
 
 | Part | What was checked | Result |
 |---|---|---|
-| talk-plain, 5 turns | from the second turn on only the last answer and the new question are read (35, 32, 69 and 56 tokens) | right answers; 894 to 1,055 tokens/s |
-| talk-think, 3 turns | the same with thinking (34 and 94 tokens read) | right answers; 962 to 1,003 tokens/s |
-| long, 3 turns | 30,836 tokens with three hidden codes, then two more questions | all three codes; the follow-ups read 60 and 26 tokens, not the text again; 917 to 1,117 tokens/s |
+| talk-plain, 5 turns | from the second turn on only the last answer and the new question are read (35, 32, 69 and 56 tokens) | right answers; 889 to 1,050 tokens/s |
+| talk-think, 3 turns | the same with thinking (34 and 94 tokens read) | right answers; 957 to 997 tokens/s |
+| long, 3 turns | 30,836 tokens with three hidden codes, then two more questions | all three codes; the follow-ups read 60 and 26 tokens, not the text again; 912 to 1,111 tokens/s |
 | tool | a call of `get_weather` for Zurich, then the answer from its result | right call, the answer uses the result |
 | leave | a client goes away in the middle of an answer | the next request answers |
+| pictures, 4 requests | two images one after the other, a question back to the first, an image of 625 tokens while another answer is being written; an address, no base64, no image | right answers, the first image is not read again; the other answer is whole; the three are refused with 400 and a reason |

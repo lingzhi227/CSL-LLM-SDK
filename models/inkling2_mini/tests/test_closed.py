@@ -5,7 +5,7 @@
 
 Random layers write random text, in which the lookup finds nothing: to have right guesses as well, a turn's prompt may repeat what the twin would write (REPEAT).
 The way back (docs/pool.md): some turns go back to the last snapshot, further than the convolutions' histories and the ring's spare slots reach. The twin knows nothing of snapshots: it reads the shortened text from the
-beginning. --no-back leaves the tag bit out: the same turns must then differ (is the test able to see the fault?).
+beginning. With the image encoder (gen/wafer.py --encoder) a picture is encoded beside every turn, by random weights, and must be exact as well. --no-back leaves the tag bit out: the same turns must then differ (is the test able to see the fault?).
 """
 import argparse
 import json
@@ -25,9 +25,13 @@ from models.inkling2_mini.host.wafer import WaferOnDevice                 # noqa
 from models.inkling2_mini.ref import vocab_engine as vref                 # noqa: E402
 from models.inkling2_mini.tests.make_vocab import Small                   # noqa: E402
 from models.inkling2_mini.tests.small_wafer import SmallWafer             # noqa: E402
+from models.inkling2_mini.vit import pack                                                      # noqa: E402
+from models.inkling2_mini.vit.tests import Picture                                             # noqa: E402
+from models.inkling2_mini.vit.twin import Twin                                                 # noqa: E402
 
 p = argparse.ArgumentParser()
 p.add_argument("--dir", required=True); p.add_argument("--threads", type=int, default=8); p.add_argument("--mode", choices=["sim", "hw"], default="sim"); p.add_argument("--artifact"); p.add_argument("--limit", type=float, default=30); p.add_argument("--no-back", action="store_true")
+p.add_argument("--no-pictures", action="store_true", help="leave the encoder alone, if the plan has one"); p.add_argument("--every", type=float, default=60, help="seconds between two lines about a turn that is not over")
 a = p.parse_args()
 w = plan_from_json(json.loads((Path(a.dir) / "plan.json").read_text()))
 m, voc = SmallWafer(w), Small(w.vocab)
@@ -65,7 +69,11 @@ try:
     s = engine.Strip(dev, w.vocab)
     m.load(wf.regions)
     s.load(lambda x, y: voc.emb[x:y], lambda x, y: voc.head[x:y], voc.wn, voc.scale, voc.count)
+    if wf.encoder:
+        enc = pack.random_weights(w.encoder.s); wf.encoder.load(enc)
+        etwin, rng = Twin(w.encoder.s, pack.packed(w.encoder.s, enc)), np.random.default_rng(3)
     wf.start()
+    pictures = wf.encoder and not a.no_pictures
     log("loaded")
     for name, prompt, new, wp, gm, flag in TURNS:
         if flag == "back": tw.go_back(mark); model.read(tw.text)
@@ -75,15 +83,22 @@ try:
         for i, t in enumerate(prompt[:-1] if new else prompt): model.step(t, pos + i)
         before = tuple(([vref.NONE] * 2 + tw.text)[:-3:-1])
         t = tw.turn(prompt, new, (), wp, gm)
+        if pictures: x = Picture(w.encoder.s, *(int(i) for i in rng.integers(1, 3, 2)), rng); x.start(wf.encoder)
         s.start_turn(prompt, new, pos, before, (), wp, gm, FLAGS[flag])
-        start = time.time()
+        start = said = time.time()
         while not (c := s.counters())[engine.DONE]:
             if time.time() - start > a.limit: log(str(s.state())); wf.state(np.zeros(1)); sys.exit("STALL")
+            if time.time() - said > a.every:
+                said = time.time(); log(f"{name}: {said - start:.0f} s, {s.state()}")
+                if pictures: log(f"encoder: [picture, start, end, batches of rows that came] {np.unique(wf.encoder.stats(), axis=0)[[0, -1]].tolist()}")
             time.sleep(.01)
         g = s.read_log(new) if new else np.zeros((0, 4), np.uint32)
         same = g[:, :3].tolist() == [[r[0], bits(r[1]), bits(r[2])] for r in t.results]
         count = not new or [int(c[i]) for i in (engine.WAVES, engine.GUESSES, engine.RIGHT)] == [t.waves, t.guesses, t.right]
         ok &= same and count
+        if pictures:
+            bad = int((wf.encoder.result(a.limit) != x.twin(etwin)).sum()); ok &= bad == 0
+            log(json.dumps(dict(picture=x.at, values_that_differ=bad, cycles=wf.encoder.cycles)))
         log(json.dumps(dict(turn=name, position=pos, tokens=len(g), same=same, counters=count, waves=t.waves, guesses=t.guesses, right=t.right, cycles_per_token=int(np.median(np.diff(g[:, 3].astype(np.int64)))) if new > 1 else 0)))
         if not same: log(f"got {g[:, :3].tolist()}\nwant {[[r[0], bits(r[1]), bits(r[2])] for r in t.results]}")
 finally: dev.stop()

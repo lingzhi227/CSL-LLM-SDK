@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """The chat service through its HTTP API and the terminal client: both channels, turns that find the earlier ones on the chip or go back to the checkpoint, a client that leaves, two requests at once, a full context, tools.
 
-    python models/inkling2_mini/tests/check_service.py --model MODEL --transcripts DIR                                              # no hardware: starts and stops `inkling start --stub` itself
-    python models/inkling2_mini/tests/check_service.py --model MODEL --url http://127.0.0.1:PORT --key-file KEY --record FILE       # a running service; FILE: what it got as --record
+    python models/inkling2_mini/tests/check_service.py --model MODEL --transcripts $PWD/models/inkling2_mini/tests/texts            # no hardware: starts and stops `inkling start --stub` itself
+    python models/inkling2_mini/tests/check_service.py --model MODEL --url http://127.0.0.1:PORT --key-file KEY --record FILE       # a running service; FILE: what it got as --record. It takes images: --pictures
 
 The service must have no other user meanwhile: it holds one conversation.
 """
 import argparse
+import base64
 import http.client
+import io
 import json
 import os
 import subprocess
@@ -18,12 +20,17 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import numpy as np
+
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
+from models.inkling2_mini import images                                 # noqa: E402
+from models.inkling2_mini.encoder import OnWafer                       # noqa: E402
 from models.inkling2_mini.host import engine                           # noqa: E402
 from models.inkling2_mini.serve.chat import Chat, dumps                # noqa: E402
 from models.inkling2_mini.serve.main import NAME                       # noqa: E402
 from models.inkling2_mini.serve.stub import StubStrip                  # noqa: E402
+from models.inkling2_mini.vit.shape import INKLING                     # noqa: E402
 
 BIN, HELD = ROOT / "models/inkling2_mini/serve/bin/inkling", 12000      # positions of the stand-in
 bad, done = [], 0
@@ -79,7 +86,8 @@ class Api:
         while self.call("/health")[1]["busy"]: time.sleep(0.02)
 
 
-def run(api, chat, record, stub):
+def run(api, chat, record, stub, sees=False):
+    """stub: the service has no CS-3. sees: it takes images"""
     last = lambda k=-1: json.loads(Path(record).read_text().splitlines()[k])
     top = api.call("/health")[1]["context"]["max"]
     cached = lambda r: r["timings"]["cached_tokens"]
@@ -150,7 +158,7 @@ def run(api, chat, record, stub):
 
     # ---- refused
     image = [dict(role="user", content=[dict(type="text", text="What is this?"), dict(type="image_url", image_url=dict(url="data:image/png;base64,AA=="))])]
-    for what, want, body in (("an image", "text only", dict(messages=image)), ("no messages", "messages", dict(messages=[])), ("an unknown role", "unknown role", dict(messages=[dict(role="narrator", content="x")])), ("a message without a role", "role", dict(messages=[dict(content="x")])),
+    for what, want, body in (*(() if sees else (("an image without an encoder", "text only", dict(messages=image)),)), ("no messages", "messages", dict(messages=[])), ("an unknown role", "unknown role", dict(messages=[dict(role="narrator", content="x")])), ("a message without a role", "role", dict(messages=[dict(content="x")])),
                              ("an unknown effort", "reasoning_effort", dict(messages=[user("x")], reasoning_effort="much")), ("a prompt that is too long", f"the wafer holds {top}", dict(messages=[user("word " * (top + 10))], max_tokens=5))):
         s, r = api.call("/v1/chat/completions", body)
         msg = r.get("error", {}).get("message", "")
@@ -176,7 +184,7 @@ def recorded(api, chat, src):
         d = json.loads(f.read_text())
         q = chat.tok.decode(d["prompt"]).split("<|message_user|><|content_text|>")[1].split("<|end_message|>")[0]
         r = api.chat([user(q)], reasoning_effort=d["effort"])
-        seen = [x.split("<|end_message|>")[0].split("|>", 1)[1] for x in d["text"].split("<|message_model|>")[1:]]
+        seen = [x.split("<|end_message|>")[0].split("|>", 1)[1] for x in d.get("text", chat.tok.decode(d["generated"])).split("<|message_model|>")[1:]]
         check(f"transcript {f.stem}", [r["reasoning"], r["content"]] == (seen + [""])[:2] and r["usage"]["completion_tokens"] == len(d["generated"]), f"{r['usage']} {r['finish']}")
     r = api.chat(WEATHER, tools=TOOLS)
     ok = r["finish"] == "tool_calls" and [(c["function"]["name"], c["function"]["arguments"]) for c in r["calls"]] == [("get_weather", dumps(dict(city="Bern")))] and not r["content"]
@@ -185,6 +193,49 @@ def recorded(api, chat, src):
     used = r["context"]["used"]
     r = api.chat(m, 100, tools=TOOLS)
     check("its result continues what is on the chip", r["timings"]["cached_tokens"] == used, f"{r['timings']['cached_tokens']}, used before {used}")
+
+
+def pictures(api, chat, record, png):
+    """images: png(width, height) -> a file's bytes"""
+    last = lambda k=-1: json.loads(Path(record).read_text().splitlines()[k])
+    part = lambda b, kind="png": dict(type="image_url", image_url=dict(url=f"data:image/{kind};base64," + base64.b64encode(b).decode()))
+    look = lambda *c: dict(role="user", content=[x if isinstance(x, dict) else dict(type="text", text=x) for x in c])
+    words = lambda m: len(chat.prompt([look(*(x for x in m["content"] if x["type"] == "text"))]))
+    a, b = png(400, 300), png(37, 23)
+    api.call("/v1/conversation/reset", {})
+    m = [look("What is this?", part(a))]
+    r = api.chat(m, 50)
+    t = r["timings"]
+    check("an image: a token per tile of 40 x 40 pixels, and its message", r["usage"]["prompt_tokens"] == words(m[0]) + 80 + 3 and (t["images"], t["image_tokens"]) == (1, 80) and 0 < t["encoder_s"] < t["first_token_s"], f"{r['usage']} {t}")
+    used = r["context"]["used"]
+    m += [model(r), look(part(b), "And this?")]
+    r = api.chat(m, 50)
+    check("a second image: the first is on the chip", r["timings"]["cached_tokens"] == used and r["timings"]["images"] == 2 and r["timings"]["image_tokens"] == 81, r["timings"])
+    p = [x for x in last()["prompt"] if x >= images.FIRST]
+    k, n = images.place(p[0])[0], images.place(p[-1])[0]                # (their numbers: a running service may have had pictures before)
+    check("ids of image tokens: per picture, in reading order", k != n and p == images.ids(k, 80) + images.ids(n, 1))
+    check("the pictures of the record", [(Path(str(record) + ".images") / str(x)).read_bytes() for x in (k, n)] == [a, b])
+    r = api.chat([look(part(a), part(a), "Are these the same?")], 20)
+    q = [x for x in last()["prompt"] if x >= images.FIRST]
+    check("a picture that is known already is not encoded again", q == 2 * images.ids(k, 80) and r["timings"]["encoder_s"] < 0.01 and r["timings"]["cached_tokens"] == 0, r["timings"])
+    r = api.chat([user("Draw."), dict(role="assistant", content=None, tool_calls=[dict(id="c", type="function", function=dict(name="draw", arguments="{}"))]), dict(role="tool", tool_call_id="c", content=[part(b)])], 5, tools=TOOLS)
+    check("an image from a tool", r["timings"]["images"] == 1)
+    refused = (("a file that is no picture", "cannot read the image", look(part(b"GIF89a, not really"))), ("an address", "does not fetch images", look(dict(type="image_url", image_url=dict(url="https://example.org/a.png")))),
+               ("not base64", "not base64", look(dict(type="image_url", image_url=dict(url="data:image/png;base64,@@@@")))), ("no url", "needs image_url", look(dict(type="image_url"))),
+               ("too many pixels", "more than 4096 on a side", look(part(png(4097, 20)))), ("an image from the model", "user and tool messages only", dict(role="assistant", content=[part(b)])), ("sound", "text and images", look(dict(type="input_audio"))))
+    for what, want, x in refused:
+        s, r = api.call("/v1/chat/completions", dict(messages=[x]))
+        check(f"refused: {what}", s == 400 and want in r["error"]["message"], f"{s} {r}")
+    check("the service goes on", api.chat([look("x", part(b))], 5)["end"])
+
+
+def png(w, h):
+    """a picture that no service has seen: one pixel is random"""
+    from PIL import Image
+    f, im = io.BytesIO(), Image.linear_gradient("L").resize((w, h)).convert("RGB")
+    im.putpixel((0, 0), tuple(os.urandom(3)))
+    im.save(f, "PNG")
+    return f.getvalue()
 
 
 def by_hand():
@@ -198,6 +249,26 @@ def by_hand():
     engine.STALL = .3
     try: e.turn([5], 3, ()); check("a wafer that gives nothing", False)
     except TimeoutError as x: check("a wafer that gives nothing is given up", "driver" in str(x))
+
+
+def which_encoder():
+    """encoder.OnWafer with a stand-in for the wafer's region: which pictures go where, and what a client hears if nobody takes one"""
+    class Region:
+        s, seconds, cycles, fault = INKLING, dict(encoder=.01), 1, 0.0
+        def encode(self, x, r, c, height, width): self.got = x.shape, r, c, height, width; return np.full((r * c, 2304), 2.0 + self.fault, np.float16)
+
+    def says(e, data):
+        try: return type(e(data)).__name__
+        except (ValueError, RuntimeError) as x: return f"{type(x).__name__}: {x}"
+    small, large, cpu = png(90, 41), png(1300, 1300), lambda data: "cpu"
+    e, alone = OnWafer(cpu), OnWafer()
+    check("no wafer yet: the CPU's encoder, or a message", e(small) == "cpu" and "not loaded" in says(alone, small), says(alone, small))
+    e.region = alone.region = Region()
+    v = e(small)
+    check("a picture for the wafer", v.shape == (6, 2304) and v.dtype == np.float32 and e.region.got == ((6, 40, 40, 3), 2, 3, 41, 90) and e.seconds.keys() == {"tiles", "encoder", "cycles"}, e.region.got)
+    check("one that is too large for it: the CPU's encoder, or a message", e(large) == "cpu" and says(alone, large).startswith("ValueError") and "smaller" in says(alone, large), says(alone, large))
+    e.region.fault = alone.region.fault = np.nan
+    check("a result that is no number: the CPU's encoder, or a message", e(small) == "cpu" and says(alone, small).startswith("RuntimeError"), says(alone, small))
 
 
 def with_stub(a, chat):
@@ -229,21 +300,42 @@ def with_stub(a, chat):
             check("inkling chat", r.returncode == 0 and r.stdout.count("on chip)") == 3 and "conversation cleared" in r.stdout, r.stdout[-300:] if r.returncode else "")
             r = inkling("status")
             check("inkling status", '"status": "ready"' in r.stdout and "request:" in r.stdout)
+        except Exception: print((d / "state/server.log").read_text()[-3000:]); raise
         finally: r = inkling("stop")
         check("inkling stop", r.returncode == 0 and "released" in r.stdout and "not running" in inkling("status").stdout, r.stdout.strip())
         log = (d / "state/server.log").read_text()
         check("no exception in the server's log", "Traceback" not in log, log[-2500:] if "Traceback" in log else "")
+        if a.encoder:                                                   # once more, with images
+            env["INKLING_ENCODER"] = a.encoder
+            r = inkling("start", "--stub", d / "replies", "--record", d / "images.jsonl")
+            try:
+                for _ in range(600):
+                    try:
+                        if api.call("/health")[1]["status"] == "ready": break
+                    except ConnectionError: pass
+                    time.sleep(0.1)
+                pictures(api, chat, d / "images.jsonl", png)
+            finally: inkling("stop")
+            log = (d / "state/server.log").read_text()
+            check("no exception in the log of the service with images", "Traceback" not in log, log[-2500:] if "Traceback" in log else "")
         check("the key is readable by its owner only", (d / "state/key").stat().st_mode & 0o77 == 0)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", required=True); p.add_argument("--transcripts"); p.add_argument("--url"); p.add_argument("--key-file"); p.add_argument("--record"); p.add_argument("--port", type=int, default=0)
+    p.add_argument("--encoder", help="with --transcripts: the image encoder's command (serve/main.py --encoder); needs Pillow here")
+    p.add_argument("--pictures", action="store_true", help="with --url and --record: the service takes images; needs Pillow here")
     a = p.parse_args()
     if bool(a.transcripts) == bool(a.url): p.error("--transcripts or --url")
+    if a.pictures and not (a.url and a.record): p.error("--pictures goes with --url and --record")
     chat = Chat(a.model)
+    if a.encoder: which_encoder()
     if a.transcripts: by_hand(); with_stub(a, chat)
-    else: run(Api(a.url, Path(a.key_file).read_text().strip() if a.key_file else ""), chat, a.record, False)
+    else:
+        api = Api(a.url, Path(a.key_file).read_text().strip() if a.key_file else "")
+        run(api, chat, a.record, False, a.pictures)
+        if a.pictures: pictures(api, chat, a.record, png)
     print(f"{done} checks, {len(bad)} wrong" + "".join(f"\n  {b}" for b in bad))
     sys.exit(bool(bad))
 

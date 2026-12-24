@@ -7,19 +7,25 @@ talk-plain, talk-think   five and three turns with one thinking setting each: fr
 long                     a text of about 30,000 tokens with three notes hidden in it, and two further questions: the text must not be read again
 tool                     a function call, and the answer from its result
 leave                    a client that goes away in the middle of an answer; the next request must work
+pictures (--pictures) two pictures in one conversation, a follow-up that does not read them again, wrong ones refused, a picture while another client's answer is being written
 Everything said is written to DIR/*.json. The tokens themselves are judged by tests/gate.py from the server's --record file. Ends with OK or WRONG.
 """
 import argparse
+import base64
 import http.client
 import json
+import re
 import pydoc_data.topics
 import sys
 import sysconfig
+import threading
 import time
+import zlib
 from pathlib import Path
 
 p = argparse.ArgumentParser()
 p.add_argument("--port", type=int, required=True); p.add_argument("--key-file", required=True); p.add_argument("--out", required=True); p.add_argument("--long", type=int, default=118000, help="characters of the long text")
+p.add_argument("--pictures", action="store_true"); p.add_argument("--only", default="", help="pictures: nothing else")
 a = p.parse_args()
 key, out, wrong = Path(a.key_file).read_text().strip(), Path(a.out), []
 out.mkdir(parents=True, exist_ok=True)
@@ -70,7 +76,52 @@ def talk(name, questions, system="You are a precise assistant.", expect=(), **mo
     return msgs
 
 
+def png(w, h, color):
+    """a PNG picture as a part of a message; color(x, y) -> (r, g, b)"""
+    chunk = lambda k, d: len(d).to_bytes(4, "big") + k + d + zlib.crc32(k + d).to_bytes(4, "big")
+    rows = b"".join(b"\0" + bytes(v for x in range(w) for v in color(x, y)) for y in range(h))
+    data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", w.to_bytes(4, "big") + h.to_bytes(4, "big") + bytes((8, 2, 0, 0, 0))) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+    return dict(type="image_url", image_url=dict(url="data:image/png;base64," + base64.b64encode(data).decode()))
+
+
+def refused(url):
+    c = http.client.HTTPConnection("127.0.0.1", a.port, timeout=60)
+    c.request("POST", "/v1/chat/completions", json.dumps(dict(model="x", messages=[dict(role="user", content=[dict(type="image_url", image_url=dict(url=url)), dict(type="text", text="What is this?")])])), {"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    r = c.getresponse(); return r.status, json.loads(r.read())["error"]["message"]
+
+
+def pictures():
+    text = lambda t: dict(type="text", text=t)
+    halves = png(600, 400, lambda x, y: (220, 20, 20) if x < 300 else (20, 40, 220))
+    disc = png(400, 400, lambda x, y: (250, 200, 0) if (x - 200) ** 2 + (y - 200) ** 2 < 120 ** 2 else (255, 255, 255))
+    msgs, log = [], []
+    for name, content, words, new in (("halves", [halves, text("Which color is the left half of this picture, and which color is the right half?")], ("red", "blue"), 1),
+                                      ("disc", [disc, text("And what shape do you see in this one, in which color?")], ("circle", "yellow"), 1), ("back", [text("Which of the two pictures had red in it, the first or the second?")], ("first",), 0)):
+        msgs.append(dict(role="user", content=content))
+        m, last = ask(msgs, reasoning_effort="none", max_tokens=400)
+        msgs.append(dict(role="assistant", content=m["content"])); log.append(dict(name=name, answer=m["content"], **last))
+        t = last["timings"]
+        print(f"picture {name}: {t}: {m['content'][:200]!r}", flush=True)
+        said = m["content"].lower().replace("disc", "circle").replace("disk", "circle").replace("gold", "yellow").replace("round", "circle")
+        check(all(w in said for w in words), f"picture {name}: says {', '.join(words)}")
+        if name == "back": check(t["prompt_tokens"] - last["usage"]["prompt_tokens_details"]["cached_tokens"] < 80, "the follow-up does not read the pictures again")
+    for url, word in (("https://example.com/a.png", "fetch"), ("data:image/png;base64,!!", "base64"), ("data:image/png;base64," + base64.b64encode(b"no picture").decode(), "image")):
+        status, message = refused(url)
+        check(status == 400 and word in message, f"refused with {status}: {message[:120]}")
+    got = {}
+    other = threading.Thread(target=lambda: got.update(a=ask([dict(role="user", content="Count from 1 to 200, separated by commas.")], reasoning_effort="none", max_tokens=1200)[0]["content"]))
+    other.start(); time.sleep(.3)
+    m, last = ask([dict(role="user", content=[png(1000, 1000, lambda x, y: (30, 160, 60) if (x // 250 + y // 250) % 2 else (240, 240, 240)), text("Is this a photo of a person or a pattern of squares?")])], reasoning_effort="none", max_tokens=300)
+    other.join()
+    print(f"picture beside another answer: {last['timings']}: {m['content'][:200]!r}", flush=True)
+    check("squares" in m["content"].lower() or "pattern" in m["content"].lower(), "a picture of 625 tokens, sent while another answer was being written")
+    check([int(v) for v in re.findall(r"\d+", got["a"])] == list(range(1, 201)), "the other answer is whole: 1 .. 200")
+    (out / "pictures.json").write_text(json.dumps(log, indent=1, ensure_ascii=False) + "\n")
+
+
 t0 = time.time()
+if a.pictures: pictures()
+if a.only == "pictures": print("OK" if not wrong else f"WRONG: {wrong}"); sys.exit(bool(wrong))
 talk("talk-plain", ["Name three rivers in Europe and the sea each one flows into.", "Which of them is the longest?", "Write a Python dictionary with the three names and their lengths in km.",
                     "Sort it by length, longest first, in one line of code.", "What was the first question I asked you?"], expect=((), (), (), ("sorted",), ("three rivers",)), reasoning_effort="none", max_tokens=800)
 talk("talk-think", ["A train leaves at 9:40 and arrives at 13:05. How long is the journey?", "It stops four times for six minutes. How long does it move?", "It covers 420 km. What is its average speed while it moves, in km/h, to one decimal?"],

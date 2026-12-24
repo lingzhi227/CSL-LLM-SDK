@@ -17,6 +17,7 @@ import torch
 import torch.nn.functional as F
 
 from ..config import MINI, Config
+from ..images import FIRST
 
 BF = torch.bfloat16
 
@@ -26,6 +27,7 @@ class Weights:
 
     def __init__(self, ck, cfg: Config = MINI):
         self.ck, self.cfg, self._t = ck, cfg, {}
+        self.vector = None                                      # (id) -> [D], what an image token (images.py) stands for
 
     def __call__(self, name):
         if name not in self._t: self._t[name] = torch.from_numpy(np.ascontiguousarray(self.ck.f32(name)))
@@ -193,6 +195,11 @@ class Model:
     # ---- one layer application ----
     def layer(self, a, l, h, states, messages):
         """h: the current block's sum; states: the finished blocks, normalised (a list, extended here at a block boundary). -> h"""
+        h, x = self.before(a, l, h, states, messages)
+        return self.behind(a, l, h, self.experts(x, l, a))
+
+    def before(self, a, l, h, states, messages):
+        """the layer up to its experts (ref/far.py runs these for many texts at once). -> h, the experts' input"""
         c, n = self.cfg, f"layers.{l}."
         full, boundary = l in c.GLOBAL, l % c.BLOCK == 0
         self.looped = messages is not None                                                                    # a later pass of the loop
@@ -215,9 +222,11 @@ class Model:
         u, p = self.mix(states, h, self.w(f"attn_res.mlp_queries.{l}")); self.tr.log("p_mlp", a, p)
         u = u[:, 0] if messages is None else self.gate(u, m, a, n + "controllers.mlp", 0, 3)
         self.tr.log("x_exp", a, lambda: self.w(n + "mlp_norm.weight") * u)
-        y = self.experts(self.norm(u, n + "mlp_norm.weight"), l, a)
+        return h, self.norm(u, n + "mlp_norm.weight")
+
+    def behind(self, a, l, h, y):
         self.tr.log("mlp_total", a, y)
-        y = self.sconv(y, a, "mlp", n + "mlp_sconv.weight")
+        y = self.sconv(y, a, "mlp", f"layers.{l}.mlp_sconv.weight")
         self.tr.log("mlp_out", a, y)
         return self.r(h + y)
 
@@ -234,7 +243,13 @@ class Model:
         return f
 
     # ---- the model ----
-    def embed(self, ids): return self.norm(self.w.rows("embed.weight", ids), "embed_norm.weight")
+    def embed(self, ids):
+        """an image's vectors take the place of embeddings as they are: the norm of the embedding does not see them"""
+        ids = np.asarray(ids)
+        h = self.norm(self.w.rows("embed.weight", np.where(ids < FIRST, ids, 0)), "embed_norm.weight")
+        at = np.nonzero(ids >= FIRST)[0]
+        if len(at): h[torch.from_numpy(at).to(h.device)] = self.r(torch.as_tensor(np.stack([self.w.vector(int(t)) for t in ids[at]])).to(h))
+        return h
 
     @torch.inference_mode()
     def hidden(self, ids):

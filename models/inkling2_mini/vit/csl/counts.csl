@@ -1,0 +1,16 @@
+// counts.csl: what a picture means for a PE (docs/encoder.md). The host sends `pic` and nothing else: [number of the picture | tiles << 16, columns of tiles (rows `turn` only)]; `place`, loaded once, says where the PE is.
+// So a picture costs the 26,000 PEs one word each. The counts: batches with the class token, of patches, of tiles (vit/shape.py counts).
+param B: u16;
+var pic = @zeros([2]u32); var place = @zeros([1]u32);
+var pic_ptr: [*]u32 = &pic; var place_ptr: [*]u32 = &place;
+var seen: u32 = 0;
+var tiles: u16 = 0; var nb: u16 = 0; var np: u16 = 0; var nt: u16 = 0;
+fn new() bool {                                      // is there a picture that has not been started?
+  if (pic[0] == seen) { return false; }
+  seen = pic[0];
+  tiles = @as(u16, seen >> 16);
+  nb = (4 * tiles + B) / B; np = (4 * tiles + B - 1) / B; nt = (tiles + B - 1) / B;
+  return true;
+}
+fn low() u16 { return @as(u16, place[0] & 0xFFFF); }
+fn high() u16 { return @as(u16, place[0] >> 16); }

@@ -6,10 +6,10 @@
 set -eu
 cd "$(dirname "$0")/../../.."
 PY=${PYTHON:-python3}
-$PY -m models.inkling2_mini.gen.wafer --strip --out hw/inkling2_mini
+$PY -m models.inkling2_mini.gen.wafer --strip --encoder --out hw/inkling2_mini
 $PY framework/tools/compile_key.py models/inkling2_mini
 if [ "${1:-}" = --link ]; then
   # the same PE programs without the hand-off routes (routes do not change a PE's memory; the link check does not read the routes' loops over corner tables)
-  $PY -m models.inkling2_mini.gen.wafer --strip --no-ways --out hw/inkling2_mini-link
+  $PY -m models.inkling2_mini.gen.wafer --strip --encoder --no-ways --out hw/inkling2_mini-link
   $PY framework/tools/mini_link.py hw/inkling2_mini-link/layout.csl --min-stack 512
 fi

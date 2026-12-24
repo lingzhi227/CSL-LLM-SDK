@@ -4,6 +4,7 @@ Expert matrices, w13 (gate and up, interleaved rows: gate of channel c is row 2 
   layers 0 .. 19   NVFP4: 4-bit E2M1 codes, the even element in the low nibble; one E4M3 scale per 16 inputs of a row; one f32 factor per expert, amax / denominator
   layers 20 .. 23  MXFP8: E4M3 codes; one power of two per 32 inputs of a row
 Everything else is BF16, but the mixing queries and the router's biases (F32)."""
+import copy
 import json
 import struct
 from pathlib import Path
@@ -33,6 +34,11 @@ class Checkpoint:
             self.hdr = json.loads(h.read(n))
         self.hdr.pop("__metadata__", None)
         self.base, self.mm, self.p = 8 + n, np.memmap(path, np.uint8, "r"), prefix
+
+    def part(self, prefix):
+        """the same file, tensors of another prefix"""
+        c = copy.copy(self); c.p = prefix
+        return c
 
     def has(self, name): return self.p + name in self.hdr
 

@@ -1,0 +1,42 @@
+// pixels.csl: tiles from the host on their way to the cells (docs/encoder.md): a column's share of the bytes of CAP batches of patches. The PE sends its own batches north as f16, then those of the PEs behind it.
+// Host symbols: px (bytes): [batch][value PIX][patch B];  pic, place (counts.csl): place = own row
+param memcpy_params;
+param PIX: u16; param B: u16; param CAP: u16;
+param LAST: bool;                    // nothing behind it
+param c;                             // colors: .v_in .v_out
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const BATCH: u16 = PIX * B;
+var px: [CAP * (BATCH / 2)]u16 align(8) = @zeros([CAP * (BATCH / 2)]u16);
+const pc = @import_module("counts.csl", .{ .B = B });
+var px_ptr: [*]u16 = &px;
+var z: [BATCH]f16 align(8) = @zeros([BATCH]f16);
+const t_go = @get_local_task_id(8);
+var g: u16 = 0;
+task go() void {
+  const before = pc.low() * CAP;                     // batches of the rows above
+  const left = if (pc.np > before) pc.np - before else 0;
+  const own = if (left > CAP) CAP else left;
+  const out = @get_dsd(fabout_dsd, .{ .extent = BATCH / 2, .output_queue = @get_output_queue(2) });
+  if (g < own) {
+    const from = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &px[g * (BATCH / 2)]), .extent = BATCH / 2 });
+    const zs = @ptrcast([*]u16, &z);
+    @and16(@get_dsd(mem1d_dsd, .{ .base_address = zs, .extent = BATCH / 2, .stride = 2 }), from, @as(u16, 0xFF));
+    @slr16(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, &zs[1]), .extent = BATCH / 2, .stride = 2 }), from, @as(u16, 8));
+    const all = @get_dsd(mem1d_dsd, .{ .base_address = zs, .extent = BATCH });
+    @or16(all, all, @as(u16, 0x6400));               // 1024 + n as f16
+    const v = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{BATCH} -> z[i] });
+    @faddh(v, v, -1024.0);
+    @mov32(out, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &z), .extent = BATCH / 2 }), .{ .async = true, .ut_id = @get_ut_id(2), .activate = t_go });
+  } else if (!LAST and g < left) {
+    @mov32(out, @get_dsd(fabin_dsd, .{ .extent = BATCH / 2, .input_queue = @get_input_queue(2) }), .{ .async = true, .ut_id = @get_ut_id(2), .activate = t_go });
+  }
+  g += 1;
+}
+fn f_init(op: i16) void { sys_mod.unblock_cmd_stream(); }
+fn f_run() void { if (pc.new()) { g = 0; @activate(t_go); } sys_mod.unblock_cmd_stream(); }
+comptime {
+  @bind_local_task(go, t_go);
+  if (!LAST) { @initialize_queue(@get_input_queue(2), .{ .color = @get_color(c.v_in) }); }
+  @initialize_queue(@get_output_queue(2), .{ .color = @get_color(c.v_out) });
+  @export_symbol(px_ptr, "px"); @export_symbol(pc.pic_ptr, "pic"); @export_symbol(pc.place_ptr, "place"); @export_symbol(f_init); @export_symbol(f_run);
+}

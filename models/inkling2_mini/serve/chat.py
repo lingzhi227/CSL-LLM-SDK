@@ -6,7 +6,8 @@ A prompt is a row of messages  <|message_ROLE|>[NAME]<|content_KIND|>TEXT<|end_m
     the thinking effort    system: "Thinking effort level: 0.9", a number from 0 to 0.99, or one of the words of EFFORT
     the conversation       user, tool (with the tool's name) and model messages; everything that the model said in one turn ends with <|content_model_end_sampling|>
 Nothing follows: the model itself starts with <|message_model|>. Its turn: a message of kind thinking, one of kind text, or calls of tools, <|message_model|>NAME<|content_invoke_tool_json|>{"name":..,"args":{..}}<|end_message|>.
-Special tokens are put in as ids and never looked for in a message's text: the same strings there are plain text. Text only: images are refused.
+Special tokens are put in as ids and never looked for in a message's text: the same strings there are plain text.
+An image, in a user's or a tool's message, is a message of its own of kind image; its text is one id per tile (images.py), which `Chat.image` makes of the part. Without it images are refused.
 
 What stays of earlier thinking: as in the template, what the client sends back. A model message with `reasoning` (the server's own name for it) or `reasoning_content` keeps it, one without is put in without.
 
@@ -25,7 +26,8 @@ from framework.serve.bpe import Stream, Tokenizer
 TEMPLATE = "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"           # sha256 of chat_template.jinja
 EFFORT = dict(none=0.0, minimal=0.1, low=0.2, medium=0.7, high=0.9, xhigh=0.99, max=0.99)
 ROLE = dict(user="<|message_user|>", assistant="<|message_model|>", system="<|message_system|>", developer="<|message_system|>", tool="<|message_tool|>")
-TEXT, THINKING, XML, CALL = "<|content_text|>", "<|content_thinking|>", "<|content_xml|>", "<|content_invoke_tool_json|>"
+TEXT, THINKING, XML, CALL, IMAGE = "<|content_text|>", "<|content_thinking|>", "<|content_xml|>", "<|content_invoke_tool_json|>", "<|content_image|>"
+IMAGES = ("image_url", "input_image", "image")
 END, STOP = "<|end_message|>", "<|content_model_end_sampling|>"
 STOPS = (STOP, "<|endoftext|>", "<|message_user|>")                    # the model ends with the first one; the others would mean that it has left its turn
 KEEP = 1000                                                            # replies; a conversation that fits the context seldom has more
@@ -44,16 +46,17 @@ def level(effort) -> str:
     return "0" if x == 0 else str(x)
 
 
-def parts(content) -> List[str]:
-    """the texts of a message's content: every part becomes a message of its own"""
+def parts(content) -> list:
+    """a message's content: every part becomes a message of its own; an image stays the dict that it is"""
     if content is None: return []
     if isinstance(content, str): return [content]
     if not isinstance(content, list): raise ValueError("a message's content must be text or a list of parts")
     out = []
     for p in content:
-        if isinstance(p, dict) and p.get("type", "text") not in ("text", "input_text", "output_text"): raise ValueError(f"this service takes text only, not {p['type']!r}")
+        if isinstance(p, dict) and p.get("type") in IMAGES: out.append(p); continue
+        if isinstance(p, dict) and p.get("type", "text") not in ("text", "input_text", "output_text"): raise ValueError(f"this service takes text and images, not {p['type']!r}")
         out.append(p if isinstance(p, str) else p["text"])
-    if not all(isinstance(t, str) for t in out): raise ValueError("a part's text must be text")
+    if not all(isinstance(t, (str, dict)) for t in out): raise ValueError("a part's text must be text")
     return out
 
 
@@ -72,7 +75,10 @@ def key(thinking, text, calls): return thinking, text, dumps(calls, True)
 
 
 class Chat:
-    def __init__(self, model_dir):
+    """image(part) -> ids of an image's tokens, from its part of the message"""
+
+    def __init__(self, model_dir, image=None):
+        self.image = image
         d = Path(model_dir)
         if hashlib.sha256((d / "chat_template.jinja").read_bytes()).hexdigest() != TEMPLATE: raise ValueError(f"{d}: not the chat template that this module writes out")
         self.tok = Tokenizer(d / "tokenizer.json")
@@ -81,6 +87,11 @@ class Chat:
         self.replies = deque(maxlen=KEEP)
 
     def message(self, role, kind, text, name="") -> List[int]: return [self.id[ROLE[role]], *self.tok.encode_text(name), self.id[kind], *self.tok.encode_text(text), self.id[END]]
+
+    def picture(self, role, part, name="") -> List[int]:
+        if role not in ("user", "tool"): raise ValueError("images are taken in user and tool messages only")
+        if self.image is None: raise ValueError("this service was started without an image encoder: it takes text only")
+        return [self.id[ROLE[role]], *self.tok.encode_text(name), self.id[IMAGE], *self.image(part), self.id[END]]
 
     def prompt(self, messages, tools=None, reasoning_effort=None) -> List[int]:
         """messages, tools: as the API has them. reasoning_effort: None is the template's default"""
@@ -96,8 +107,9 @@ class Chat:
             if effort and role not in ("system", "developer"): out += effort; effort = None
             if role != "assistant":
                 name = (m.get("name") or names.get(m.get("tool_call_id")) or "") if role == "tool" else ""
-                for t in texts: out += self.message(role, TEXT, t, name)
+                for t in texts: out += self.message(role, TEXT, t, name) if isinstance(t, str) else self.picture(role, t, name)
                 continue
+            if any(isinstance(t, dict) for t in texts): raise ValueError("images are taken in user and tool messages only")
             thinking, calls, name = m.get("reasoning") or m.get("reasoning_content") or "", calls_of(m), m.get("name") or ""
             r = own.get(key(thinking, "".join(texts), calls))
             if r: out += r.closed(); continue

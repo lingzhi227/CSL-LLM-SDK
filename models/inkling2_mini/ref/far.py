@@ -6,6 +6,7 @@
 A text costs about 65 KB of memory per position (7 vectors: the states, the block at work, the messages of the pass before) and 8 KB for the keys and values of the application at work;
 half: the finished states, which are normalised, are kept in f16 (41 KB; for the longest texts).
 Sums are made by the GPU in its own order: results differ from the CPU's by f32 rounding. tests/gate.py --dev uses this and has to give the verdict of the CPU on short texts.
+Texts are filled up to a multiple of STEP positions; the experts work on all texts together, so many short texts cost little more than one long one.
 Everything comes in few sizes, filled up with positions behind the end: Apple's library compiles a program for every size it meets and keeps it. The GPU works behind the program, so there are waits: else a layer's
 temporaries would all exist at once.
 """
@@ -21,9 +22,9 @@ import numpy as np
 import torch
 
 from .checkpoint import E2M1, E4M3, P, Checkpoint
-from .model import Model, Weights, clip, rms
+from .model import FIRST, Model, Weights, clip, rms
 
-CHUNK, GROUP, KEYS = 4096, 256, 4096                                     # positions per call of a layer;  an expert's inputs and the keys come in multiples of these
+CHUNK, STEP, GROUP, KEYS, JOINT = 4096, 256, 1024, 1024, 131072         # positions per call of a layer, a text's length;  an expert's inputs and the keys come in multiples of GROUP, KEYS;  positions that the experts take together
 OLD8 = False                                                             # full layers: keys and values at distance >= EXT as the old pool holds them, 8-bit codes (tests/gate.py --old8)
 
 
@@ -75,6 +76,7 @@ class FarWeights(Weights):
 
     def __init__(self, ck, dev, ahead=True):
         super().__init__(ck)
+        self.table, self.head = {}, []                                  # name -> (ids, their rows);  the output table, for logits()
         self.dev, self.reader, self.next, self.ahead = torch.device(dev), ThreadPoolExecutor(1), {}, ahead          # (one reader: the file has one line)
         self.e2, self.e4, self.two = (torch.from_numpy(np.array(t, np.float32)).to(self.dev) for t in (E2M1, E4M3, np.exp2(np.arange(256) - 127.)))
 
@@ -97,12 +99,19 @@ class FarWeights(Weights):
             else: self._t[name] = bf16(x).to(self.dev) if x.dtype == np.uint16 else torch.from_numpy(x).to(self.dev)
         self.nvfp4 = "w2_weight_amax" in self.codes
 
-    def rows(self, name, ids, block=8192):
-        ids = np.asarray(ids); out = torch.empty(len(ids), self.cfg.D)
+    def rows(self, name, ids):
+        ids = np.asarray(ids)
+        if name not in self.table or not np.isin(ids, self.table[name][0]).all(): self.collect(name, ids)
+        have, x = self.table[name]
+        return x[torch.from_numpy(np.searchsorted(have, ids))].to(self.dev)
+
+    def collect(self, name, ids, block=8192):
+        """reads the rows of a large table that many texts need, in one go over the file"""
+        ids = np.unique(ids); out = torch.empty(len(ids), self.cfg.D)
         for a in range(0, self.cfg.VOCAB, block):
             at = np.nonzero((ids >= a) & (ids < a + block))[0]
             if len(at): out[torch.from_numpy(at)] = bf16(self.ck.some(name, a, min(a + block, self.cfg.VOCAB))[ids[at] - a])
-        return out.to(self.dev)
+        self.table[name] = (ids, out)
 
     def expert(self, l, e, which):
         """as in ref/checkpoint.py: exact values, one rounding of the product with the expert's factor"""
@@ -110,6 +119,11 @@ class FarWeights(Weights):
         if not self.nvfp4: return (self.e4[w.int()].view(*s.shape, 32) * self.two[s.int()][..., None]).view(w.shape)
         v = torch.stack((self.e2[(w & 15).int()], self.e2[(w >> 4).int()]), -1).view(*s.shape, 16) * self.e4[s.int()][..., None]
         return (v * (self.codes[which + "_weight_amax"][e] / self.codes[which + "_weight_outer_scale_denominator"][0])).view(w.shape[0], -1)
+
+    def memory(self):
+        if self.dev.type != "mps": return ""
+        live, all_ = torch.mps.current_allocated_memory() / 2 ** 30, torch.mps.driver_allocated_memory() / 2 ** 30
+        return f", GPU {all_:.1f} GB, {live:.1f} of them tensors"
 
     def wait(self, free=False):
         if self.dev.type == "mps":
@@ -124,11 +138,12 @@ class Text(Model):
 
     def __init__(self, w, ids, kv, half=False):
         super().__init__(w, "golden")
-        n = -(-len(ids) // CHUNK) * CHUNK
+        n = -(-len(ids) // STEP) * STEP
         self.kv, self.margin, self.kind = kv, 0, torch.float16 if half else torch.float32
         self.h, self.states, self.blocks, self.start = self.embed(list(ids) + [0] * (n - len(ids))), [], None, None
 
-    def application(self, a, l, p):
+    def up_to_experts(self, a, l, p):
+        """an application up to its experts -> their inputs"""
         c = self.cfg
         if l == c.LOOP0:
             if p == 0: self.start = (self.h.clone(), list(self.states))
@@ -136,17 +151,25 @@ class Text(Model):
                 self.blocks = [*self.states[len(self.start[1]) + 1:], rms(self.h, 1e-6).to(self.kind)]
                 self.h, self.states = self.start[0].clone() if p < c.PASSES - 1 else self.start[0], list(self.start[1])
         if l == c.LOOP1: self.blocks = None
-        n, new = len(self.states), None
+        n, new, xs = len(self.states), None, []
         for i in range(0, len(self.h), CHUNK):
             part, self.t = slice(i, i + CHUNK), i
             st = [s[part].float() for s in self.states]
-            h = self.layer(a, l, self.h[part], st, self.message_source([b[part].float() for b in self.blocks]) if self.blocks else None)
+            h, x = self.before(a, l, self.h[part], st, self.message_source([b[part].float() for b in self.blocks]) if self.blocks else None)
+            xs.append(x)
             if len(st) > n:
                 if new is None: new = torch.empty(self.h.shape, dtype=self.kind, device=self.h.device)
                 new[part] = st[-1].to(self.kind)
             self.h[part] = h
             self.w.wait()
         if new is not None: self.states.append(new)
+        return torch.cat(xs)
+
+    def from_experts(self, a, l, y):
+        """y: what the experts made of them"""
+        for i in range(0, len(self.h), CHUNK):
+            part, self.t = slice(i, i + CHUNK), i
+            self.h[part] = self.behind(a, l, self.h[part], y[part])
         self.conv[a] = {}
 
     def end(self, first, last):
@@ -202,19 +225,18 @@ class Text(Model):
         p = s.gather(1, ids); p = p / (p.sum(-1, keepdim=True) + 1e-20) * c.ROUTE
         flat = ids.cpu().numpy().reshape(-1)
         order, count = np.argsort(flat, kind="stable"), np.bincount(flat, minlength=c.EXPERTS)
-        size = -(-count // GROUP) * GROUP                                              # an expert's places, filled up with place 0 and factor 0
-        begin, to = np.concatenate([[0], np.cumsum(count)]), np.concatenate([[0], np.cumsum(size)])
-        idx, real = np.zeros(to[-1], np.int64), np.zeros(to[-1], np.float32)
-        for e in range(c.EXPERTS): idx[to[e]:to[e] + count[e]] = order[begin[e]:begin[e + 1]]; real[to[e]:to[e] + count[e]] = 1
-        idx = torch.from_numpy(idx).to(x.device)
-        at, f = idx // c.TOPK, p.reshape(-1)[idx] * torch.from_numpy(real).to(x.device)
-        out = torch.zeros_like(x)
+        begin, p, out = np.concatenate([[0], np.cumsum(count)]), p.reshape(-1), torch.zeros_like(x)
         for k, e in enumerate(np.nonzero(count)[0]):
-            m = slice(int(to[e]), int(to[e + 1]))
-            gu = x[at[m]] @ self.w.expert(l, e, "w13").T
-            g, u = gu[:, 0::2], gu[:, 1::2]
-            act = torch.tanh(g / c.GCAP) * c.GCAP * torch.sigmoid(g) * torch.tanh(u / c.UCAP) * c.UCAP
-            out.index_add_(0, at[m], (act @ self.w.expert(l, e, "w2").T) * f[m, None])
+            up, down = self.w.expert(l, e, "w13").T, self.w.expert(l, e, "w2").T
+            for a in range(begin[e], begin[e + 1], GROUP):                             # its places (position, rank), GROUP at a time, filled up with place 0 and factor 0.  Always the same size, and a
+                n = min(GROUP, begin[e + 1] - a)                                       # tensor of its own: Apple's library keeps a program and its memory for every size and offset, gigabytes in the end
+                idx = np.zeros(GROUP, np.int64); idx[:n] = order[a:a + n]
+                idx = torch.from_numpy(idx).to(x.device)
+                at, f = idx // c.TOPK, p[idx] * (torch.arange(GROUP, device=x.device) < int(n))
+                gu = x[at] @ up
+                g, u = gu[:, 0::2], gu[:, 1::2]
+                act = torch.tanh(g / c.GCAP) * c.GCAP * torch.sigmoid(g) * torch.tanh(u / c.UCAP) * c.UCAP
+                out.index_add_(0, at, (act @ down) * f[:, None])
             if k % 8 == 7: self.w.wait()
         return out
 
@@ -222,14 +244,22 @@ class Text(Model):
 @torch.inference_mode()
 def run(w, texts, first, half=False, log=print):
     c, t0 = w.cfg, time.time()
-    n = max(-(-len(v) // CHUNK) * CHUNK for v in texts.values())
+    n = max(-(-len(v) // KEYS) * KEYS for v in texts.values())
     kv = [torch.zeros(c.KVH, c.EXT - 1 + n, c.HD, device=w.dev) for _ in range(4 if OLD8 else 2)]          # K, V (and with OLD8 their codes)
+    w.collect("embed.weight", np.array([0] + [i for ids in texts.values() for i in ids if i < FIRST]))
     parts = {name: Text(w, ids, kv, half) for name, ids in texts.items()}
+    w.table = {}
     for a, (l, p) in enumerate(c.APPS):
         w.enter(l, c.APPS[a + 1][0] if a + 1 < len(c.APPS) else None)
-        for t in parts.values(): t.application(a, l, p)
+        x = torch.cat([t.up_to_experts(a, l, p) for t in parts.values()])
         w.wait(True)
-        log(f"application {a}: layer {l}, pass {p}, {time.time() - t0:.0f} s", flush=True)
+        for i in range(0, len(x), JOINT):
+            x[i:i + JOINT] = next(iter(parts.values())).experts(x[i:i + JOINT], l, a)
+            w.wait()
+        for t, y in zip(parts.values(), x.split([len(t.h) for t in parts.values()])): t.from_experts(a, l, y)
+        del x, y
+        w.wait(True)
+        log(f"application {a}: layer {l}, pass {p}, {time.time() - t0:.0f} s{w.memory()}", flush=True)
     w.codes = {}
     return {name: t.end(first[name], len(texts[name])).cpu() for name, t in parts.items()}
 
@@ -237,6 +267,6 @@ def run(w, texts, first, half=False, log=print):
 @torch.inference_mode()
 def logits(w, x, block=16384):
     """soft-capped logits of hidden vectors (on the CPU)"""
-    x, z = x.to(w.dev), []
-    for a in range(0, w.cfg.TOKENS, block): z.append((x @ bf16(w.ck.some("unembed.weight", a, min(a + block, w.cfg.TOKENS))).to(w.dev).T).cpu())
-    return torch.tanh(torch.cat(z, 1) / w.cfg.LCAP) * w.cfg.LCAP
+    if not w.head: w.head = [bf16(w.ck.some("unembed.weight", a, min(a + block, w.cfg.TOKENS))).to(w.dev) for a in range(0, w.cfg.TOKENS, block)]          # (kept for the next text)
+    x = x.to(w.dev)
+    return torch.tanh(torch.cat([(x @ h.T).cpu() for h in w.head], 1) / w.cfg.LCAP) * w.cfg.LCAP

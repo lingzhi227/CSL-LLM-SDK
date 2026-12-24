@@ -10,6 +10,7 @@ import numpy as np
 from models.inkling2_mini.host.device import Device, log
 from ..config import MINI as M
 from ..gen.vocab import D, LMAX, PMAX, X, Vocab
+from ..images import FIRST
 
 U32, F32, F16 = np.uint32, np.float32, np.float16
 CLOCK = 749e6                                                          # Hz, of the CS-3's PEs
@@ -54,13 +55,14 @@ class Tables:
 
 
 class Strip:
-    def __init__(self, dev: Device, plan: Vocab): self.dev, self.p = dev, plan
+    def __init__(self, dev: Device, plan: Vocab): self.dev, self.p, self.scale, self.free, self.turns = dev, plan, F32(1), 0, 0          # (free: the next row with free slots, counted without the special one)
 
     # ---- tables and constants ----
     def load(self, emb: Callable, head: Callable, wn, scale, count, step=48):
         """emb(a, b), head(a, b): rows a .. b - 1 of the tables as f16 [tokens][hidden] (zeros past their end); wn [hidden]: weights of the last norm; scale: 2^-k of the embedding; count: tokens of the head that count.
         emb None: only the constants"""
         p, dev = self.p, self.dev
+        self.scale = F32(scale)
         for y0, n in runs(p.rows):
             for y in range(y0, y0 + n, step) if emb else ():
                 k = min(step, y0 + n - y)
@@ -70,7 +72,7 @@ class Strip:
                 dev.put("w", np.ascontiguousarray(w).view(U32), p.x0, y, p.TC, k)
                 if p.height > 100: log(f"vocabulary rows up to {y + k - 1} uploaded")
             lo = np.array([p.lo(y) for y in range(y0, y0 + n)])
-            dev.put("ctl", np.repeat(lo.astype(U32)[:, None], p.TC, 1), p.x0, y0, p.TC, n)
+            dev.put("ctl", np.repeat(np.array([[p.lo(y), p.slot(y)] for y in range(y0, y0 + n)], U32)[:, None], p.TC, 1), p.x0, y0, p.TC, n)
             dev.put("ctl", np.stack([lo, np.clip(count - lo, 0, p.NT)], 1).astype(U32), p.XP, y0, 1, n)
         dev.put("ctl", np.arange(p.TC, dtype=U32), p.x0, p.yd, p.TC, 1)
         i = 0
@@ -79,6 +81,25 @@ class Strip:
         self.put_line(p.entry, "c32", np.full((p.H + 1, 1), scale), F32)
         self.put_line(p.exit, "ctl", [p.exit_ctl(i) for i in range(p.H + 1)], U32)
         self.put_line(p.exit, "c32", np.insert(np.asarray(wn, F32).reshape(p.H, X), p.YC, 0, 0), F32)
+
+    landed = True                                                     # False: without the wait below, for a test of what goes wrong then
+
+    def put_vectors(self, x):
+        """x [n][hidden] f32: vectors that are no token's, those of images, into free slots of the table PEs -> the id of the first one, the others' follow. The slots are a ring, the oldest are written over: all that one turn feeds
+        must go in with one call, after the turn before is over.
+        A copy returns before its data has landed, and the turn is started by another PE, the driver. So one word of every PE is read back: a PE does what the host wants in order."""
+        p = self.p
+        n = -(-len(x) // p.NI)
+        assert n < p.height - 1, "more vectors than slots"
+        if self.free + n > p.height - 1: self.free = 0
+        r, self.free = self.free, self.free + n
+        b = np.zeros((n, p.NI, p.TC, D), F16)
+        b.reshape(-1, p.hidden)[:len(x)] = x / self.scale
+        b, rows = np.ascontiguousarray(b.transpose(0, 2, 1, 3)), p.rows[r:r + n]
+        for y, k in runs(rows): self.dev.put("slots", b[rows.index(y):][:k], p.x0, y, p.TC, k)
+        if self.landed:
+            for y, k in runs(rows): self.dev.get("slots", p.x0, y, p.TC, k, 1, U32)
+        return p.slot(rows[0])
 
     def put_line(self, line, sym, a, dtype):
         """a [local index][words] to the entry or the exit line"""
@@ -97,7 +118,8 @@ class Strip:
         assert 0 < len(prompt) <= PMAX and len(stops) <= 4 and 1 <= wave <= 8 and 0 <= guesses <= 7 and position + len(prompt) + max_new <= self.p.tokens_known
         stops = (list(stops) + [NONE] * 4)[:4]
         self.dev.put("prompt", np.array(prompt, U32), self.p.XL, self.p.yd, 1, 1)
-        self.dev.put("ctl", np.array([0, len(prompt), max_new, position, *before, wave, guesses, *stops, flags], U32), self.p.XL, self.p.yd, 1, 1)
+        self.turns += 1
+        self.dev.put("ctl", np.array([0, len(prompt), max_new, position, *before, wave, guesses, *stops, flags, self.turns], U32), self.p.XL, self.p.yd, 1, 1)
         self.dev.launch("f_run")
 
     def end_soon(self):
@@ -138,10 +160,11 @@ class Strip:
 class Engine:
     has_checkpoint = True
 
-    def __init__(self, strip: Strip, max_positions, wave=6, guesses=7, buffer=PMAX):
-        """wave: positions of a prompt's wave; guesses: of a wave, at most; buffer: tokens of a prompt that go to the driver at once"""
+    def __init__(self, strip: Strip, max_positions, wave=6, guesses=7, buffer=PMAX, vector=None):
+        """wave: positions of a prompt's wave; guesses: of a wave, at most; buffer: tokens of a prompt that go to the driver at once; vector(id) -> [hidden] of an image token (images.py)"""
         self.buffer, self.s, self.max_positions, self.wave, self.most = buffer, strip, min(max_positions, strip.p.tokens_known), wave, guesses
-        self.text: List[int] = []                                      # the tokens the wafer has been fed
+        self.vector, self.upload_s = vector, 0.0                       # (upload_s: seconds that image vectors took on their way to the wafer, all together)
+        self.text: List[int] = []                                      # the tokens the wafer has been fed, image tokens by the ids of their slots
         self.mark = self.flags = 0
         self.guesses = (0, 0)
         self.logits = []                                               # of the last turn, per token [its logit, the runner-up's]
@@ -150,7 +173,19 @@ class Engine:
     def checkpoint(self): self.mark, self.flags = len(self.text), self.flags or SNAPSHOT           # (with BACK the wafer has the snapshot of this position already)
     def restore(self): self.text, self.flags = self.text[:self.mark], BACK
 
+    def _slots(self, ids):
+        """ids as the wafer knows them: the vectors of image tokens go into slots first"""
+        at = [i for i, t in enumerate(ids) if t >= FIRST]
+        if at:
+            x = np.stack([self.vector(ids[i]) for i in at])
+            t = time.monotonic()
+            first = self.s.put_vectors(x)
+            self.upload_s += time.monotonic() - t
+            for k, i in enumerate(at): ids[i] = first + k
+        return ids
+
     def _start(self, ids, max_new, stops=(), guesses=0):
+        ids = self._slots(ids)
         before = ([NONE, NONE] + self.text)[-2:]
         self.s.start_turn(ids, max_new, len(self.text), (before[1], before[0]), stops, self.wave, guesses, self.flags)
         self.flags = 0

@@ -10,9 +10,14 @@
 --talks: a --record file of the chat service (.jsonl, one request per line). Its requests are fed in their order as the service does it, so follow-ups go back to the wafer's snapshot (docs/pool.md, the way back), and then
 each one again as a new conversation: the same tokens and logits, bit for bit. --far N: one more talk, the longest text of --texts with an answer of N tokens that does not stop, then a follow-up that drops it.
 The answers go to the output file as well (names talk/..), with the logits of every token and of its runner-up.
+--images: directory of the pictures that image tokens in the texts mean (images.Files, tests/bench_images.py): files named by the picture's number. If the program has the image encoder it makes their vectors; for pictures that are too large for it
+(or without it) --encoder is the command that makes them, or they lie beside the files as NUMBER.npy; --stored: those files' vectors for all pictures. The rows of the output then have the parts of the time to the first token (ttft_ms): tiles from the
+picture's file, pixels to the wafer, encoder, results (vectors to the host), vectors (into the slots), prompt (reading it and the first token; the wafer's clock).
+--unwaited N: a trial, not a test: texts with 800 image tokens and more are answered N more times without the wait for the vectors to land (Strip.landed); how many answers change is reported, and is no fault.
 """
 import argparse
 import json
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -26,13 +31,15 @@ from framework.serve.session import Session                                   # 
 from models.inkling2_mini.gen.wafer import plan_from_json                     # noqa: E402
 from models.inkling2_mini.host import engine                                  # noqa: E402
 from models.inkling2_mini.host.wafer import WaferOnDevice                     # noqa: E402
+from models.inkling2_mini.encoder import OnWafer                              # noqa: E402
+from models.inkling2_mini.images import FIRST, Files, Worker                  # noqa: E402
 from models.inkling2_mini.ref.checkpoint import Checkpoint                    # noqa: E402
 from models.inkling2_mini.serve.chat import Chat                              # noqa: E402
 
 p = argparse.ArgumentParser()
 p.add_argument("--dir", required=True); p.add_argument("--packed", required=True); p.add_argument("--model", required=True); p.add_argument("--texts", default=""); p.add_argument("--long", default=""); p.add_argument("--lengths", default="")
 p.add_argument("--new", type=int, default=256); p.add_argument("--guesses", default="0,7"); p.add_argument("--wave", type=int, default=6); p.add_argument("--waves", default=""); p.add_argument("--only", default=""); p.add_argument("--out", default="tokens.json")
-p.add_argument("--recorded", action="store_true"); p.add_argument("--talks", default=""); p.add_argument("--far", type=int, default=0)
+p.add_argument("--recorded", action="store_true"); p.add_argument("--talks", default=""); p.add_argument("--far", type=int, default=0); p.add_argument("--images", default=""); p.add_argument("--encoder", default=""); p.add_argument("--stored", action="store_true"); p.add_argument("--unwaited", type=int, default=0)
 p.add_argument("--mode", default="hw"); p.add_argument("--artifact"); p.add_argument("--limit", type=float, default=600)
 a = p.parse_args()
 w = plan_from_json(json.loads((Path(a.dir) / "plan.json").read_text()))
@@ -46,6 +53,9 @@ if a.long:
     prompts |= {f"long{n}": ids[:n] for n in (int(v) for v in a.lengths.split(","))}
 eos = json.loads((Path(a.model) / "generation_config.json").read_text())["eos_token_id"]
 stops = tuple(eos) if isinstance(eos, list) else (eos,)
+other = Worker(shlex.split(a.encoder)) if a.encoder else lambda data: None
+on = OnWafer(other) if w.encoder and not a.stored else None
+vector = Files(Path(a.images), on or other, ready=not on).vector
 talks = {}
 if a.talks: talks["service"] = ([json.loads(x)["prompt"] for x in Path(a.talks).read_text().splitlines() if x.strip()], stops[:4], a.new)
 if a.far:
@@ -60,7 +70,7 @@ def apart(x, y):
 
 def talk(name, requests, ends, new):
     """rows of the requests' answers on the way back, compared with new conversations"""
-    ses, got, new_rows = Session(engine.Engine(s, 1 << 18, wave=a.wave, guesses=7), ends, engine.CLOCK), [], []
+    ses, got, new_rows = Session(engine.Engine(s, 1 << 18, wave=a.wave, guesses=7, vector=vector), ends, engine.CLOCK), [], []
     for ids in requests:
         had = len(ses.resident)
         r = ses.generate(ids, new)
@@ -84,17 +94,27 @@ try:
     wf.load(a.packed, ck)
     engine.Tables(ck).load_to(s)
     wf.start()
+    if on: on.region = wf.encoder
     log("loaded")
     for name, ids in prompts.items():
-        for g, wave in [(int(v), a.wave) for v in a.guesses.split(",")] + [(0, int(v)) for v in a.waves.split(",") if v]:
-            e = engine.Engine(s, 1 << 18, wave=wave, guesses=g)
+        large = sum(x >= FIRST for x in ids) >= 800
+        for g, wave, landed in [(int(v), a.wave, True) for v in a.guesses.split(",")] + [(0, int(v), True) for v in a.waves.split(",") if v] + [(0, a.wave, False)] * (a.unwaited * large):
+            s.landed = landed
+            e = engine.Engine(s, 1 << 18, wave=wave, guesses=g, vector=vector)
+            if on: on.seconds = {}
             t = time.time()
             tokens, tsc, first = e.turn(ids, a.new, stops[:4])
             d = np.diff(tsc) & 0xFFFFFFFF
             speed = engine.CLOCK * len(d) / max(1, int(d.sum()))
             r = dict(text=name, prompt=len(ids), tokens=len(tokens), guesses=g, wave=wave, fed=e.guesses[0], right=e.guesses[1], prompt_tokens_per_s=round(engine.CLOCK * len(ids) / max(1, first)), tokens_per_s=round(speed, 1), seconds=round(time.time() - t, 2))
+            if not landed: r["unwaited"] = True
+            if n := sum(x >= FIRST for x in ids):
+                r["image_tokens"], ms = n, dict(vectors=e.upload_s, prompt=first / engine.CLOCK)
+                if on and on.seconds: r["encoder_cycles"] = on.seconds.pop("cycles"); ms = on.seconds | ms          # (made in this turn: one picture per text)
+                r["ttft_ms"] = {k: round(1e3 * v, 2) for k, v in ms.items()}
             if name in out and out[name]["generated"] != tokens: r["differs_from_plain_at"] = next((i for i, (x, y) in enumerate(zip(tokens, out[name]["generated"])) if x != y), min(len(tokens), len(out[name]["generated"])))
-            if name in out and "differs_from_plain_at" not in r and (k := apart(out[name]["logits"], e.logits)) is not None: r["differs_from_plain_at"] = k
+            if name in out and (k := apart(out[name]["logits"], e.logits)) is not None: r["logits_differ_from"] = k; r.setdefault("differs_from_plain_at", k)          # (from the first token on: the prompt was read differently)
+            if "differs_from_plain_at" in r: out[f"{name}/pass{sum(x['text'] == name for x in rows)}"] = dict(prompt=ids, generated=tokens, logits=e.logits)          # (for the gate)
             if a.recorded and texts.get(name, {}).get("generated"):
                 t = texts[name]
                 r["as_recorded"] = tokens == t["generated"] and ("logits" not in t or apart(t["logits"], e.logits) is None)
@@ -114,6 +134,8 @@ try:
 finally: dev.stop()
 Path(a.out).with_suffix(".speeds.json").write_text(json.dumps(rows, indent=1) + "\n")
 print(json.dumps(rows))
-wrong = [r for r in rows if not r.get("same_as_new_conversation", True) or not r.get("as_recorded", True) or "differs_from_plain_at" in r]
+trial = [r for r in rows if r.get("unwaited")]
+if trial: print(f"without the wait: {sum('differs_from_plain_at' in r for r in trial)} of {len(trial)} answers changed")
+wrong = [r for r in rows if not r.get("unwaited") and (not r.get("same_as_new_conversation", True) or not r.get("as_recorded", True) or "differs_from_plain_at" in r)]
 print("OK" if not wrong else f"WRONG: {json.dumps(wrong)}")
 sys.exit(bool(wrong))

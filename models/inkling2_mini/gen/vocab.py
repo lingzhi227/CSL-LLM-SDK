@@ -41,6 +41,7 @@ X = 16                                # of a stream PE
 R = 9                                 # radix of the pick column
 PMAX, LMAX = 4096, 1024               # tokens of the prompt buffer, of the driver's log
 G = 7                                 # most guesses of a wave
+NI = 32                               # slots of a table PE for vectors that are no token's (images)
 OPP = dict(NORTH="SOUTH", SOUTH="NORTH", EAST="WEST", WEST="EAST")
 
 
@@ -58,12 +59,12 @@ class Line:
 
 class Vocab:
     """H: PEs of a stream line without the root, 3 per table column; x0: the strip's first column; rows 0 .. height - 1; yd: the special one; nt: tokens per row; look: (log2 of the lookup PEs, log2 of a block's tokens,
-    blocks per PE); xt: column where streams change their row; hold: [(name, colors, Regions)] that others use in the lines' rows."""
+    blocks per PE); xt: column where streams change their row; hold: [(name, colors, Regions)] that others use in the lines' rows; ni: slots per row for image vectors."""
 
-    def __init__(self, H: int, x0: int, height: int, yd: int, nt: int, entry: Line, exit_: Line, look=(8, 6, 16), xt: int = -1, hold=(), model="CS3"):
+    def __init__(self, H: int, x0: int, height: int, yd: int, nt: int, entry: Line, exit_: Line, look=(8, 6, 16), xt: int = -1, hold=(), model="CS3", ni=NI):
         m = {"SIM": SIM, "CS3": CS3}[model]
         assert H % 6 == 0 and nt <= 256 and 0 < yd < height - 1
-        self.H, self.x0, self.height, self.yd, self.NT, self.entry, self.exit, self.look, self.model = H, x0, height, yd, nt, entry, exit_, look, model
+        self.H, self.x0, self.height, self.yd, self.NT, self.entry, self.exit, self.look, self.model, self.NI = H, x0, height, yd, nt, entry, exit_, look, model, ni
         self.YC, self.TC, self.WORDS = H // 2, H // 3, H * X // 2
         self.XP, self.XL = x0 + self.TC, x0 + self.TC + 1
         self.xt = x0 - 1 if xt < 0 else xt
@@ -102,7 +103,7 @@ class Vocab:
         self._free_routes()
         self.check = self._check()
 
-    def to_json(self): return dict(H=self.H, x0=self.x0, height=self.height, yd=self.yd, nt=self.NT, entry=asdict(self.entry), exit=asdict(self.exit), look=self.look, xt=self.xt, model=self.model)
+    def to_json(self): return dict(H=self.H, x0=self.x0, height=self.height, yd=self.yd, nt=self.NT, entry=asdict(self.entry), exit=asdict(self.exit), look=self.look, xt=self.xt, model=self.model, ni=self.NI)
 
     # ---- geometry ----
     def _turn(self, y): return [] if y == self.yd else [(self.xt, self.yd), (self.xt, y)]
@@ -114,6 +115,12 @@ class Vocab:
         """first token of row y"""
         return self.NT * (y - (y > self.yd))
 
+    def slot(self, y):
+        """id of row y's first image slot: the slots' ids follow the last token's"""
+        return self.tokens + self.NI * (y - (y > self.yd))
+
+    @property
+    def slots(self): return self.NI * (self.height - 1)
     @property
     def rows(self): return [y for y in range(self.height) if y != self.yd]
     @property
@@ -259,7 +266,7 @@ class Vocab:
         self.res["echo"] = dict(res=dict(ends(r), t_look=r.task("look")))
 
     # ---- text ----
-    EXPORTS = (("w", "[*]u16"), ("ctl", "[*]u32"), ("stats", "[*]u32"), ("c32", "[*]f32"), ("bundle", "[*]u32"), ("z", "[*]f32"), ("prompt", "[*]u32"), ("cnt", "[*]u32"), ("log", "[*]u32"), ("look", "[*]u32"))
+    EXPORTS = (("w", "[*]u16"), ("slots", "[*]u16"), ("ctl", "[*]u32"), ("stats", "[*]u32"), ("c32", "[*]f32"), ("bundle", "[*]u32"), ("z", "[*]f32"), ("prompt", "[*]u32"), ("cnt", "[*]u32"), ("log", "[*]u32"), ("look", "[*]u32"))
 
     @staticmethod
     def _value(v): return _struct(v) if isinstance(v, dict) else f"[{len(v)}]u16{{ {', '.join(str(x) for x in v)} }}" if isinstance(v, (list, tuple)) else csl_value(v)
@@ -287,7 +294,7 @@ class Vocab:
         o = ["// ---- the vocabulary strip"]
         at = lambda b: f"x - {b}" if b else "x"
         for a, b in runs(self.rows):
-            o.append(loop("y", a, b, loop("x", x0, x0 + TC, tile("x", "y", "table", NT=self.NT, c_id=self.c_id, x_mc="vx_recv", r_rd=self.lines["vr"].cfg(at(x0)), e_rd=self.lines["ve"].cfg("y")))))
+            o.append(loop("y", a, b, loop("x", x0, x0 + TC, tile("x", "y", "table", NT=self.NT, NI=self.NI, c_id=self.c_id, x_mc="vx_recv", r_rd=self.lines["vr"].cfg(at(x0)), e_rd=self.lines["ve"].cfg("y")))))
             pc = ".{ .out = PK_OUT[y], .in = [3]u16{ PK_C0[y], PK_C1[y], PK_C2[y] }, .has = [3]bool{ PK_H0[y], PK_H1[y], PK_H2[y] } }"
             o.append(loop("y", a, b, tile(XP, "y", "pick", NT=self.NT, r_rd=self.lines["vr"].root_cfg(), c=pc)))
         ln = lambda up: f".{{ .up = {csl_value(up)}, .c_in = {'ED_OUT[x - %d]' % (x0 - 1) if up else 0}, .c_out = ED_OUT[{at(x0)}] }}"
@@ -315,19 +322,19 @@ class Vocab:
 def _struct(d): return ".{ " + ", ".join(f".{k} = {Vocab._value(v)}" for k, v in d.items()) + " }"
 
 
-def from_json(j) -> Vocab: return Vocab(j["H"], j["x0"], j["height"], j["yd"], j["nt"], Line(**j["entry"]), Line(**j["exit"]), tuple(j["look"]), j["xt"], model=j["model"])
+def from_json(j) -> Vocab: return Vocab(j["H"], j["x0"], j["height"], j["yd"], j["nt"], Line(**j["entry"]), Line(**j["exit"]), tuple(j["look"]), j["xt"], model=j["model"], ni=j["ni"])
 
 
 # ---- alone, for the simulator ----
 CAP = 8                               # bundles a stand-in holds
 
 
-def alone(tc, nt, height, yd, look, variant="A", model="SIM"):
+def alone(tc, nt, height, yd, look, variant="A", model="SIM", ni=3):
     """The strip with its lines to the left and one row of stand-ins between them. -> Vocab, the stand-ins' row
     A: as on the wafer: both lines go east, the region lies to the entry line's north and to the exit line's south, both streams turn.  B: both go west, the region on the other sides, the entry line in row yd."""
     H = 3 * tc
-    if variant == "A": return Vocab(H, H + 2, height, yd, nt, Line(0, 1, yd - 1, "NORTH", 18), Line(0, 1, yd - 3, "SOUTH", 19), look, model=model), yd - 2
-    return Vocab(H, H + 2, height, yd, nt, Line(H, -1, yd, "SOUTH", 18), Line(H, -1, yd + 2, "NORTH", 19), look, model=model), yd + 1
+    if variant == "A": return Vocab(H, H + 2, height, yd, nt, Line(0, 1, yd - 1, "NORTH", 18), Line(0, 1, yd - 3, "SOUTH", 19), look, model=model, ni=ni), yd - 2
+    return Vocab(H, H + 2, height, yd, nt, Line(H, -1, yd, "SOUTH", 18), Line(H, -1, yd + 2, "NORTH", 19), look, model=model, ni=ni), yd + 1
 
 
 def production() -> Vocab:
@@ -356,11 +363,11 @@ def alone_layout(v: Vocab, ye: int, d: str) -> str:
 
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("--tc", type=int, default=2, help="table columns: 48 hidden values each"); a.add_argument("--nt", type=int, default=8, help="tokens per row"); a.add_argument("--height", type=int, default=10); a.add_argument("--yd", type=int, default=4)
+    a.add_argument("--tc", type=int, default=2, help="table columns: 48 hidden values each"); a.add_argument("--nt", type=int, default=8, help="tokens per row"); a.add_argument("--ni", type=int, default=3, help="image slots per row"); a.add_argument("--height", type=int, default=10); a.add_argument("--yd", type=int, default=4)
     a.add_argument("--look", default="2:2:16", help="log2 of the lookup PEs : log2 of a block's tokens : blocks per PE"); a.add_argument("--variant", default="A", choices=["A", "B"]); a.add_argument("--model", default="SIM")
     a.add_argument("--production", action="store_true"); a.add_argument("--out", required=True); a.add_argument("--compile", action="store_true"); a.add_argument("--channels", type=int, default=1)
     a = a.parse_args()
-    v, ye = (production(), -1) if a.production else alone(a.tc, a.nt, a.height, a.yd, tuple(int(x) for x in a.look.split(":")), a.variant, a.model)
+    v, ye = (production(), -1) if a.production else alone(a.tc, a.nt, a.height, a.yd, tuple(int(x) for x in a.look.split(":")), a.variant, a.model, a.ni)
     d = ROOT / a.out
     d.mkdir(parents=True, exist_ok=True)
     (d / "layout.csl").write_text(alone_layout(v, ye, os.path.relpath(ROOT / DIR / "csl", d)))

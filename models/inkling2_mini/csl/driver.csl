@@ -14,7 +14,7 @@
 // The host gives every turn its position and the two tokens before it, so to go back a few positions is only to say so. To go back further, the wafer must have made a snapshot at that position (docs/pool.md, the way back):
 //   ctl[12] goes into the tag of the turn's first position, bit 27: make it, bit 28: go back to it.
 //
-// Host symbols: prompt (u32);  ctl (u32): [halt, tokens of the prompt, max_new, position, token before it, the one before that, WP, GM, 4 stop tokens, tag bits of the first position];
+// Host symbols: prompt (u32);  ctl (u32): [halt, tokens of the prompt, max_new, position, token before it, the one before that, WP, GM, 4 stop tokens, tag bits of the first position, number of the turn];
 //   cnt (u32): [results that came, tokens generated, done, TSC at the turn's start, waves, guesses fed, guesses right, position of the next turn, TSC at its end];  log (u32): per generated token [token, logit, runner-up's logit, TSC], a ring of LMAX.
 //   The log's entry is written before cnt[1], cnt[2] after everything else: when the host sees `done` it reads cnt again.
 param memcpy_params;
@@ -30,10 +30,10 @@ const ard = @import_module("../../../framework/csl/lib/reduce_op.csl", .{ .cfg =
 
 const G: u16 = 7;                                    // guesses of a wave at most
 const MARK: u32 = 0x10000000;                        // csl/lookup.csl
-const HALT: u16 = 0; const NPROMPT: u16 = 1; const MAX_NEW: u16 = 2; const POSITION: u16 = 3; const BEFORE: u16 = 4; const WP: u16 = 6; const GM: u16 = 7; const STOPS: u16 = 8; const FLAGS: u16 = 12;
+const HALT: u16 = 0; const NPROMPT: u16 = 1; const MAX_NEW: u16 = 2; const POSITION: u16 = 3; const BEFORE: u16 = 4; const WP: u16 = 6; const GM: u16 = 7; const STOPS: u16 = 8; const FLAGS: u16 = 12; const TURN: u16 = 13;
 const RESULTS: u16 = 0; const NEW: u16 = 1; const DONE: u16 = 2; const START: u16 = 3; const WAVES: u16 = 4; const FED: u16 = 5; const RIGHT: u16 = 6; const NEXT: u16 = 7; const END: u16 = 8;
 var prompt = @zeros([PMAX]u32);
-var ctl = @zeros([13]u32);
+var ctl = @zeros([14]u32);
 var cnt = @zeros([9]u32);
 var log = @zeros([4 * LMAX]u32);
 var prompt_ptr: [*]u32 = &prompt; var ctl_ptr: [*]u32 = &ctl; var cnt_ptr: [*]u32 = &cnt; var log_ptr: [*]u32 = &log;
@@ -208,13 +208,17 @@ fn end_turn() void {
   cnt[DONE] = 1;
 }
 task go() void { read_on(); }
+var turn: u32 = 0;                                    // a launch with the same number again is for somebody else (the image encoder: ../vit)
 fn f_run() void {
-  @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{9} -> cnt[i] }), 0);
-  cnt[START] = now();
-  text = ctl[POSITION];
-  known[0] = ctl[BEFORE]; known[1] = ctl[BEFORE + 1]; known[2] = 0xFFFFFFFF;
-  fed = 0; want = 1; reading = true; flags = ctl[FLAGS];
-  @activate(@get_local_task_id(res.t_go));
+  if (ctl[TURN] != turn) {
+    turn = ctl[TURN];
+    @mov32(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{9} -> cnt[i] }), 0);
+    cnt[START] = now();
+    text = ctl[POSITION];
+    known[0] = ctl[BEFORE]; known[1] = ctl[BEFORE + 1]; known[2] = 0xFFFFFFFF;
+    fed = 0; want = 1; reading = true; flags = ctl[FLAGS];
+    @activate(@get_local_task_id(res.t_go));
+  }
   sys_mod.unblock_cmd_stream();
 }
 var armed: bool = false;

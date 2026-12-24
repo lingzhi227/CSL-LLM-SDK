@@ -26,6 +26,9 @@ color along one row between the bands of regions. 1,200 cycles more per token, o
 3. The 48 edge PEs send the 2,304 values one after the other, behind the tag, to the entry line.
 4. Back-pressure only: the next token may come at any time; a wave of 8 tokens must flow. A position every 10,000 cycles is enough.
 
+**Slots for pictures** ([images](images.md)). Behind its tables every table PE has 32 slots of 48 values (`NI`; 3,072 bytes): 32 x 1,169 = 37,408 vectors that are no token's. Their ids follow the vocabulary's: row y's first one is `Vocab.slot(y)`. In step 2 the row
+that owns the slot answers like the row that owns a token. The host fills slots (`Strip.put_vectors`) before the prompt that names them goes to the driver; the vector is stored as f16 x 2^-k like the embedding's rows, so the entry line needs nothing new. The slots are a ring: a prompt's vectors must go in with one call.
+
 ## Head
 
 1. The 48 edge PEs receive the stream `[tag | 1,152 words]`; each takes its 24 words and sends them up and down its column.
@@ -95,7 +98,7 @@ logit of all tokens that count, so equal to the first after a tie.
 If the token gate wants it in the model's units, the last region's root PE has the factor (r_u of the last mixing): it would travel in the root's bundle and needs a word in the stream.
 
 **Host protocol.** `Strip.load`: `w` of the table PEs, `ctl` (first token, column, number of the lookup PE, offsets in the streams: what the PEs of one program differ in), `c32` of both lines. Then `f_init`. A turn: `prompt`, then `ctl` = [halt 0, tokens, max_new, position, token before, the one before that, positions of a prompt's wave, most guesses,
-4 stop tokens or 0xFFFFFFFF, tag bits of the first position: make a snapshot or go back to it ([the way back](pool.md#the-way-back))], then `f_run`. Poll `cnt` = [results that came, tokens generated, done, TSC at the start, waves, guesses fed, guesses right, position of the next turn, TSC at the end]; `log`, 4 words per token [token, logit, runner-up's logit, TSC], a ring of 1,024, is written before the count. Writing 1 to `ctl[0]` ends the turn
+4 stop tokens or 0xFFFFFFFF, tag bits of the first position: make a snapshot or go back to it ([the way back](pool.md#the-way-back)), number of the turn], then `f_run` (the driver starts only at a new number: the image encoder has the same launch function). Poll `cnt` = [results that came, tokens generated, done, TSC at the start, waves, guesses fed, guesses right, position of the next turn, TSC at the end]; `log`, 4 words per token [token, logit, runner-up's logit, TSC], a ring of 1,024, is written before the count. Writing 1 to `ctl[0]` ends the turn
 with its next token. max_new = 0: nothing comes back, the turn is over when the last token has left the driver. `Strip.state()` says who has done how much, when a turn does not end;
 `Engine` gives a turn up after 120 s without a new token. A host that was away for more than a log's length fetches the overwritten tokens from the lookup column (`Strip.read_text`); only their time stamps are lost.
 

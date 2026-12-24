@@ -1,17 +1,18 @@
 # Roadmap
 
-Today: seven models, each on one wafer, greedy decoding, one conversation at a time, text only; and a study of decoding with GPUs and a wafer together. The order below is
+Today: seven models, each on one wafer, greedy decoding, one conversation at a time, text only but for Inkling 2 Mini, which also takes images; and a study of decoding with GPUs and a wafer together. The order below is
 not fixed.
 
 **Models under way** (not in this release)
 * Qwen4-35B-A3B (in this release, its gate against the model in its own formats): a faster drafting layer, the slowest stage while a prompt is read (39,000 to 43,000 cycles a
   position, 19,000 to 17,000 tokens/s).
-* Inkling 2 Mini with the checkpoint's own draft model; the wafer has a field for it.
+* Inkling 2 Mini with the checkpoint's own draft model: in place of the image encoder, which stands in the only field that is large enough, or on a new floorplan.
 
 **Serving**
 * sampling: temperature and the parameters around it, chosen on the wafer
 * several users: batches of conversations, scheduled on the wafer
 * KV cache offload: a conversation's cache to the host and back
+* images for Muse, Gemma 4, Qwen3.8 and Qwen4: [what each of them needs](../models/inkling2_mini/docs/images.md#what-another-engine-needs). Video for none yet
 * one service for all models (today Qwen3.8 has its own, and Muse extends the framework's)
 * agentic use: longer tool chains that keep the resident conversation (GPT-OSS already calls functions; the model's side is there)
 

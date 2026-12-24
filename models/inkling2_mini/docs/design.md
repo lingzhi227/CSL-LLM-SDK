@@ -38,8 +38,8 @@ columns of regions, 162 wide (145 stream line and cells, 1 band, 16 ring), and t
 ```
       x: 0        53                215                377                539                701   755
  A    | old R2 53 | < R2  (4, 5)    | < R3  (6, 7)     | R4  (8, 9) >     | R1  (2, 3) >     | strip |     4 rows: junction
- B    | draft     | old R8, 162     | < R8  (16, 17)   | R5 (10, 11) >    | old R5, 162      |       |     2 rows
- C    | draft     | < R9 (18, 19)   | < R7  (14, 15)   | R6 (12, 13) >    | R0  (0, 1) >     |       |     6 rows: entry line, exit line, the strip's special row
+ B    | encoder   | old R8, 162     | < R8  (16, 17)   | R5 (10, 11) >    | old R5, 162      |       |     2 rows
+ C    | encoder   | < R9 (18, 19)   | < R7  (14, 15)   | R6 (12, 13) >    | R0  (0, 1) >     |       |     6 rows: entry line, exit line, the strip's special row
  D    | < R10 (20) | R11 (21) >  | < R12 (22)  | R13 (23) >  | old R13, 53                  |       |     (162 each, from x = 0)
 ```
 
@@ -48,7 +48,8 @@ columns of regions, 162 wide (145 stream line and cells, 1 band, 16 ring), and t
   The generator checks that the ways of a hand-off do not meet and gives each hand-off a colour that is free on every PE it crosses.
 * The fields marked *old* hold the old pools of the full-attention layers, the keys and values of all positions behind the ring: 53 lines per set, three sets in R5 and R8, one in R2 and R13. With 8-bit codes they have room for 217,088 positions
   ([band, ring and old pool](pool.md#the-old-pool-full-attention-layers)).
-* **Kept free:** the field *draft* (53 x 580 PEs), for the checkpoint's draft model ([roadmap](../../../docs/roadmap.md)).
+* The field *encoder* (53 x 586 PEs free of ways) holds the image encoder, 49 x 534 ([its page](encoder.md)). It was kept for the checkpoint's draft model; there is no second field of that size, so a program can have one of the two. What is still free (18,527 PEs)
+  are strips of at most 4 columns and a corner of 49 x 52.
 
 ## 3. One position's way
 

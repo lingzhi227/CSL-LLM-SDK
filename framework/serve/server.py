@@ -8,7 +8,7 @@
 Requests run one at a time, in order. Decoding is greedy (the argmax is on the wafer): sampling parameters are accepted and ignored, and
 every response says so ("sampling": "greedy"). The model's reasoning comes in the field `reasoning` of the message or delta. The last
 chunk and the plain completion carry two extensions:
-    timings   prompt_tokens, cached_tokens, prefill_s, decode_s, decode_tok_s (all from the wafer's clock), total_s (host)
+    timings   prompt_tokens, cached_tokens, prefill_s, decode_s, decode_tok_s (all from the wafer's clock), first_token_s, total_s (host, from the request on)
     context   used, max, left
 
 Threads: HTTP threads parse and wait; the thread that called `serve` owns the device and runs every call to it. The server starts before
@@ -46,6 +46,7 @@ class Job:
     def __init__(self, kind, ids=(), max_new=0, reply=None):
         self.kind, self.ids, self.max_new, self.reply = kind, ids, max_new, reply
         self.events, self.t0, self.gone = queue.Queue(), time.monotonic(), False
+        self.timings = {}                              # what a service adds to the reply's `timings`; the time of the first token goes there too
 
 
 class Service:
@@ -100,6 +101,7 @@ class Service:
         r = job.reply
 
         def push(ids):
+            job.timings.setdefault("first_token_s", round(time.monotonic() - job.t0, 4))
             for channel, text in r.push(ids):
                 job.events.put(("delta", channel, text))
 
@@ -240,7 +242,7 @@ class Handler(BaseHTTPRequestHandler):
                      prompt_tokens_details=dict(cached_tokens=info.cached))
         top = self.service.session.e.max_positions
         ext = dict(timings=dict(prompt_tokens=info.prompt, cached_tokens=info.cached, prefill_s=round(info.prefill_s, 5), decode_s=round(info.decode_s, 5),
-                                decode_tok_s=round(info.decode_tok_s, 1) if info.decode_tok_s else None, total_s=round(time.monotonic() - job.t0, 4)),
+                                decode_tok_s=round(info.decode_tok_s, 1) if info.decode_tok_s else None, total_s=round(time.monotonic() - job.t0, 4), **job.timings),
                    context=dict(used=info.positions, max=top, left=top - info.positions))
         calls = [dict(index=i, id=f"call_{uuid.uuid4().hex[:16]}", type="function", function=dict(name=n, arguments=a)) for i, (n, a) in enumerate(calls)]
         return reason, usage, ext, calls

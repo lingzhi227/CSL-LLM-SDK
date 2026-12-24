@@ -4,7 +4,7 @@
     python3 framework/tools/sim.py run voc-l --build "models.inkling2_mini.gen.vocab --variant B" --test "models/inkling2_mini/tests/test_loop.py" --seconds 3000
 
 Turns of one conversation: waves of 7 guesses, wrong at every place; right to the end, and a stop token with guesses under way; back into the middle, and on without guesses; a few guesses; a prompt without output; ended by the
-host. Then the same through host/engine.py Engine: a prompt longer than the buffer, a checkpoint, the turn again from there.
+host. Then the same through host/engine.py Engine: a prompt longer than the buffer, a checkpoint, the turn again from there; and turns with images among the tokens, again from the checkpoint as well.
 """
 import argparse
 import json
@@ -19,14 +19,16 @@ sys.path.insert(0, str(ROOT))
 from models.inkling2_mini.host.device import Device, log                                 # noqa: E402
 from models.inkling2_mini.gen.vocab import from_json                    # noqa: E402
 from models.inkling2_mini.host import engine                            # noqa: E402
+from models.inkling2_mini.images import FIRST, ids as ids_of, place     # noqa: E402
 from models.inkling2_mini.ref import vocab_engine as ref                # noqa: E402
 from models.inkling2_mini.tests.make_vocab import Small                 # noqa: E402
 
 p = argparse.ArgumentParser()
 p.add_argument("--dir", required=True); p.add_argument("--threads", type=int, default=6); p.add_argument("--limit", type=float, default=1500, help="seconds a turn may take"); p.add_argument("--trace", action="store_true")
-p.add_argument("--lat", type=int, default=1000); p.add_argument("--gap", type=int, default=800); p.add_argument("--turns", default="", help="names of turns to run, all by default")
+p.add_argument("--lat", type=int, default=1000); p.add_argument("--gap", type=int, default=800); p.add_argument("--no-wait", action="store_true", help="without the wait for the vectors of pictures"); p.add_argument("--turns", default="", help="names of turns to run, all by default")
 a = p.parse_args()
 d = Path(a.dir)
+engine.Strip.landed = not a.no_wait
 j = json.loads((d / "plan.json").read_text())
 v, ye = from_json(j["plan"]), j["echo"]
 m = Small(v)
@@ -98,6 +100,22 @@ try:
             t = tw.turn(q, 9, (tw.text[0],), 3, 3)
             r = dict(engine=len(q), tokens=tokens, same=tokens == [x[0] for x in t.results] and e.text == tw.text, guesses=e.guesses == (t.guesses, t.right), first=cycles)
             ok &= r["same"] and r["guesses"]
+            out.append(r); log(json.dumps(r))
+        pixels = np.random.default_rng(4).normal(0, 1, (2, 7, v.hidden)).astype(F32)          # two pictures of 7 tokens
+        e.vector = lambda t: pixels[place(t)]
+        put = s.put_vectors
+
+        def both(x):                                                    # the twin's slots get what the wafer's do
+            first = put(x); m.strip.slots[first - v.tokens:][:len(x)] = x / m.scale; m._known.clear(); return first
+        s.put_vectors = both
+        first, second = ids_of(0, 7), ids_of(1, 7)
+        for back, q in ((0, [7, *first, 62, 28]), (0, [3, *second, 1, *first[:2], 4]), (1, [3, *second, 5])):          # (more than a buffer: slots of several calls)
+            if back: e.restore(); tw.go_back(mark)
+            else: e.checkpoint(); mark = len(tw.text)
+            tokens, tsc, cycles = e.turn(list(q), 6, ())
+            t = tw.turn(e.text[len(tw.text):][:len(q)], 6, (), 3, 3)
+            r = dict(images=sum(x >= FIRST for x in q), tokens=tokens, same=tokens == [x[0] for x in t.results] and e.text == tw.text)
+            ok &= r["same"]
             out.append(r); log(json.dumps(r))
 finally: dev.stop()
 print(json.dumps(out, indent=1))

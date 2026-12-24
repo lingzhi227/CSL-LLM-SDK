@@ -1,0 +1,18 @@
+// mul.csl: s[j][b] = sum over i, in order, of k[j][i] q[i][b],  j = 0 .. m - 1, i = 0 .. n - 1 (even), b = 0 .. B - 1. k, q f16, sums f32 (exact products, one rounding per addition). No fabric, no tasks.
+// Registers r.s in dest, src0, src1: loaded by every call.
+param B: u16;
+param r;
+const dst = @get_dsr(dsr_dest, r.s); const acc = @get_dsr(dsr_src0, r.s); const vec = @get_dsr(dsr_src1, r.s);
+fn mac(x: u16) void { @fmachs(dst, acc, vec, @bitcast(f16, x)); }
+fn two(v: u32) void { mac(@as(u16, v & 0xFFFF)); mac(@as(u16, v >> 16)); }
+noinline fn run(k: [*]f16, q: [*]f16, s: [*]f32, m: u16, n: u16) void {
+  @load_to_dsr(vec, @get_dsd(mem1d_dsd, .{ .base_address = q, .extent = B }), .{ .save_address = true });
+  var j: u16 = 0;
+  while (j < m) : (j += 1) {
+    const row = @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f32, &s[j * B]), .extent = B });
+    @fmovs(row, 0.0);
+    @load_to_dsr(dst, row, .{ .save_address = false }); @load_to_dsr(acc, row, .{ .save_address = false });
+    @set_dsr_base_addr(vec, q);
+    @map(two, @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &k[j * n]), .extent = n / 2 }));
+  }
+}

@@ -9,7 +9,7 @@ A second part, [disaggregated decoding](#disaggregated-decoding), measures what 
 | Model | Architecture | Weights on the wafer | Context | Decode, short prompts | Decode after 130,000 tokens | Cerebras API¹ | State |
 |---|---|---|---|---|---|---|---|
 | [Qwen4-35B-A3B](models/qwen4/README.md) | mixture of experts (256 + 1, 8 per token), Gated DeltaNet and sparse attention, a hashed n-gram embedding, drafting layer (MTP) | from the BF16 checkpoint: experts and embedding 4-bit, n-gram table 2-bit, head 8-bit, the rest f16, 26.1 GiB; FP8 KV cache | 109,392 | 1,231–2,005 with MTP (718 plain) | 1,538 after 109,000 tokens, its limit (649 plain) | not offered | runs, gate in its own formats; open points |
-| [Inkling 2 Mini](models/inkling2_mini/README.md) | mixture of experts (128, 8 per token), layers 6 to 17 run three times | NVFP4 and MXFP8 experts, BF16 exact as f16, unchanged, 19.6 GB | 217,000 | 849–1,031 (770 plain) | 942 (650 plain) | not offered | verified, 9 failed tokens |
+| [Inkling 2 Mini](models/inkling2_mini/README.md) | mixture of experts (128, 8 per token), layers 6 to 17 run three times, with its image encoder on the same wafer | NVFP4 and MXFP8 experts, BF16 exact as f16, unchanged, 19.6 GB | 217,000 | 849–1,031 (770 plain) | 942 (650 plain) | not offered | verified, 9 failed tokens; images: 19 in 98,833 |
 | [Qwen3.8-27B](models/qwen38/README.md) | dense, Gated DeltaNet and full attention, drafting layer (MTP) | FP8, unchanged, 29 GB; FP8 KV cache | 44,352 | 810–1,227 with MTP | 568 at 40,000–44,352 (its limit) | **about 1,850**, up to 128K | verified |
 | [Muse Glimmer 30B](models/muse/README.md) | dense, window and full attention, with Meta's DFlash drafter on the same wafer | Meta's 4-bit GGUF (Q4_K, Q5_K, Q6_K), unchanged, 19.7 + 1.6 GB | 131,072 | 1,412–2,406, mean 1,909 (872 plain) | 1,517 (543 plain) | not offered | verified |
 | [Gemma 4 26B-A4B](models/gemma4/README.md) | mixture of experts (128, 8 per token) and a dense MLP, window and full attention, with Google's drafter on the same wafer | Google's 4-bit QAT checkpoint and its drafter, exact as 4-bit codes and steps, 15 + 0.3 GB | 131,508 | 2,906–6,253 (1,390 plain) | 2,116 (828 plain) | not offered | verified, 1 failed token |
@@ -29,7 +29,8 @@ the checkpoint's weights). At every step the wafer's token must be the reference
 * **DeepSeek-V2-Lite:** 9 of 6,188 tokens fail the gate, at most 1.02 logits below the reference's choice (with one scale per channel and no power of two per cell, the
   weights of the release before, 20 of 5,721). Against the reference with the same 8-bit weights 7 fail; the two largest come from the rounding the wafer was designed with.
 * **Inkling 2 Mini:** 9 of 14,092 tokens fail the gate, in texts of up to 200,000 tokens: eight are 0.52 to 0.78 logits below the reference's choice, one is 6.2 below, at a place where the
-  reference itself changes its choice when a few tokens are put in front of the text.
+  reference itself changes its choice when a few tokens are put in front of the text. It is the first model here that also takes images: 200 questions of MMStar, 150 right on the wafer and 150 by the exact model; 19 of the 98,833 tokens of its answers about them fail the gate (0.51 to 0.83 below, one 1.80).
+  In its chat service the first token after an image comes after 0.08 to 0.45 s, but 0.7 to 1.3 s when the user node is busy with other work; images above 963 tokens (1.5 million pixels) need the encoder on the CPU, which is slow; no video.
 * **Qwen4-35B-A3B** is not verified in this sense: its weights are rounded (experts 4-bit, the n-gram table 2-bit; KL 0.135 against the exact model, Qwen's FP8
   release 0.031), and its gate's reference is the model in the wafer's formats. Against it 3 of 3,280 judged tokens fail (0.73 to 1.66 logits), all
   in two chats, by the engine's own arithmetic. Its chat service passed its acceptance on the CS-3, and every token it recorded passed the gate.
@@ -96,7 +97,7 @@ compares it with the one that was measured. Every model has such a script (`prog
 
 ## What's next
 
-A drafter for Inkling, sampling, several users at once, KV cache offload, several wafers over RDMA, larger models, and the
+Images for the other models, sampling, several users at once, KV cache offload, several wafers over RDMA, larger models, and the
 parts that the engines now share moving into the framework: [roadmap](docs/roadmap.md).
 
 ## License

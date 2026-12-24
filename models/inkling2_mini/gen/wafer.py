@@ -30,12 +30,14 @@ sys.path.insert(0, str(ROOT))
 from models.inkling2_mini.gen.place import Either, Lay                                            # noqa: E402
 from framework.gen.collectives import MEMCPY_COLORS, N_COLORS, PEResources, Region, Route, csl_route, csl_struct      # noqa: E402
 from models.inkling2_mini.gen.region import DIR, FG, PASSES, RegionPlan, compile_args        # noqa: E402
-from models.inkling2_mini.gen.vocab import Line, Vocab                           # noqa: E402
+from models.inkling2_mini.gen.vocab import NI, Line, Vocab                         # noqa: E402
+from models.inkling2_mini.vit import gen as vit, shape as shapes                                        # noqa: E402
 
 CAP = 8                                          # bundles of the host's source and sink
 
 sign = lambda v: (v > 0) - (v < 0)
 WAFER = (755, 1170)                              # PEs a program can use
+ENCODER = ("INKLING", 0, 294)                    # the image encoder, in the largest free rectangle (0 .. 52, 294 .. 879)
 
 
 @dataclass(frozen=True)
@@ -116,8 +118,9 @@ class Way:
 
 
 class WaferPlan:
-    def __init__(self, W=288, H=144, spots=SPOTS, kinds=KINDS, loop=LOOP, gaps=GAPS, size=WAFER, model="CS3", experts=128, ring=(16, 17, 1024), strip=()):
-        """strip: (first column, tokens per row, lookup (Vocab.look)) of the vocabulary strip; empty: the host gives and takes the bundles (csl/endpoint.csl)"""
+    def __init__(self, W=288, H=144, spots=SPOTS, kinds=KINDS, loop=LOOP, gaps=GAPS, size=WAFER, model="CS3", experts=128, ring=(16, 17, 1024), strip=(), encoder=()):
+        """encoder: (its shape's name in vit/shape.py, first column, first row) of the image encoder, or nothing
+        strip: (first column, tokens per row, lookup (Vocab.look), image slots per row) of the vocabulary strip; empty: the host gives and takes the bundles (csl/endpoint.csl)"""
         self.W, self.H, self.spots, self.kinds, self.loop, self.gaps, self.model, self.experts, self.ring, self.strip = W, H, list(spots), dict(kinds), tuple(loop), tuple(gaps), model, experts, tuple(ring), tuple(strip)
         self.width, self.height = size
         self.type: Dict[str, RegionPlan] = {n: RegionPlan(W, H, k.blocks, gates=k.gates, model=model, looped=True, experts=experts, fmt=k.fmt, kf=1 / FG if model == "CS3" else 1.0, ring=self.ring, full=k.full, old=k.old if self.ring else ())
@@ -134,6 +137,8 @@ class WaferPlan:
         self.ways = self._ways()
         self._color()
         self.vocab = self._vocab() if self.strip else None
+        self.place = tuple(encoder)
+        self.encoder = self._encoder(*encoder) if encoder else None
 
     def _key(self, r):
         """regions that differ in nothing but the pools share cells and mid lines"""
@@ -246,13 +251,23 @@ class WaferPlan:
 
     def _vocab(self) -> Vocab:
         """The vocabulary strip at the right edge, its entry line below the first region, its exit line above the last one; the streams' ways lie in free rows"""
-        x0, nt, look = self.strip
+        x0, nt, look, ni = self.strip
         line = lambda pes, way: Line(pes[0][0], 1 if pes[-1][0] > pes[0][0] else -1, pes[0][1], "NORTH" if self.ways[way].corners[0][1 if way == "entry" else 0][1] < pes[0][1] else "SOUTH", self.ways[way].color)
         hold = [(k, (w.color,), [Region(x, y, 1, 1) for n in range(self.RH) for x, y in w.pes(n) if y in (self.ye, self.ye + 1, self.yx)]) for k, w in self.ways.items() if k not in ("entry", "exit")]
-        v = Vocab(self.H, x0, self.height, self.ye + 1, nt, line(self.entry, "entry"), line(self.exit, "exit"), tuple(look), hold=[h for h in hold if h[2]], model=self.model)
+        v = Vocab(self.H, x0, self.height, self.ye + 1, nt, line(self.entry, "entry"), line(self.exit, "exit"), tuple(look), hold=[h for h in hold if h[2]], model=self.model, ni=ni)
         self.take(x0, 0, v.width, self.height, 103)
         for x, y in v.busy(): assert self.owner[y][x] in (0, 101, 102), f"the vocabulary's streams cross {(x, y)}"
         return v
+
+    def _encoder(self, name, x0, y0):
+        """The image encoder's region (docs/encoder.md): it touches nothing of the language model, no way may cross it"""
+        r = vit.Region(getattr(shapes, name), x0, y0)
+        w, h = r.s.W + 1, r.s.rows
+        self.take(x0, y0, w, h, 104)
+        busy = {q for v in self.ways.values() for n in range(self.RH) for q in v.pes(n)} | set(self.vocab.busy() if self.vocab else ())
+        crossed = [(x, y) for x, y in busy if x0 <= x < x0 + w and y0 <= y < y0 + h]
+        assert not crossed, f"ways cross the image encoder, at {crossed[:3]}"
+        return r
 
     # ---- layout ----
     def layout(self, csl_dir: str, ways=True) -> str:
@@ -279,6 +294,7 @@ class WaferPlan:
         x0, x1 = min(x for x, _ in self.junction), max(x for x, _ in self.junction)
         o += ["  // junction", f"  for (@range(u16, {x0}, {x1 + 1}, 1)) |x| {{ @set_tile_code(x, {self.yj}, \"{csl_dir}/junction.csl\", .{{ .memcpy_params = memcpy.get_params(x), .c_new = {c['new']}, .c_back = {c['back']}, "
               f".c_out = {c['in']}, .res = {csl_struct(ju)}, .PASSES = {PASSES} }}); }}"]
+        if self.encoder: o += self.encoder.tiles(csl_dir + "/../vit/csl") + self.encoder.idle(csl_dir); routes += self.encoder.routes()
         r = PEResources()
         en = csl_struct(dict(q=r.iq("q"), ut=r.ut("q"), t=r.task("q"), go=r.task("go")))
         if self.vocab: o += self.vocab.tiles(csl_dir); routes += self.vocab.routes()
@@ -288,7 +304,7 @@ class WaferPlan:
         o += ["  // PEs without a task"] + [f"  for (@range(u16, {y}, {y + h}, 1)) |y| {{ for (@range(u16, {x}, {x + w}, 1)) |x| {{ @set_tile_code(x, y, \"{csl_dir}/idle.csl\", .{{ .memcpy_params = memcpy.get_params(x) }}); }} }}" for x, y, w, h in self.free()]
         for k, w in self.ways.items(): routes += w.text(not (self.vocab and k == "entry"), not (self.vocab and k == "exit")) if ways else []          # (the vocabulary's lines route their own PEs)
         names = dict(p.EXPORTS + ((("bundles", "[*]u32"),) if not self.vocab else ()))
-        for n, t in self.vocab.EXPORTS if self.vocab else (): assert names.setdefault(n, t) == t, f"symbol {n} has two types"
+        for n, t in (self.vocab.EXPORTS if self.vocab else ()) + (vit.EXPORTS if self.encoder else ()): assert names.setdefault(n, t) == t, f"symbol {n} has two types"
         return "\n".join(o + routes + p.tail(tuple(names.items()))) + "\n"
 
     def free(self) -> List[Tuple[int, int, int, int]]:
@@ -316,14 +332,14 @@ class WaferPlan:
 
     def to_json(self) -> dict:
         return dict(W=self.W, H=self.H, spots=[[s.kind, s.x, s.band, s.right] for s in self.spots], kinds={k: [v.blocks, v.gates, v.fmt, v.full, v.old] for k, v in self.kinds.items()}, loop=self.loop, gaps=self.gaps,
-                    size=[self.width, self.height], model=self.model, experts=self.experts, ring=self.ring, strip=self.strip, ways={k: dict(color=w.color, hops=w.hops) for k, w in self.ways.items()})
+                    size=[self.width, self.height], model=self.model, experts=self.experts, ring=self.ring, strip=self.strip, encoder=self.place, ways={k: dict(color=w.color, hops=w.hops) for k, w in self.ways.items()})
 
 
 def plan_from_json(d: dict) -> WaferPlan:
-    return WaferPlan(d["W"], d["H"], [Spot(*s) for s in d["spots"]], {k: Kind(v[0], v[1], v[2], tuple(v[3]), tuple(v[4])) for k, v in d["kinds"].items()}, d["loop"], d["gaps"], tuple(d["size"]), d["model"], d["experts"], d["ring"], d["strip"])
+    return WaferPlan(d["W"], d["H"], [Spot(*s) for s in d["spots"]], {k: Kind(v[0], v[1], v[2], tuple(v[3]), tuple(v[4])) for k, v in d["kinds"].items()}, d["loop"], d["gaps"], tuple(d["size"]), d["model"], d["experts"], d["ring"], d["strip"], d.get("encoder", ()))
 
 
-def small(W, H, blocks="am", ring=(2, 5, 8), experts=8, model="SIM", strip=(), old=()) -> WaferPlan:
+def small(W, H, blocks="am", ring=(2, 5, 8), experts=8, model="SIM", strip=(), old=(), encoder=False) -> WaferPlan:
     """Six regions with every kind of hand-off: one before the loop, four in it, one behind it:   A  < R0  < R1  R2 >     B  . < R4  R3 >     C  < R5
     old: an old pool for R4 (3 passes) and R5, whose last attention layers attend to everything then: where other regions have neighbours, these have room"""
     full = (False,) * blocks.count("a")
@@ -333,16 +349,17 @@ def small(W, H, blocks="am", ring=(2, 5, 8), experts=8, model="SIM", strip=(), o
     T = q.RH + 1 + (ring[0] if ring else 0)                                                       # lines of a region
     spots = [Spot("plain", T - 1, 0, False), Spot("loop", 2 * T - 1, 0, False), Spot("loop", 2 * T, 0, True), Spot("loop", 2 * T, 1, True), Spot("loop" + f, 2 * T - 1, 1, False), Spot("plain" + f, T - 1 + L, 2, False)]
     gaps = (1, 6, 3, 1)
-    return WaferPlan(W, H, spots, kinds, (1, 4), gaps, (3 * T + (H // 3 + 5 if strip else 0), sum(gaps) + 3 * q.RW), model, experts, ring, (3 * T + 3, *strip) if strip else ())          # (strip: tokens per row, lookup)
+    width = 3 * T + (H // 3 + 5 if strip else 0)                                                    # the encoder stands to the right of everything
+    return WaferPlan(W, H, spots, kinds, (1, 4), gaps, (width + (shapes.SMALL.W + 1 if encoder else 0), sum(gaps) + 3 * q.RW), model, experts, ring, (3 * T + 3, *strip) if strip else (), ("SMALL", width, 0) if encoder else ())          # (strip: tokens per row, lookup, image slots per row)
 
 
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--small", action="store_true"); a.add_argument("--W", type=int, default=288); a.add_argument("--H", type=int, default=144); a.add_argument("--blocks", default="am"); a.add_argument("--ex", type=int, default=8)
     a.add_argument("--ring", default="2:5:8", help="of --small"); a.add_argument("--old", default="", help="of --small: lines:slots per page and pass:slots of a chunk:bits"); a.add_argument("--strip", action="store_true", help="with the vocabulary: the closed loop")
-    a.add_argument("--out", required=True); a.add_argument("--no-ways", action="store_true", help="for the link check"); a.add_argument("--compile", action="store_true"); a.add_argument("--channels", type=int, default=8)
+    a.add_argument("--out", required=True); a.add_argument("--encoder", action="store_true", help="with the image encoder"); a.add_argument("--no-ways", action="store_true", help="for the link check"); a.add_argument("--compile", action="store_true"); a.add_argument("--channels", type=int, default=8)
     a = a.parse_args()
-    w = small(a.W, a.H, a.blocks, tuple(int(v) for v in a.ring.split(":")) if a.ring else (), experts=a.ex, strip=(4, (3, 3, 4)) if a.strip else (), old=tuple(int(v) for v in a.old.split(":")) if a.old else ()) if a.small else WaferPlan(a.W, a.H, strip=(701, 172, (8, 6, 16)) if a.strip else ())
+    w = small(a.W, a.H, a.blocks, tuple(int(v) for v in a.ring.split(":")) if a.ring else (), experts=a.ex, strip=(4, (3, 3, 4), 3) if a.strip else (), old=tuple(int(v) for v in a.old.split(":")) if a.old else (), encoder=a.encoder) if a.small else WaferPlan(a.W, a.H, strip=(701, 172, (8, 6, 16), NI) if a.strip else (), encoder=ENCODER if a.encoder else ())
     d = ROOT / a.out
     d.mkdir(parents=True, exist_ok=True)
     (d / "layout.csl").write_text(w.layout(os.path.relpath(ROOT / DIR / "csl", d), not a.no_ways))

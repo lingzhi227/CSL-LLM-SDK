@@ -61,6 +61,8 @@ same runs (below). Random or repeated caches measure time, not correctness.
 **10. The service.** One conversation stays on the wafer; a request feeds only what is new. Chat formats drop the model's reasoning from the history, so a position to
 return to is worth building into the cache.
 
+**11. Images**, if the model takes them, come last: their vectors are spare rows of the embedding table, so the engine changes in one place. [How Inkling 2 Mini does it, and what the other models need](../models/inkling2_mini/docs/images.md).
+
 ## Tests every engine needs
 
 Most lines are here because a fault reached the CS-3 without them, in at least one engine; the others because no other test looks there. The twin must match bit for bit.

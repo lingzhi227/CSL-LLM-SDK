@@ -3,7 +3,7 @@
 For researchers with access to the CS-3 cluster of the Argonne Leadership Computing Facility (ALCF). You build your own copy in a directory of yours; nothing depends on
 another project's files. Commands run on the user node `cer-usn-01`, from the repository root.
 
-A conversation can be up to 217,000 tokens long.
+A conversation can be up to 217,000 tokens long, with any number of images in it.
 
 ## 1. Set up once
 
@@ -11,7 +11,7 @@ A conversation can be up to 217,000 tokens long.
 
 ```sh
 P=/projects/<your-project>/csl-llm          # a directory of yours
-export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.anl.gov:3128     # the user node reaches GitHub and PyPI only through this proxy
+export HTTPS_PROXY=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.anl.gov:3128     # the user node reaches GitHub and PyPI only through this proxy. For downloads only: this model's programs drop it before they open the CS-3
 mkdir -p $P && cd $P && git clone https://github.com/lingzhi227/CSL-LLM-SDK && cd CSL-LLM-SDK
 ```
 
@@ -32,7 +32,15 @@ and copy the directory to `$P/inkling-2-mini`.
 /usr/bin/python3.11 -m venv $P/venv-sdk
 $P/venv-sdk/bin/pip install --upgrade pip
 $P/venv-sdk/bin/pip install cerebras_appliance==2.10.0
-$P/venv-sdk/bin/pip install cerebras_sdk==2.10.0 jinja2
+$P/venv-sdk/bin/pip install cerebras_sdk==2.10.0 jinja2 pillow
+```
+
+Pillow reads the image files. Images of more than 963 tokens (about 1.5 million pixels) go to an encoder on the CPU, which needs torch in an environment of its own; without it the service refuses them and takes all others:
+
+```sh
+/usr/bin/python3.11 -m venv $P/venv-torch
+$P/venv-torch/bin/pip install --upgrade pip
+$P/venv-torch/bin/pip install torch numpy pillow --extra-index-url https://download.pytorch.org/whl/cpu
 ```
 
 **c. The weights in the wafer's layout.** One directory per region, memory-mapped by the host when it loads the wafer:
@@ -45,7 +53,7 @@ $P/venv-sdk/bin/python -m models.inkling2_mini.tools.convert $P/inkling-2-mini $
 
 ```sh
 sh models/inkling2_mini/tools/build.sh                                                                  # seconds; ends with "as recorded" twice
-nohup $P/venv-sdk/bin/python framework/tools/compile.py models/inkling2_mini > compile.log 2>&1 &       # about 20 minutes on the cluster, no CS-3
+nohup $P/venv-sdk/bin/python framework/tools/compile.py models/inkling2_mini > compile.log 2>&1 &       # 20 to 40 minutes on the cluster, no CS-3
 tail -1 compile.log                                                                                     # "ARTIFACT .../artifacts/inkling2_mini/cs_<hash>.tar.gz"
 ```
 
@@ -63,6 +71,12 @@ INKLING_POSITIONS=217000
 INKLING_PYTHON=/projects/<your-project>/csl-llm/venv-sdk/bin/python
 ```
 
+For images that are too large for the encoder on the wafer, one line more:
+
+```sh
+INKLING_ENCODER="/projects/<your-project>/csl-llm/venv-torch/bin/python /projects/<your-project>/csl-llm/CSL-LLM-SDK/models/inkling2_mini/serve/encoder.py /projects/<your-project>/csl-llm/inkling-2-mini --threads 8"
+```
+
 Optional: `INKLING_WAFER` (the directory with the program's `plan.json`, default `hw/inkling2_mini`), `INKLING_STATE` (log, key, pid; default `~/.inkling`), `INKLING_PORT`.
 `INKLING_POSITIONS` is the longest conversation the service accepts; the program's pools hold 217,088 positions.
 
@@ -75,9 +89,9 @@ models/inkling2_mini/serve/bin/inkling chat       # the terminal client (framewo
 models/inkling2_mini/serve/bin/inkling stop       # releases the CS-3 and waits until the job has ended
 ```
 
-After the queue, loading takes about 25 to 40 minutes: the program (19,413 different PE images), then the regions' weights and the vocabulary (4 minutes, up to 19 when
+After the queue, loading takes about 25 to 40 minutes: the program (19,455 different PE images), then the weights of the regions, the image encoder and the vocabulary (4 minutes, up to 24 when
 the user node is busy). The server releases the CS-3 after 30 minutes without use (`--idle-release SECONDS`), at `--max-hold SECONDS` if you set it, on `stop` and on an error.
-`--record FILE` appends the token ids of every request to a file that `tests/gate.py` can judge.
+`--record FILE` appends the token ids of every request to a file that `tests/gate.py` can judge; the images go to the directory `FILE.images`.
 
 To try the clients and the API without a CS-3: `models/inkling2_mini/serve/bin/inkling start --stub $PWD/models/inkling2_mini/tests/texts` (it replays the five recorded answers).
 
@@ -99,11 +113,13 @@ and `INKLING_HOME`, the repository's directory on ALCF.
 `POST /v1/chat/completions`, `GET /v1/models`, `GET /health`, `POST /v1/conversation/reset`. Any OpenAI client works with base URL `http://127.0.0.1:PORT/v1`; the model's
 name is `inkling-2-mini`.
 
-* `messages` (text), `tools` (function calls), `max_tokens` or `max_completion_tokens`, `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a
+* `messages` (text and images), `tools` (function calls), `max_tokens` or `max_completion_tokens`, `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a
   number from 0 to 0.99, as the chat template writes it; without it the template's default), `stream`, `stream_options.include_usage`.
-* The reasoning comes in the field `reasoning` of the message or delta, the answer in `content`. Images are refused (text only).
+* The reasoning comes in the field `reasoning` of the message or delta, the answer in `content`.
+* Images: parts `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` of a user's message, any format that Pillow reads, up to 4,096 pixels a side, any number per message. Only `data:` URLs: the service fetches nothing from the network. One token is
+  40 x 40 pixels; the image is not resized, so a smaller one is read faster. A follow-up question about an image does not read it again.
 * Decoding is greedy. Sampling parameters are accepted and ignored.
-* Extensions on the last chunk and on plain completions: `timings` (wafer clock: `prefill_s`, `decode_s`, `decode_tok_s`; `cached_tokens`) and `context` (`used`, `max`, `left`).
+* Extensions on the last chunk and on plain completions: `timings` (wafer clock: `prefill_s`, `decode_s`, `decode_tok_s`; `cached_tokens`; the host's: `first_token_s`, `total_s`, and with images `images`, `image_tokens`, `encoder_s`) and `context` (`used`, `max`, `left`).
 * A prompt longer than `INKLING_POSITIONS` is refused (`context_length_exceeded`); an answer that reaches it ends with finish reason `context`.
 
 **The resident conversation.** A request carries the whole conversation; the wafer keeps what it has read and only the new part is fed. The chat format drops the model's
@@ -112,22 +128,27 @@ starts at position 0 without a reload. Requests run one after the other.
 
 ## 5. Reproduce the measured run
 
-The run `walk-release-r1` (its records are in [`evidence/`](../evidence/README.md)), with your own artifact, on the user node:
+The run `walk-images-r1` (its records are in [`evidence/`](../evidence/README.md)), with your own artifact, on the user node. The questions about images come from [MMStar](https://huggingface.co/datasets/Lin-Chen/MMStar) at revision `bc98d668301da7b14f648724866e57302778ab27`; this repository has the wafer's answers to
+them, not the questions or the images:
 
 ```sh
-M=models/inkling2_mini
+M=models/inkling2_mini; Q=$P/questions
+$P/venv-torch/bin/pip install pyarrow jinja2
+curl -L -o $P/mmstar.parquet https://huggingface.co/datasets/Lin-Chen/MMStar/resolve/bc98d668301da7b14f648724866e57302778ab27/mmstar.parquet
+for k in "low mm" "none mn"; do set -- $k
+  $P/venv-torch/bin/python $M/tests/bench_images.py make $P/inkling-2-mini $P/mmstar.parquet $Q --effort $1 --name $2 --recorded $M/evidence/images/answers.json.gz; done
 $P/venv-sdk/bin/python $M/tests/run_model.py --dir hw/inkling2_mini --packed $P/inkling-packed --model $P/inkling-2-mini \
-    --texts $M/tests/texts,$M/tests/long --recorded --new 1500 --guesses 0,7 --wave 8 --talks $M/evidence/service/requests.jsonl --far 1500 \
+    --texts $M/tests/texts,$M/tests/long,$Q --images $Q/images --encoder "$P/venv-torch/bin/python $M/serve/encoder.py $P/inkling-2-mini --threads 8" --recorded --new 1500 --guesses 0,7 --wave 8 --talks $M/evidence/service/requests.jsonl --far 1500 \
     --out tokens.json --mode hw --artifact $P/CSL-LLM-SDK/artifacts/inkling2_mini/cs_<hash>.tar.gz
 ```
 
 It ends with OK if every token and logit is the recorded one, if the answers with guesses are the plain ones, and if every request that goes back in a conversation gives what it gives as a new one. After the load it takes about
-7 minutes. The speeds are in `tokens.speeds.json`. To run it as a job from your own machine instead, with a watchdog and an artifact cache, see `framework/tools/alcf_job.py` (`submit --layout hw/inkling2_mini/layout.csl --channels 16 --compile-mem 64`).
+15 minutes. The speeds are in `tokens.speeds.json`. To run it as a job from your own machine instead, with a watchdog and an artifact cache, see `framework/tools/alcf_job.py` (`submit --layout hw/inkling2_mini/layout.csl --channels 16 --compile-mem 64`).
 
 The service's acceptance, while the service runs and nobody else uses it:
 
 ```sh
-python3 $M/tests/accept_service.py --port $($M/serve/bin/inkling port) --key-file ~/.inkling/key --out accept      # 10 seconds
+python3 $M/tests/accept_service.py --port $($M/serve/bin/inkling port) --key-file ~/.inkling/key --out accept --pictures      # 20 seconds
 ```
 
 The gate needs torch and the weights on any machine:
@@ -135,5 +156,8 @@ The gate needs torch and the weights on any machine:
 ```sh
 python $M/tests/gate.py $P/inkling-2-mini tokens.json --dev cpu --out gate.json            # --dev cuda or mps on a GPU; --only NAME,.. for some texts
 ```
+
+The answers about images need the exact encoder's vectors beside the images (`bench_images.py encode $P/inkling-2-mini $Q`, with torch), then `gate.py $P/inkling-2-mini tokens.json --images $Q/images`; `bench_images.py score $P/inkling-2-mini $Q tokens.json` counts the right ones, and
+`report.py tokens.json` gives the parts of the time to the first token.
 
 On 24 CPU cores a text of 32,000 tokens takes about 20 minutes, one of 200,000 tokens 4.4 hours.

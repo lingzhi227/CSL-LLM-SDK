@@ -1,7 +1,9 @@
 #!/usr/bin/env cs_python
-"""Embedding, head and lookup one by one, simulator, bit for bit against the twin (gen/vocab.py alone):
+"""Embedding, vectors of images, head and lookup one by one, simulator, bit for bit against the twin (gen/vocab.py alone):
 
     python3 framework/tools/sim.py run voc-a --build "models.inkling2_mini.gen.vocab" --test "models/inkling2_mini/tests/test_vocab.py" --seconds 1500
+
+--parts images or --parts head: only these sections after the embedding, so that two runs at the same time do the whole test.
 """
 import argparse
 import json
@@ -20,7 +22,7 @@ from models.inkling2_mini.ref import vocab_engine as ref                # noqa: 
 from models.inkling2_mini.tests.make_vocab import Small                 # noqa: E402
 
 p = argparse.ArgumentParser()
-p.add_argument("--dir", required=True); p.add_argument("--threads", type=int, default=6); p.add_argument("--new", type=int, default=12); p.add_argument("--limit", type=float, default=900); p.add_argument("--trace", action="store_true")
+p.add_argument("--dir", required=True); p.add_argument("--threads", type=int, default=6); p.add_argument("--new", type=int, default=12); p.add_argument("--limit", type=float, default=900); p.add_argument("--trace", action="store_true"); p.add_argument("--parts", default="images,head")
 a = p.parse_args()
 d = Path(a.dir)
 j = json.loads((d / "plan.json").read_text())
@@ -53,6 +55,28 @@ try:
     want = np.stack([m.strip.bundles(*f) for f in t.fed], 1)
     out["embedding"] = dict(tokens=len(prompt), words_that_differ=int((got[:, :len(prompt)] != want).sum()), waves=int(c[engine.WAVES]) - t.waves, next_position=int(c[engine.NEXT]) - len(prompt), results=int(c[engine.RESULTS]))
     log(json.dumps(out["embedding"]))
+
+    # ---- vectors that are no token's: into the slots, several times round the ring, over the special row; fed among tokens
+    rng, fed, bad, rounds = np.random.default_rng(3), len(prompt), 0, 0
+    while "images" in a.parts and (rounds < 2 or s.free > v.yd + 1):
+        x = rng.normal(0, 1, (2 * v.NI + 1, v.hidden)).astype(np.float32)
+        was = s.free
+        first = s.put_vectors(x)
+        rounds += s.free < was
+        m.strip.slots[first - v.tokens:first - v.tokens + len(x)] = x / m.scale
+        prompt = [first, 5, first + len(x) - 1, *range(first + 1, first + v.NI + 2)][:CAP]
+        t = tw.turn(prompt, 0, wp=8)
+        s.start_turn(prompt, 0, len(tw.text) - len(prompt), wave=8)
+        s.wait(.05, a.limit)
+        fed += len(prompt)
+        for _ in range(40):
+            if s.get_line(v.entry, "stats", 2, y=ye)[:, 0].min() >= fed: break
+        else: raise TimeoutError(f"bundles do not come: {s.state()}")
+        got = np.roll(s.get_line(v.entry, "bundles", CAP * 97, y=ye).reshape(n, CAP, 97), -(fed - len(prompt)) % CAP, 1)
+        bad += int((got[:, :len(prompt)] != np.stack([m.strip.bundles(*f) for f in t.fed], 1)).sum())
+        log(f"slots {first - v.tokens} .. {first - v.tokens + len(x) - 1}: words that differ so far {bad}")
+    if "images" in a.parts: out["images"] = dict(vectors=v.slots, rounds=rounds, words_that_differ=bad); log(json.dumps(out["images"]))
+    if "head" not in a.parts: raise SystemExit
 
     # ---- head: every result's token, logit and runner-up; the row sums of the last one
     pr = [m.tie[0]]
@@ -91,8 +115,12 @@ try:
     tx = tw.text
     bad = sum(x != y for x, y in zip(s.read_text(0, len(tx)), tx)) + sum(x != y for x, y in zip(s.read_text(3, 9), tx[3:9]))
     out["lookup"] = dict(tokens=len(tx), differ=bad)
+except SystemExit: pass
 finally: dev.stop()
-ok = not any(out["embedding"][k] for k in ("words_that_differ", "waves", "next_position", "results")) and out["head"]["differ"] == out["head"]["sums_that_differ"] == 0 and out["tie"]["token"] == out["tie"]["wanted"] == m.tie[0] and out["tie"]["same_logits"] and bad == 0
-ok &= out["past"]["token"] == out["past"]["wanted"] < m.count <= out["past"]["all_rows"]
+ok = not any(out["embedding"][k] for k in ("words_that_differ", "waves", "next_position", "results"))
+if "images" in a.parts: ok &= out["images"]["words_that_differ"] == 0
+if "head" in a.parts:
+    ok &= out["head"]["differ"] == out["head"]["sums_that_differ"] == out["lookup"]["differ"] == 0 and out["tie"]["token"] == out["tie"]["wanted"] == m.tie[0] and out["tie"]["same_logits"]
+    ok &= out["past"]["token"] == out["past"]["wanted"] < m.count <= out["past"]["all_rows"]
 print(json.dumps(out, indent=1)); print("EXACT" if ok else "DIFFERENT")
 sys.exit(not ok)

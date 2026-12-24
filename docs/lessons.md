@@ -10,13 +10,14 @@ else is said, it was seen on the CS-3. The method is in [adding a model](adding-
 * **An address out of range stops the simulator and returns garbage on the CS-3.** `@assert` does nothing on the hardware either. A FATAL in the simulator that is not understood blocks the CS-3 run.
 * **A send without a receiver stalls everything behind it on that color**, and cslc does not check it. Check the routes of the finished wafer, not of its parts (`framework/tools/route_check.py`, and a check that the text of the layout is the planned paths).
 * **Times differ.** On the CS-3 a hop costs 2.1 (column) to 2.5 cycles (row) instead of 2.0, the fixed part of a multicast 80 to 90 instead of 37, f16 multiply-add kernels 3 to 7 % more. Place by measured numbers (`framework/gen/collectives.py`).
+* **Whoever hears or passes on a shared line must not be busy longer than the others can wait.** A transfer for others is started by a task, and a task cannot start while the main thread computes. Rows that listened to one line worked one after the other, and a region was seven times slower than planned. Take data in apart from the work, start transfers for others first, cut the own work into slices ([how](../models/inkling2_mini/docs/encoder.md#speed)).
 
 ## The state a step leaves behind
 
 * **A task activation is a flag, not a count.** Two operations that end close together and activate the same task run it once. One task per asynchronous operation.
 * **Whatever can still be pending when the state is reset must find nothing to do.** A task that activates itself for the rest of a step can run in the next one. It then worked on the old packet, and nothing showed until a long prompt made a page need a second chunk.
 * **16-bit counters that live across passes wrap.** One wrapped after 2,048 passes, when the longest test had run 91. Reset them per pass, or compare by wrap-safe difference. A debug start value near the wrap lets a short simulation cross it.
-* **A blocking `launch()` returns before every PE has run the function**, and the data of the next pass does not wait for it. Fence with a read from every PE whose state changes.
+* **A blocking `launch()` returns before every PE has run the function**, and the data of the next pass does not wait for it. Fence with a read from every PE whose state changes. A copy to the wafer, too, returns before its data has landed: if another PE starts the work that uses it, read one word back from every PE written to. Without that 27 of 48 answers about large images changed on the CS-3, with it none of 400; the simulator does not show it.
 * **A host read of several words is not one moment.** Read counters again after the flag that says they are final.
 
 ## Numbers
@@ -56,6 +57,7 @@ else is said, it was seen on the CS-3. The method is in [adding a model](adding-
 * The compile takes the **committed** tree. Commit, then submit. A change of the host or the test needs no compile (`--reuse-only`, `rerun`).
 * **The load prints nothing for minutes** (2 to 3 for a region, 25 for 18,600 programs), so it has a limit of its own (`--load-limit`), and the watchdog can be short after it.
 * **Look at a stall before ending the run.** The host polls a wafer that answers, so its counters and time stamps can be read. Let the client do that by itself when no result comes for a while.
+* **No web proxy between the client and the CS-3.** The SDK's client follows an exported `https_proxy`. A load says nothing for 20 minutes, and through ALCF's proxy its answer never came: the client waited 47 minutes on a connection without a byte. Unset the variable for every program that opens the CS-3 (`models/inkling2_mini/host/device.py` does it itself).
 * SIGTERM on the client does not always end the cluster job. `csctl get jobs --my-jobs` says whether it still holds a system.
 
 ## The reference

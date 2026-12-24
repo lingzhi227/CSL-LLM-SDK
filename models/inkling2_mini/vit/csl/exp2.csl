@@ -1,0 +1,52 @@
+// exp2.csl: E = scale 2^Y for a vector whose length is known at run time. No fabric, no tasks.
+//
+//   y = max(y, LOW);  n = rne(y);  f = y - n (|f| <= 1/2);  e = c0 + f (c1 + f (c2 + ...)) by multiply, add;  e's exponent += n
+//
+// Y is used up (it holds f afterwards), N16 holds n << 7. The coefficients carry the scale (c0 ~ 2^PS): then a result never leaves the normal
+// numbers as long as LOW > -126 - PS, and the exponent is added as an integer. Largest relative error: degree 3 7.5e-5, 4 2.7e-6, 5 2.3e-7 (Taylor 5: 3.3e-6).
+//
+// Registers, kept between calls: r.y, r.e, r.n in dest, src0 and src1, r.h in dest and src0. length(n) loads them (about 70 cycles, nothing if n did not change), so call it
+// while something else is awaited; run() then only sets Y's address. Y and E 4 words apart (mod 8).
+param E: [*]f32;                     // from element E_AT on (2: 4 words off, if E and Y are aligned to 16 bytes)
+param E_AT: u16 = 0;
+param N16: [*]i16;
+param DEG: u16;
+param c;                             // .c0 .. .c5
+param LOW: f32;
+param r;                             // .y .e .n .h; .y and .e even numbers (the compiler wants that where an f32 scalar takes part)
+
+const y_d = @get_dsr(dsr_dest, r.y); const y_0 = @get_dsr(dsr_src0, r.y); const y_1 = @get_dsr(dsr_src1, r.y);
+const e_d = @get_dsr(dsr_dest, r.e); const e_0 = @get_dsr(dsr_src0, r.e); const e_1 = @get_dsr(dsr_src1, r.e);
+const n_d = @get_dsr(dsr_dest, r.n); const n_0 = @get_dsr(dsr_src0, r.n); const n_1 = @get_dsr(dsr_src1, r.n);
+const h_d = @get_dsr(dsr_dest, r.h); const h_0 = @get_dsr(dsr_src0, r.h);
+const keep = .{ .save_address = false };
+var loaded: u16 = 0;
+
+noinline fn length(n: u16) void {
+  if (n == loaded) { return; }
+  loaded = n;
+  const first = @ptrcast([*]f32, &E[E_AT]);
+  const e = @get_dsd(mem1d_dsd, .{ .base_address = first, .extent = n });
+  const i = @get_dsd(mem1d_dsd, .{ .base_address = N16, .extent = n });
+  const high = @increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u16, first), .extent = n, .stride = 2 }), 1, u16);
+  @load_to_dsr(y_d, e, keep); @load_to_dsr(y_0, e, keep); @load_to_dsr(y_1, e, keep);          // (the address follows in run)
+  @load_to_dsr(e_d, e, keep); @load_to_dsr(e_0, e, keep); @load_to_dsr(e_1, e, keep);
+  @load_to_dsr(n_d, i, keep); @load_to_dsr(n_0, i, keep); @load_to_dsr(n_1, i, keep);
+  @load_to_dsr(h_d, high, keep); @load_to_dsr(h_0, high, keep);
+}
+fn aim(y: [*]f32) void { @set_dsr_base_addr(y_d, y); @set_dsr_base_addr(y_0, y); @set_dsr_base_addr(y_1, y); }
+fn step(comptime k: f32) void { @fadds(e_d, e_0, k); }
+fn times() void { @fmuls(e_d, e_0, y_1); }
+fn power() void {                                    // of the Y that aim() named
+  @fmaxs(y_d, y_0, LOW);
+  @fs2xp16(n_d, y_1);
+  @xp162fs(e_d, n_1);
+  @fsubs(y_d, y_0, e_1);
+  if (DEG == 5) { @fmuls(e_d, c.c5, y_1); step(c.c4); times(); step(c.c3); times(); step(c.c2); times(); }
+  if (DEG == 4) { @fmuls(e_d, c.c4, y_1); step(c.c3); times(); step(c.c2); times(); }
+  if (DEG == 3) { @fmuls(e_d, c.c3, y_1); step(c.c2); times(); }
+  step(c.c1); times(); step(c.c0);
+  @sll16(n_d, n_0, @as(u16, 7));
+  @add16(h_d, h_0, n_1);
+}
+fn run(y: [*]f32) void { aim(y); power(); }

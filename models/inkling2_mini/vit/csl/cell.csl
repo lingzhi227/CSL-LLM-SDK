@@ -1,0 +1,233 @@
+// cell.csl: a cell of the encoder region (docs/encoder.md): its block of every weight matrix, the keys and values of a few patches. Three activities, each driven by what arrives; back-pressure alone keeps order.
+//
+//   wide    [2 hidden values of a patch] come along the row; T x, the sums of all rows go down the column.                    k and v, q, up of every layer; then the merge's first matrix (4 patches: 8 values)
+//   middle  from the south, column by column: keys and values, of which the cell keeps its own patches'; then batches of queries: softmax's powers and weighted values of the own patches, sums down the column
+//   narrow  from the south: a batch of inputs of o, down (first the patches, last the merge's second matrix); W x, 2 values per patch, sums along the row to the stream column
+//
+// Host symbols: weights (f16): per layer [2][k hd | v hd | q hd | up ff] as [2][2 hd], [2][hd], [2][ff], then [2][o hd], [2][down ff]; after the layers: merge [8][ff], merge [OUT][ff], patch [2][PIX];
+//   pic, place (counts.csl): place = row y | third t of the head << 16
+param memcpy_params;
+param HD: u16; param FF: u16; param PIX: u16; param OUT: u16; param B: u16; param LAYERS: u16; param H: u16; param SLOTS: u16;
+param TOP: bool;                     // first of its column
+param FIRST: bool;                   // first of its row
+param c;                             // colors: .x .u1 .u2 .d1_in .d1_out .d2_in .d2_out .s_in .s_out
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const WIDE: u16 = 2 * (3 * HD + FF); const LAYER: u16 = WIDE + 2 * (HD + FF);
+const M1: u16 = LAYERS * LAYER; const M2: u16 = M1 + 8 * FF; const PATCH: u16 = M2 + OUT * FF;
+const VR: u16 = 3 * HD + 2;                          // a row of values: the dims of a head, 1, 0
+var w: [PATCH + 2 * PIX]f16 align(8) = @zeros([PATCH + 2 * PIX]f16);
+var w_ptr: [*]f16 = &w;
+fn at(k: u16) [*]f16 { return @ptrcast([*]f16, &w[k]); }
+const pc = @import_module("counts.csl", .{ .B = B });
+var mine: u16 = 0; var y0: u16 = 0; var groups: u16 = 0; var last_size: u16 = 0;     // own patches, the cell's row, groups of H patches for this column, patches of the last of them
+fn counts() void {
+  y0 = pc.low();
+  const t = pc.high(); const N: u16 = 3;             // third of the head
+  const before = y0 + H * t; const p = 4 * pc.tiles + H * N;           // patches with the class token, rounded up
+  mine = if (p > before) (p - before) / (H * N) else 0;
+  const all = (pc.nb * B + H - 1) / H;
+  groups = 0; last_size = H;
+  if (all > t) { groups = (all - 1 - t) / N + 1; if ((all - 1 - t) % N == 0) { last_size = pc.nb * B - H * (all - 1); } }
+}
+
+const X_IN = @get_input_queue(2); const U1_IN = @get_input_queue(3); const U2_IN = @get_input_queue(4); const D1_IN = @get_input_queue(5); const D2_IN = @get_input_queue(6); const S_IN = @get_input_queue(7);
+const D1_OUT = @get_output_queue(2); const D2_OUT = @get_output_queue(3); const S_OUT = @get_output_queue(4);
+const UT_WIDE = @get_ut_id(2); const UT_MIDDLE = @get_ut_id(3); const UT_NARROW = @get_ut_id(4);
+const t_x = @get_data_task_id(X_IN); const t_middle = @get_local_task_id(8); const t_narrow = @get_local_task_id(9);
+fn mem(p: [*]f32, n: u16) mem1d_dsd { return @get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }); }
+
+// ---- wide ----
+const MOST: u16 = if (2 * HD > FF) 2 * HD else FF;
+var acc: [MOST]f32 align(16) = @zeros([MOST]f32);
+var zero = @zeros([1]f32);
+const a_dst = @get_dsr(dsr_dest, 2); const a_acc = @get_dsr(dsr_src0, 2); const a_col = @get_dsr(dsr_src1, 2); const a_first = @get_dsr(dsr_dest, 3); const a_zero = @get_dsr(dsr_src0, 3);
+var a_layer: u16 = 0; var a_phase: u16 = 0;          // 0 k and v, 1 q, 2 up, 3 merge
+var a_n: u16 = 0; var a_left: u16 = 0; var a_at: [*]f16 = &w; var a_in: u16 = 0;
+fn wide_phase() void {
+  if (a_layer == LAYERS) { a_phase = 3; }
+  const l = a_layer * LAYER;
+  a_left = B * pc.nb; a_in = 0;
+  if (a_phase == 0) { a_n = 2 * HD; a_at = at(l); }
+  if (a_phase == 1) { a_n = HD; a_at = at(l + 4 * HD); }
+  if (a_phase == 2) { a_n = FF; a_at = at(l + 6 * HD); }
+  if (a_phase == 3) { a_n = FF; a_at = at(M1); a_left = B * pc.nt; }
+  const v = mem(&acc, a_n);
+  @load_to_dsr(a_first, v, .{ .save_address = false }); @load_to_dsr(a_dst, v, .{ .save_address = false }); @load_to_dsr(a_acc, v, .{ .save_address = false });
+  @load_to_dsr(a_zero, @set_dsd_length(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> zero[0] }), a_n), .{ .save_address = false });
+  @load_to_dsr(a_col, @get_dsd(mem1d_dsd, .{ .base_address = a_at, .extent = a_n }), .{ .save_address = true });
+}
+// (two functions: the compiler would merge the two branches into one operation on a register number known at run time only)
+noinline fn first(lo: f16, hi: f16) void { @fmachs(a_first, a_zero, a_col, lo); @fmachs(a_dst, a_acc, a_col, hi); }
+noinline fn next(lo: f16, hi: f16) void { @fmachs(a_dst, a_acc, a_col, lo); @fmachs(a_dst, a_acc, a_col, hi); }
+task got_x(x: u32) void {
+  const lo = @bitcast(f16, @as(u16, x & 0xFFFF)); const hi = @bitcast(f16, @as(u16, x >> 16));
+  if (a_in == 0) { first(lo, hi); } else { next(lo, hi); }
+  a_in += 1;
+  if (a_phase == 3 and a_in < 4) { return; }
+  a_in = 0;
+  a_left -= 1;
+  const more = a_left != 0 or a_phase != 3;
+  @block(t_x);
+  const out = @set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = D1_OUT }), a_n);
+  const in = @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = D1_IN }), a_n);
+  const v = mem(&acc, a_n);
+  if (more) {
+    if (TOP) { @fmovs(out, v, .{ .async = true, .ut_id = UT_WIDE, .unblock = t_x }); } else { @fadds(out, in, v, .{ .async = true, .ut_id = UT_WIDE, .unblock = t_x }); }
+  } else {                                           // the image is over: blocked until the next one's start
+    if (TOP) { @fmovs(out, v, .{ .async = true, .ut_id = UT_WIDE }); } else { @fadds(out, in, v, .{ .async = true, .ut_id = UT_WIDE }); }
+  }
+  if (a_left != 0) { @set_dsr_base_addr(a_col, a_at); return; }
+  if (a_phase == 2) { a_phase = 0; a_layer += 1; } else { a_phase += 1; }
+  if (more) { wide_phase(); }
+}
+
+// ---- middle ----
+const mul = @import_module("mul.csl", .{ .B = B, .r = .{ .s = 4 } });
+const PS = -86.0;                                    // the powers are 2^(y - 86): scores reach 126 (in units of e), a row's best is never below 0 (docs/encoder.md)
+const ex = @import_module("exp2.csl", .{ .E = &e, .E_AT = 0, .N16 = &e_n, .DEG = 3, .LOW = -39.0, .r = .{ .y = 6, .e = 8, .n = 10, .h = 11 },
+  .c = .{ .c0 = 0.9999280571937561 * SCALE, .c1 = 0.6932609677314758 * SCALE, .c2 = 0.2426111251115799 * SCALE, .c3 = 0.0551716610789299 * SCALE } });
+const SCALE: f32 = 1.2924697071141057e-26;           // 2^-86
+var e: [SLOTS * B]f32 align(16) = @zeros([SLOTS * B]f32);
+var s_room: [SLOTS * B + 4]f32 align(16) = @zeros([SLOTS * B + 4]f32);
+var e_n: [SLOTS * B]i16 align(8) = @zeros([SLOTS * B]i16);
+var q: [3 * HD * B]f16 align(8) = @zeros([3 * HD * B]f16);
+var k: [SLOTS * 3 * HD]f16 align(8) = @zeros([SLOTS * 3 * HD]f16);
+var v_room: [2 + SLOTS * VR]f32 align(16) = @zeros([2 + SLOTS * VR]f32);          // 4 words off o: @fmacs at full speed
+fn v_at(k: u16) [*]f32 { return @ptrcast([*]f32, &v_room[2 + k]); }
+var o: [B * VR]f32 align(16) = @zeros([B * VR]f32);
+var junk = @zeros([1]u32);
+const o_dst = @get_dsr(dsr_dest, 12); const o_acc = @get_dsr(dsr_src0, 12); const o_val = @get_dsr(dsr_src1, 12); const o_val0 = @get_dsr(dsr_src0, 13);
+var m_step: u16 = 0;                                 // 0 the group's patches before the own one, 1 own, 2 stored, then those behind, 3 queries, 4 sums gone
+var m_layer: u16 = 0; var m_group: u16 = 0; var m_left: u16 = 0; var m_drop: u16 = 0;
+fn drop(n: u16) void {                               // n patches' keys and values pass by
+  @mov32(@set_dsd_length(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> junk[0] }), n * (3 * HD)), @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = U1_IN }), n * (3 * HD)),
+         .{ .async = true, .ut_id = UT_MIDDLE, .activate = t_middle });
+}
+fn take(p: [*]u32, n: u16) void {
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = p, .extent = n }), @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = U1_IN }), n), .{ .async = true, .ut_id = UT_MIDDLE, .activate = t_middle });
+}
+fn size() u16 { return if (m_group + 1 == groups) last_size else H; }
+const PASS: u16 = 128;                               // patches of a drop, at most: an extent fits 15 bits
+task middle() void {
+  while (true) {
+    if (m_drop != 0) { const n = if (m_drop > PASS) PASS else m_drop; m_drop -= n; drop(n); return; }
+    if (m_step == 0) {
+      if (m_group == groups) { m_step = 3; m_left = pc.nb; take(@ptrcast([*]u32, &q), 3 * HD * B / 2); return; }
+      const y = y0; const n = size();
+      m_step = 1; m_drop = if (y < n) y else n;
+    } else if (m_step == 1) {
+      m_step = 2;
+      if (y0 < size()) { take(@ptrcast([*]u32, &q), 3 * HD); return; }
+    } else if (m_step == 2) {
+      const y = y0; const n = size();
+      if (y < n) {
+        if (m_group < mine) {
+          @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &k[m_group * (3 * HD)]), .extent = 3 * HD / 2 }), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &q), .extent = 3 * HD / 2 }));
+          @fh2s(mem(v_at(m_group * VR), 3 * HD), @get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]f16, &q[3 * HD]), .extent = 3 * HD }));
+          v_room[2 + m_group * VR + 3 * HD] = 1.0;
+        }
+        m_drop = n - y - 1;
+      }
+      m_group += 1; m_step = 0;
+    } else if (m_step == 3) {
+      attend();
+      m_step = 4;
+      return;
+    } else {
+      m_left -= 1;
+      if (m_left != 0) { m_step = 3; take(@ptrcast([*]u32, &q), 3 * HD * B / 2); return; }
+      m_layer += 1; m_group = 0; m_step = 0;
+      if (m_layer == LAYERS) { return; }
+    }
+  }
+}
+fn weigh(p: f32) void { @fmuls(o_dst, o_val0, p); }
+fn add_weighed(p: f32) void { @fmacs(o_dst, o_acc, o_val, p); }
+fn attend() void {
+  const n = mine;
+  const out = @get_dsd(fabout_dsd, .{ .extent = B * VR, .output_queue = D2_OUT });
+  const in = @get_dsd(fabin_dsd, .{ .extent = B * VR, .input_queue = D2_IN });
+  if (n == 0) {
+    if (TOP) { @fmovs(out, @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{B * VR} -> zero[0] }), .{ .async = true, .ut_id = UT_MIDDLE, .activate = t_middle }); } else { @fmovs(out, in, .{ .async = true, .ut_id = UT_MIDDLE, .activate = t_middle }); }
+    return;
+  }
+  const s = @ptrcast([*]f32, &s_room[4]);
+  mul.run(&k, &q, s, n, 3 * HD);
+  ex.length(n * B);
+  ex.run(s);
+  var j: u16 = 0;
+  while (j < n) : (j += 1) {
+    const row = mem(&o, VR);
+    @load_to_dsr(o_dst, row, .{ .save_address = true }); @load_to_dsr(o_acc, row, .{ .save_address = true });
+    const val = mem(v_at(j * VR), VR);
+    @load_to_dsr(o_val, val, .{ .save_address = false }); @load_to_dsr(o_val0, val, .{ .save_address = false });
+    const powers = mem(@ptrcast([*]f32, &e[j * B]), B);
+    if (j == 0) { @map(weigh, powers); } else { @map(add_weighed, powers); }
+  }
+  const all = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{B * VR} -> o[i] });
+  if (TOP) { @fmovs(out, all, .{ .async = true, .ut_id = UT_MIDDLE, .activate = t_middle }); } else { @fadds(out, in, all, .{ .async = true, .ut_id = UT_MIDDLE, .activate = t_middle }); }
+}
+
+// ---- narrow ----
+const IN: u16 = if (FF > PIX) (if (FF > HD) FF else HD) else (if (PIX > HD) PIX else HD);
+var z: [IN * B]f16 align(8) = @zeros([IN * B]f16);
+var r: [(if (OUT > 2) OUT else 2) * B]f32 align(8) = @zeros([(if (OUT > 2) OUT else 2) * B]f32);
+var n_phase: u16 = 0;                                // 0 patches, 1 o, 2 down, 3 merge
+var n_layer: u16 = 0; var n_left: u16 = 0; var n_in: u16 = 0; var n_out: u16 = 2; var n_at: [*]f16 = &w; var n_got: bool = false;
+fn narrow_phase() void {
+  const l = n_layer * LAYER + WIDE;
+  n_left = pc.nb; n_out = 2;
+  if (n_phase == 0) { n_in = PIX; n_at = at(PATCH); n_left = pc.np; }
+  if (n_phase == 1) { n_in = HD; n_at = at(l); }
+  if (n_phase == 2) { n_in = FF; n_at = at(l + 2 * HD); }
+  if (n_phase == 3) { n_in = FF; n_at = at(M2); n_left = pc.nt; n_out = OUT; }
+}
+fn more_z() void {
+  const n = n_in * (B / 2);
+  @mov32(@get_dsd(mem1d_dsd, .{ .base_address = @ptrcast([*]u32, &z), .extent = n }), @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = U2_IN }), n), .{ .async = true, .ut_id = UT_NARROW, .activate = t_narrow });
+}
+task narrow() void {
+  if (!n_got) {
+    mul.run(n_at, &z, &r, n_out, n_in);
+    n_got = true;
+    const n = n_out * B;
+    const out = @set_dsd_length(@get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = S_OUT }), n);
+    if (FIRST) { @fmovs(out, mem(&r, n), .{ .async = true, .ut_id = UT_NARROW, .activate = t_narrow }); }
+    else { @fadds(out, @set_dsd_length(@get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = S_IN }), n), mem(&r, n), .{ .async = true, .ut_id = UT_NARROW, .activate = t_narrow }); }
+    return;
+  }
+  n_got = false;
+  n_left -= 1;
+  if (n_left == 0) {
+    if (n_phase == 3) { return; }
+    if (n_phase == 2) { n_layer += 1; }
+    n_phase = if (n_phase == 2 and n_layer < LAYERS) 1 else n_phase + 1;
+    narrow_phase();
+  }
+  more_z();
+}
+
+// ---- start ----
+fn f_init(op: i16) void { sys_mod.unblock_cmd_stream(); }
+fn f_run() void {
+  if (pc.new()) {
+    counts();
+    a_layer = 0; a_phase = 0; wide_phase();
+    m_layer = 0; m_group = 0; m_step = 0; m_drop = 0;
+    n_layer = 0; n_phase = 0; n_got = false; narrow_phase();
+    @unblock(t_x);
+    @activate(t_middle);
+    more_z();
+  }
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @bind_data_task(got_x, t_x); @block(t_x);
+  @bind_local_task(middle, t_middle); @bind_local_task(narrow, t_narrow);
+  @initialize_queue(X_IN, .{ .color = @get_color(c.x) }); @initialize_queue(U1_IN, .{ .color = @get_color(c.u1) }); @initialize_queue(U2_IN, .{ .color = @get_color(c.u2) });
+  if (!TOP) { @initialize_queue(D1_IN, .{ .color = @get_color(c.d1_in) }); @initialize_queue(D2_IN, .{ .color = @get_color(c.d2_in) }); }
+  if (!FIRST) { @initialize_queue(S_IN, .{ .color = @get_color(c.s_in) }); }
+  @initialize_queue(D1_OUT, .{ .color = @get_color(c.d1_out) }); @initialize_queue(D2_OUT, .{ .color = @get_color(c.d2_out) }); @initialize_queue(S_OUT, .{ .color = @get_color(c.s_out) });
+  @export_symbol(w_ptr, "weights"); @export_symbol(pc.pic_ptr, "pic"); @export_symbol(pc.place_ptr, "place"); @export_symbol(f_init); @export_symbol(f_run);
+}
